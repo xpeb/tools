@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Xray-core 现代交互式面板（支持 Debian systemd / Alpine OpenRC，Alpine 需预装 bash）
-# 支持协议：VLESS (Reality / VLESS Encryption / VLESS Encryption + Reality: RAW/XHTTP) / Hysteria2 / Trojan (TLS) / VMess (WS+TLS) / Shadowsocks / SOCKS5
+# 支持协议：VLESS (Reality / TLS / VLESS Encryption: RAW/XHTTP) / Hysteria2 / Trojan (TLS) / VMess (WS+TLS) / Shadowsocks / SOCKS5
 
 export PATH="$PATH:/usr/local/sbin:/usr/sbin:/sbin"
 
@@ -560,6 +560,11 @@ gen_config() {
                   show: false, target: (.sni + ":443"), serverNames: [.sni],
                   privateKey: .priv, shortIds: [.sid]
                 }
+              } elif $sec == "tls" then {
+                tlsSettings: {
+                  minVersion: "1.2", alpn: ["h2", "http/1.1"],
+                  certificates: [{certificateFile: .cert, keyFile: .key}]
+                }
               } else {} end)
             + (if $tr == "xhttp" then {
                 xhttpSettings: ({path: (.path // "/")} + (if (.xhost // "") != "" then {host: .xhost} else {} end))
@@ -959,19 +964,25 @@ gen_vlessenc() { # $1=pq|x25519 $2=native|xorpub|random -> 设置 VENC_DEC 和 V
 
 _vless_has_enc() { [[ -n ${1:-$_N_DEC} && ${1:-$_N_DEC} != none ]]; }
 
-_vless_sec_key() { # [$1=sec] [$2=dec] -> reality|vlessenc|vlessenc_reality
+_vless_sec_key() { # [$1=sec] [$2=dec] -> reality|tls|vlessenc|vlessenc_reality|vlessenc_tls
   local sec=${1:-$_N_SEC} dec=${2:-$_N_DEC}
   if _vless_has_enc "$dec"; then
-    [[ $sec == reality ]] && echo vlessenc_reality || echo vlessenc
+    case $sec in
+      reality) echo vlessenc_reality ;;
+      tls) echo vlessenc_tls ;;
+      *) echo vlessenc ;;
+    esac
   else
-    echo reality
+    [[ $sec == tls ]] && echo tls || echo reality
   fi
 }
 
 _vless_sec_label() {
   case $(_vless_sec_key "$@") in
+    tls) echo "TLS" ;;
     vlessenc) echo "VLESS Encryption" ;;
     vlessenc_reality) echo "VLESS Encryption + Reality" ;;
+    vlessenc_tls) echo "VLESS Encryption + TLS" ;;
     *) echo "Reality" ;;
   esac
 }
@@ -983,15 +994,19 @@ _vless_enc_label() { # $1=enc字符串 -> 可读摘要
   printf '%s · %s' "$alg" "${mode:-native}"
 }
 
-pick_vless_sec() { # [$1=默认模式: reality|vlessenc|vlessenc_reality] -> VLESS_SEC VLESS_USE_ENC VLESS_SEC_KEY；取消返回 2
+pick_vless_sec() { # [$1=默认模式] -> VLESS_SEC VLESS_USE_ENC VLESS_SEC_KEY；取消返回 2
   local def=${1:-reality} def_n=1
   case $def in
-    vlessenc) def_n=2 ;;
-    vlessenc_reality) def_n=3 ;;
+    tls) def_n=2 ;;
+    vlessenc) def_n=3 ;;
+    vlessenc_reality) def_n=4 ;;
+    vlessenc_tls) def_n=5 ;;
   esac
   printf "    ${C}[1]${N}  Reality                      ${D}免证书伪装${N}\n"
-  printf "    ${C}[2]${N}  VLESS Encryption             ${D}协议层加密（无需 TLS / Reality）${N}\n"
-  printf "    ${C}[3]${N}  VLESS Encryption + Reality   ${D}协议层加密 + Reality 伪装${N}\n"
+  printf "    ${C}[2]${N}  TLS                          ${D}标准 TLS 证书（支持自签 / CDN）${N}\n"
+  printf "    ${C}[3]${N}  VLESS Encryption             ${D}协议层加密（无需 TLS / Reality）${N}\n"
+  printf "    ${C}[4]${N}  VLESS Encryption + Reality   ${D}协议层加密 + Reality 伪装${N}\n"
+  printf "    ${C}[5]${N}  VLESS Encryption + TLS       ${D}协议层加密 + TLS 证书${N}\n"
   printf "    ${D}[0]  取消  ·  回车默认 [%s]${N}\n" "$def_n"
   while :; do
     prompt_key || return 2
@@ -1002,14 +1017,16 @@ pick_vless_sec() { # [$1=默认模式: reality|vlessenc|vlessenc_reality] -> VLE
     esac
     case $REPLY in
       1) VLESS_SEC=reality; VLESS_USE_ENC=0; VLESS_SEC_KEY=reality; return 0 ;;
-      2) VLESS_SEC=none; VLESS_USE_ENC=1; VLESS_SEC_KEY=vlessenc; return 0 ;;
-      3) VLESS_SEC=reality; VLESS_USE_ENC=1; VLESS_SEC_KEY=vlessenc_reality; return 0 ;;
-      *) err "无效选项，请按 1-3" ;;
+      2) VLESS_SEC=tls; VLESS_USE_ENC=0; VLESS_SEC_KEY=tls; return 0 ;;
+      3) VLESS_SEC=none; VLESS_USE_ENC=1; VLESS_SEC_KEY=vlessenc; return 0 ;;
+      4) VLESS_SEC=reality; VLESS_USE_ENC=1; VLESS_SEC_KEY=vlessenc_reality; return 0 ;;
+      5) VLESS_SEC=tls; VLESS_USE_ENC=1; VLESS_SEC_KEY=vlessenc_tls; return 0 ;;
+      *) err "无效选项，请按 1-5" ;;
     esac
   done
 }
 
-pick_vless_enc() { # $1=外层安全模式(none|reality) -> VENC_DEC VENC_ENC；取消返回 2
+pick_vless_enc() { # $1=外层安全模式(none|reality|tls) -> VENC_DEC VENC_ENC；取消返回 2
   local sec=${1:-none} auth="" mode=""
   printf "    ${D}密钥算法：${N}\n"
   printf "    ${C}[1]${N}  ML-KEM-768 + X25519  ${D}抗量子 · 回车默认${N}\n"
@@ -1027,14 +1044,14 @@ pick_vless_enc() { # $1=外层安全模式(none|reality) -> VENC_DEC VENC_ENC；
   done
   echo
   printf "    ${D}握手与流量外观：${N}\n"
-  if [[ $sec == reality ]]; then
-    printf "    ${C}[1]${N}  native   ${D}原生格式（外层已有 Reality）· 回车默认${N}\n"
-    printf "    ${C}[2]${N}  xorpub   ${D}混淆握手公钥${N}\n"
-    printf "    ${C}[3]${N}  random   ${D}全随机字节流${N}\n"
-  else
+  if [[ $sec == none ]]; then
     printf "    ${C}[1]${N}  random   ${D}全随机字节流（无 TLS 推荐）· 回车默认${N}\n"
     printf "    ${C}[2]${N}  xorpub   ${D}混淆握手公钥${N}\n"
     printf "    ${C}[3]${N}  native   ${D}原生格式（TLS 1.3 样式帧头）${N}\n"
+  else
+    printf "    ${C}[1]${N}  native   ${D}原生格式（外层已有 TLS / Reality）· 回车默认${N}\n"
+    printf "    ${C}[2]${N}  xorpub   ${D}混淆握手公钥${N}\n"
+    printf "    ${C}[3]${N}  random   ${D}全随机字节流${N}\n"
   fi
   printf "    ${D}[0]  取消${N}\n"
   while :; do
@@ -1042,9 +1059,9 @@ pick_vless_enc() { # $1=外层安全模式(none|reality) -> VENC_DEC VENC_ENC；
     case $REPLY in
       "") continue ;;
       0 | q | Q | ESC) return 2 ;;
-      1 | ENTER) [[ $sec == reality ]] && mode=native || mode=random; break ;;
+      1 | ENTER) [[ $sec == none ]] && mode=random || mode=native; break ;;
       2) mode=xorpub; break ;;
-      3) [[ $sec == reality ]] && mode=random || mode=native; break ;;
+      3) [[ $sec == none ]] && mode=native || mode=random; break ;;
       *) err "无效选项，请按 1-3" ;;
     esac
   done
@@ -1150,7 +1167,7 @@ add_vless() {
   pick_vless_sec "reality" || return 2
   local sec=$VLESS_SEC use_enc=$VLESS_USE_ENC tr sni="" path="" xhost=""
   local total=$((3 + use_enc)) step=3
-  [[ $sec == reality ]] && ((total++))
+  [[ $sec == reality || $sec == tls ]] && ((total++))
   ui_step "$step" "$total" "传输方式"
   pick_vless_tr "raw" || return 2
   tr=$VLESS_TR
@@ -1161,13 +1178,18 @@ add_vless() {
     ui_step "$step" "$total" "VLESS Encryption 密钥"
     pick_vless_enc "$sec" || return $?
   fi
-  RPRIV="" RPUB="" RSID=""
+  RPRIV="" RPUB="" RSID="" CERT="" KEY="" SNI="" HOST="" INSECURE=0
   if [[ $sec == reality ]]; then
     ((step++))
     ui_step "$step" "$total" "Reality 伪装域名"
     ask_sni "Reality 伪装域名" sni || return 2
     check_reality_sni "$sni"
     gen_reality || return 1
+  elif [[ $sec == tls ]]; then
+    ((step++))
+    ui_step "$step" "$total" "域名与 TLS 证书"
+    ask_cert || return $?
+    sni=$SNI
   fi
   if [[ $tr == xhttp ]]; then
     ((step++))
@@ -1178,10 +1200,14 @@ add_vless() {
   fi
   jqw --argjson port "$PORT" --arg tr "$tr" --arg sec "$sec" --arg dec "$VENC_DEC" --arg enc "$VENC_ENC" \
     --arg sni "$sni" --arg path "$path" --arg xhost "$xhost" \
-    --arg priv "$RPRIV" --arg pub "$RPUB" --arg sid "$RSID" --arg uuid "$(gen_uuid)" \
+    --arg priv "$RPRIV" --arg pub "$RPUB" --arg sid "$RSID" \
+    --arg cert "$CERT" --arg key "$KEY" --arg host "$HOST" --argjson insec "$INSECURE" \
+    --arg uuid "$(gen_uuid)" \
     '. + [{type:"vless",tag:("vless-"+($port|tostring)),port:$port,transport:$tr,security:$sec,uuid:$uuid}
      + (if $dec != "" then {dec:$dec,enc:$enc} else {} end)
-     + (if $sec == "reality" then {sni:$sni,priv:$priv,pub:$pub,sid:$sid} else {} end)
+     + (if $sec == "reality" then {sni:$sni,priv:$priv,pub:$pub,sid:$sid}
+        elif $sec == "tls" then {sni:$sni,cert:$cert,key:$key,host:$host,insecure:$insec}
+        else {} end)
      + (if $tr == "xhttp" then ({path:$path} + (if $xhost != "" then {xhost:$xhost} else {} end)) else {} end)]'
 }
 
@@ -1203,7 +1229,7 @@ menu_add() {
   local types=(vless hysteria2 trojan vmess shadowsocks socks)
   while :; do
     title "添加节点"
-    printf "    ${C}[1]${N}  "; pad_print "VLESS" 13; printf "${D}Reality / VLESS Encryption (RAW/XHTTP)${N}\n"
+    printf "    ${C}[1]${N}  "; pad_print "VLESS" 13; printf "${D}Reality / TLS / VLESS Encryption (RAW/XHTTP)${N}\n"
     printf "    ${C}[2]${N}  "; pad_print "Hysteria2" 13; printf "${D}QUIC + TLS（高速抗丢包）${N}\n"
     printf "    ${C}[3]${N}  "; pad_print "Trojan" 13; printf "${D}RAW + TLS${N}\n"
     printf "    ${C}[4]${N}  "; pad_print "VMess" 13; printf "${D}WebSocket + TLS${N}\n"
@@ -1276,13 +1302,18 @@ list_nodes() {
     (.value.port | tostring),
     (if .value.type == "shadowsocks" then .value.method
      elif .value.type == "vless" then
-       ((.value.security // "reality") == "reality") as $rel |
+       (.value.security // "reality") as $sec |
        ((.value.dec // "none") != "none") as $enc |
        (if (.value.transport // "raw") == "xhttp" then "XHTTP" else "RAW" end) as $tr |
-       if $enc and $rel then
+       (if (.value.insecure // 0) == 1 then "自签 TLS" else "TLS" end) as $tls |
+       if $enc and $sec == "reality" then
          "VEnc+Reality · \($tr) · " + (.value.sni // "")
+       elif $enc and $sec == "tls" then
+         "VEnc+\($tls) · \($tr) · " + (.value.sni // "")
        elif $enc then
          "VLESS Enc · \($tr)" + (if $tr == "XHTTP" then " · " + (.value.path // "/") else "" end)
+       elif $sec == "tls" then
+         "\($tls) · \($tr) · " + (.value.sni // "")
        elif $tr == "XHTTP" then
          "XHTTP+Reality · " + (.value.path // "/")
        else
@@ -1363,7 +1394,11 @@ build_link() { # $1=raw_ip；单次 jq 完成编码与拼接
         "vless://\($n.uuid | e)@\($h):\($n.port)?encryption=\($enc | e)"
         + (if $tr != "xhttp" then "&flow=xtls-rprx-vision" else "" end)
         + "&security=\($sec | e)"
-        + (if $sec == "reality" then "&sni=\($n.sni | e)&fp=chrome&pbk=\($n.pub | e)&sid=\($n.sid | e)" else "" end)
+        + (if $sec == "reality" then
+            "&sni=\($n.sni | e)&fp=chrome&pbk=\($n.pub | e)&sid=\($n.sid | e)"
+          elif $sec == "tls" then
+            "&sni=\($n.sni | e)&fp=chrome&allowInsecure=\($n.insecure // 0)"
+          else "" end)
         + (if $tr == "xhttp" then
             "&type=xhttp"
             + (if ($n.xhost // "") != "" then "&host=\($n.xhost | e)" else "" end)
@@ -1414,6 +1449,11 @@ show_link() {
         ui_kv "SNI" "$_N_SNI"
         ui_kv "PublicKey" "$_N_PUB"
         ui_kv "ShortID" "$_N_SID"
+      elif [[ $_N_SEC == tls ]]; then
+        cert_txt="自定义证书"
+        [[ $_N_INSEC == 1 ]] && cert_txt="自签证书 (insecure=1)"
+        ui_kv "SNI" "$_N_SNI"
+        ui_kv "证书" "$cert_txt"
       fi
       ;;
     trojan | hysteria2)
@@ -1537,6 +1577,7 @@ node_fields() {
       FIELDS+=("uuid:UUID")
       _vless_has_enc && FIELDS+=("_vlessenc:VLESS 加密密钥")
       [[ $_N_SEC == reality ]] && FIELDS+=("sni:伪装域名" "sid:ShortID" "_reality:Reality 密钥")
+      [[ $_N_SEC == tls ]] && FIELDS+=("sni:域名 / SNI" "_cert:TLS 证书")
       ;;
     vmess) FIELDS=("port:监听端口" "uuid:UUID" "path:WebSocket 路径" "sni:域名 / SNI" "_cert:TLS 证书") ;;
   esac
@@ -1619,28 +1660,38 @@ edit_field() {
         ((rc == 0)) || { ((rc != 2)) && pause; return 1; }
       elif ((use_enc == 1)) && [[ $new_sec == none && $VENC_ENC == *.native.* ]]; then
         echo
-        warn "当前密钥为 native 外观，无外层 Reality 保护时建议使用 random 外观"
+        warn "当前密钥为 native 外观，无外层 TLS / Reality 保护时建议使用 random 外观"
         if confirm "是否自动将加密外观切换为 random（客户端链接需同步更新）？"; then
           [[ $VENC_DEC =~ ^([^.]+)\.native\.(.+)$ ]] && VENC_DEC="${BASH_REMATCH[1]}.random.${BASH_REMATCH[2]}"
           [[ $VENC_ENC =~ ^([^.]+)\.native\.(.+)$ ]] && VENC_ENC="${BASH_REMATCH[1]}.random.${BASH_REMATCH[2]}"
         fi
       fi
-      RPRIV="" RPUB="" RSID=""
+      RPRIV="" RPUB="" RSID="" CERT="" KEY="" HOST="" INSECURE=0
       if [[ $new_sec == reality ]] && [[ -z $_N_SNI || -z $_N_PUB ]]; then
         echo
-        ask_sni "Reality 伪装域名（0 取消）" new_sni || return 1
+        ask_sni "Reality 伪装域名（0 取消）" new_sni "${_N_SNI:-$DEFAULT_SNI}" || return 1
         check_reality_sni "$new_sni"
         gen_reality || { pause; return 1; }
+      elif [[ $new_sec == tls && $_N_SEC != tls ]]; then
+        echo
+        ask_cert 1 "${_N_SNI:-$DEFAULT_SNI}" || rc=$?
+        ((rc == 0)) || { ((rc != 2)) && pause; return 1; }
+        new_sni=$SNI
       fi
       jqw --argjson i "$IDX" --arg sec "$new_sec" --argjson use_enc "$use_enc" \
         --arg dec "$VENC_DEC" --arg enc "$VENC_ENC" \
-        --arg sni "$new_sni" --arg priv "$RPRIV" --arg pub "$RPUB" --arg sid "$RSID" '
+        --arg sni "$new_sni" --arg priv "$RPRIV" --arg pub "$RPUB" --arg sid "$RSID" \
+        --arg cert "$CERT" --arg key "$KEY" --arg host "$HOST" --argjson insec "$INSECURE" '
         .[$i].security = $sec
         | (if $use_enc == 1 then (.[$i].dec = $dec | .[$i].enc = $enc) else del(.[$i].dec, .[$i].enc) end)
         | (if $sec == "reality" then
-             (if $sni != "" then (.[$i] += {sni:$sni, priv:$priv, pub:$pub, sid:$sid}) else .[$i] end)
+             del(.[$i].cert, .[$i].key, .[$i].host, .[$i].insecure)
+             | (if $sni != "" then (.[$i] += {sni:$sni, priv:$priv, pub:$pub, sid:$sid}) else .[$i] end)
+           elif $sec == "tls" then
+             del(.[$i].priv, .[$i].pub, .[$i].sid)
+             | (if $cert != "" then (.[$i] += {sni:$sni, cert:$cert, key:$key, host:$host, insecure:$insec}) else .[$i] end)
            else
-             del(.[$i].sni, .[$i].priv, .[$i].pub, .[$i].sid)
+             del(.[$i].sni, .[$i].priv, .[$i].pub, .[$i].sid, .[$i].cert, .[$i].key, .[$i].host, .[$i].insecure)
            end)
       ' || return 1
       local dec_flag=none
@@ -1658,7 +1709,7 @@ edit_field() {
         EDIT_NOTICE="SNI 与分享域名已同步更新，请确保证书匹配新域名"
       else
         setf "$IDX" sni "$new_val" || return 1
-        [[ $_N_TYPE == vless ]] && check_reality_sni "$new_val"
+        [[ $_N_TYPE == vless && $_N_SEC == reality ]] && check_reality_sni "$new_val"
         EDIT_NOTICE="SNI 已更新为 $new_val"
       fi
       ;;
