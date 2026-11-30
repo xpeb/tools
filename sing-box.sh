@@ -145,19 +145,31 @@ ask() { # $1=提示 $2=默认值 -> REPLY；EOF 返回 1（支持左右键行内
   fi
 }
 
+_trim_ws() { # 去除首尾空白
+  local s=$1
+  s=${s#"${s%%[![:space:]]*}"}
+  s=${s%"${s##*[![:space:]]}"}
+  printf '%s' "$s"
+}
+
 ask_c() { ask "$@" && [[ $REPLY != 0 ]] || return 2; } # 0 / EOF 取消返回 2
 
-# 通用带校验输入：$1=提示 $2=默认值 $3=校验函数 $4=错误提示 [$5=flags: empty_ok|reject_same|rand=<fn>]
+# 通用带校验输入：$1=提示 $2=默认值 $3=校验函数 $4=错误提示 [$5=flags: empty_ok|reject_same|trim|rand=<fn>]
 # 返回：0=有效输入(REPLY)  1=与默认值相同(reject_same)  2=取消(0/EOF)
 ask_valid() {
   local prompt=$1 def=$2 check=$3 errmsg=$4 opts=${5:-} rand_fn=""
   [[ $opts =~ rand=([^[:space:]]+) ]] && rand_fn=${BASH_REMATCH[1]}
   while :; do
     ask_c "$prompt" "$def" || return 2
+    [[ $opts == *trim* ]] && REPLY=$(_trim_ws "$REPLY")
     [[ $opts == *reject_same* && $REPLY == "$def" ]] && return 1
     if [[ -n $rand_fn && $REPLY =~ ^[Rr]$ ]]; then
-      REPLY=$($rand_fn)
-      return 0
+      REPLY=$($rand_fn) || REPLY=""
+      if [[ -n $REPLY ]]; then
+        return 0
+      fi
+      err "随机生成失败，请重试"
+      continue
     fi
     [[ -z $REPLY && $opts == *empty_ok* ]] && return 0
     if [[ -z $check ]] || "$check" "$REPLY"; then
@@ -277,11 +289,18 @@ trap 'exit 143' TERM
 # ───────── 基础环境与服务 ─────────
 ensure_deps() {
   local pk=() c log="$RUN_TMP/deps.log"
-  for c in curl jq openssl tar ss; do
+  for c in curl jq openssl tar ss ip; do
     command -v "$c" >/dev/null && continue
-    [[ $c == ss ]] && pk+=(iproute2) || pk+=("$c")
+    if [[ $c == ss || $c == ip ]]; then
+      [[ " ${pk[*]} " == *" iproute2 "* ]] || pk+=(iproute2)
+    else
+      pk+=("$c")
+    fi
   done
   [[ -s /etc/ssl/certs/ca-certificates.crt || -s /etc/ssl/cert.pem ]] || pk+=(ca-certificates)
+  if ! command -v sha256sum >/dev/null; then
+    [[ $OS == debian ]] && pk+=(coreutils) || pk+=(busybox)
+  fi
   [[ ${#pk[@]} -eq 0 ]] && return 0
   info "正在安装必要依赖：${pk[*]}…"
   if [[ $OS == debian ]]; then
@@ -442,9 +461,13 @@ init_dirs() {
 _download_sb() { # $1=ver $2=target $3=tmp_dir [$4=expected_sha256]
   local pkg="sing-box-$1-linux-$2"
   local url="https://github.com/SagerNet/sing-box/releases/download/v$1/$pkg.tar.gz"
-  local expected=${4:-} actual bin_path new_ver err_out
+  local expected=${4:-} actual bin_path new_ver err_out dl_err
   info "正在下载 sing-box v$1（$2）…"
-  curl -fsSL -o "$3/sb.tar.gz" "$url" 2>/dev/null || { err "安装包下载失败"; return 1; }
+  if ! dl_err=$(curl -fsSL -o "$3/sb.tar.gz" "$url" 2>&1); then
+    err "安装包下载失败（$url）"
+    [[ -n $dl_err ]] && printf '  %s\n' "$dl_err" | head -n 2
+    return 1
+  fi
   if [[ -n $expected ]]; then
     info "正在校验安装包 SHA256…"
     actual=$(sha256sum "$3/sb.tar.gz" | awk '{print tolower($1)}')
@@ -520,11 +543,14 @@ install_sb() {
 }
 
 # ───────── 配置生成（严格遵循 sing-box 官方文档 1.14+ 标准）─────────
+_has_v4_default() { ip -4 route show default 2>/dev/null | grep -q .; }
+_has_v6_default() { ip -6 route show default 2>/dev/null | grep -q .; }
+
 _listen_mode() {
   if ! grep -q . /proc/net/if_inet6 2>/dev/null; then
     echo v4
-  elif [[ $(cat /proc/sys/net/ipv6/bindv6only 2>/dev/null) == 1 ]] && ip -4 route show default 2>/dev/null | grep -q .; then
-    if ip -6 route show default 2>/dev/null | grep -q .; then
+  elif [[ $(cat /proc/sys/net/ipv6/bindv6only 2>/dev/null) == 1 ]] && _has_v4_default; then
+    if _has_v6_default; then
       echo dual_split
     else
       echo v4
@@ -538,14 +564,27 @@ _listen_label() {
   case $(_listen_mode) in
     v4) echo "仅 IPv4 (0.0.0.0)" ;;
     dual_split) echo "分栈双听 (0.0.0.0 + ::)" ;;
-    *) echo "双栈监听 (::)" ;;
+    *)
+      if _has_v6_default && _has_v4_default; then
+        echo "双栈监听 (::)"
+      elif _has_v6_default; then
+        echo "仅 IPv6 (::)"
+      else
+        echo "仅 IPv4 (:: 兼容)"
+      fi
+      ;;
   esac
 }
 
 gen_config() {
-  jq --arg mode "$(_listen_mode)" '
+  local mode resolve_strategy=""
+  mode=$(_listen_mode)
+  if [[ $mode == v4 ]] || ! _has_v6_default; then
+    resolve_strategy="ipv4_only"
+  fi
+  jq --arg mode "$mode" --arg rs "$resolve_strategy" '
     def tls($alpn):
-      {enabled: true, server_name: .sni, certificate_path: .cert, key_path: .key}
+      {enabled: true, server_name: .sni, min_version: "1.2", certificate_path: .cert, key_path: .key}
       + (if $alpn != null then {alpn: $alpn} else {} end);
     {
       log: {level: "warn", timestamp: true},
@@ -590,6 +629,7 @@ gen_config() {
           {
             type: "hysteria2", listen_port: .port,
             users: [{name: .tag, password: .password}],
+            ignore_client_bandwidth: true,
             bbr_profile: (.bbr_profile // "standard"),
             tls: tls(["h3"])
           }
@@ -619,7 +659,7 @@ gen_config() {
       route: {
         rules: [
           {action: "sniff"},
-          {action: "resolve"},
+          (if $rs != "" then {action: "resolve", strategy: $rs} else {action: "resolve"} end),
           {ip_is_private: true, action: "reject"}
         ],
         final: "direct",
@@ -632,25 +672,35 @@ gen_config() {
 apply() {
   info "正在校验并应用配置…"
   gen_config || { err "生成配置文件失败"; rm -f "$CONF_TMP"; return 1; }
-  local out i ok_cnt=0
+  local out i ok_cnt=0 conf_bak=""
   if ! out=$("$SB_BIN" check -c "$CONF_TMP" 2>&1); then
     err "配置校验未通过："
     printf '%s\n' "$out"
     rm -f "$CONF_TMP"
     return 1
   fi
+  if [[ -z ${PENDING_BAK:-} && -f $CONF ]]; then
+    conf_bak="$RUN_TMP/config.prev.$$"
+    cp -a "$CONF" "$conf_bak" 2>/dev/null || conf_bak=""
+  fi
   if ! { chmod 600 "$CONF_TMP" && mv "$CONF_TMP" "$CONF"; }; then
     err "写入配置文件失败"
-    rm -f "$CONF_TMP"
+    rm -f "$CONF_TMP" "$conf_bak"
     return 1
   fi
   CONF_DIRTY=1
   if (($(node_count) == 0)); then
-    svc_ctl stop || true
-    PENDING_BAK=""
-    CONF_DIRTY=0
-    ok "当前无可用节点，已自动停止服务"
-    return 0
+    if svc_ctl stop; then
+      rm -f "$conf_bak"
+      PENDING_BAK=""
+      CONF_DIRTY=0
+      ok "当前无可用节点，已自动停止服务"
+      return 0
+    fi
+    [[ -n $conf_bak && -f $conf_bak ]] && mv -f "$conf_bak" "$CONF" 2>/dev/null || true
+    [[ -n $PENDING_BAK ]] || CONF_DIRTY=0
+    err "停止服务失败，请手动检查服务状态"
+    return 1
   fi
   if svc_ctl restart; then
     for i in 1 2 3 4 5 6; do
@@ -659,6 +709,7 @@ apply() {
         ((ok_cnt++))
         if ((ok_cnt >= 2)); then
           svc_ctl enable || warn "开启开机自启失败，请手动检查服务状态"
+          rm -f "$conf_bak"
           PENDING_BAK=""
           CONF_DIRTY=0
           ok "配置已生效，服务运行正常"
@@ -669,7 +720,11 @@ apply() {
       fi
     done
   fi
-  [[ -n $PENDING_BAK ]] || CONF_DIRTY=0
+  if [[ -z $PENDING_BAK ]]; then
+    CONF_DIRTY=0
+    [[ -n $conf_bak && -f $conf_bak ]] && mv -f "$conf_bak" "$CONF" 2>/dev/null || true
+  fi
+  rm -f "$conf_bak"
   err "服务未能稳定启动："
   svc_logs 10
   return 1
@@ -685,7 +740,7 @@ valid_sni() {
     && [[ $1 =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] \
     && [[ $1 != *..* && $1 != *.-* && $1 != *-.* ]]
 }
-valid_path() { [[ $1 == /* && ! $1 =~ [[:space:]] ]]; }
+valid_path() { [[ $1 == /* && ! $1 =~ [[:space:][:cntrl:]] ]]; }
 valid_cred() { [[ -n $1 && ! $1 =~ [[:cntrl:]] ]]; }
 valid_uuid() { [[ $1 =~ ^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$ ]]; }
 valid_sid() { [[ $1 =~ ^([0-9a-fA-F]{2}){1,8}$ ]]; }
@@ -713,13 +768,14 @@ _rand_pw() {
 
 check_reality_sni() {
   local sni=$1 rc=0
-  curl -sI -m 3 -o /dev/null --tlsv1.3 "https://$sni" 2>/dev/null || rc=$?
-  ((rc != 0 && rc != 2)) && warn "本机访问 https://$sni (TLS 1.3) 未成功响应，请确认目标域名可达且支持 TLS 1.3"
+  curl -sI -m 3 -o /dev/null --tlsv1.3 --http2 "https://$sni" 2>/dev/null || rc=$?
+  ((rc == 2)) && { rc=0; curl -sI -m 3 -o /dev/null --tlsv1.3 "https://$sni" 2>/dev/null || rc=$?; }
+  ((rc != 0 && rc != 2)) && warn "本机访问 https://$sni (TLS 1.3 / HTTP/2) 未成功响应，请确认目标域名可达且支持 TLS 1.3"
   return 0
 }
 
 port_free() { # $1=port $2=tcp|udp|both [$3=豁免的本节点原端口 [$4=排除的节点索引]]
-  local p=$1 l4=${2:-both} own=${3:-} self=${4:--1}
+  local p=$1 l4=${2:-both} own=${3:-} self=${4:--1} conflict
   valid_port "$p" || return 1
   if [[ -z $own || $p != "$own" ]]; then
     ss -lntu 2>/dev/null | awk -v p="$p" -v l4="$l4" '
@@ -730,13 +786,17 @@ port_free() { # $1=port $2=tcp|udp|both [$3=豁免的本节点原端口 [$4=排�
       END { exit !found }
     ' && return 1
   fi
-  ! jq -e --argjson p "$p" --arg l4 "$l4" --argjson self "$self" '
+  [[ -s $NODES ]] || return 0
+  conflict=$(jq -r --argjson p "$p" --arg l4 "$l4" --argjson self "$self" '
     def l4of: if .type == "hysteria2" or .type == "tuic" then "udp"
               elif .type == "shadowsocks" or .type == "socks" then "both"
               else "tcp" end;
-    to_entries | any(.[]; .key != $self and .value.port == $p
-      and ($l4 == "both" or (.value | l4of) == "both" or (.value | l4of) == $l4))
-  ' "$NODES" >/dev/null 2>&1
+    if type != "array" then "error"
+    else (to_entries | any(.[]; .key != $self and .value.port == $p
+      and ($l4 == "both" or (.value | l4of) == "both" or (.value | l4of) == $l4)) | tostring)
+    end
+  ' "$NODES" 2>/dev/null) || return 1
+  [[ $conflict == false ]]
 }
 
 ask_port() { # $1=协议类型 [$2=当前端口 [$3=豁免原端口 [$4=排除索引]]] -> PORT；1=未改 2=取消
@@ -765,14 +825,14 @@ ask_port() { # $1=协议类型 [$2=当前端口 [$3=豁免原端口 [$4=排除�
 }
 
 ask_sni() { # $1=提示 $2=变量名 [$3=默认值] [$4=opts]
-  local var=${2:-SNI} def=${3:-$DEFAULT_SNI}
-  ask_valid "$1" "$def" valid_sni "域名 / SNI 格式无效（须为合法域名且不能为纯 IP）" "${4:-}" || return $?
+  local var=${2:-SNI} def=${3:-$DEFAULT_SNI} opts=${4:-}
+  ask_valid "$1" "$def" valid_sni "域名 / SNI 格式无效（须为合法域名且不能为纯 IP）" "${opts:+$opts }trim" || return $?
   printf -v "$var" '%s' "$REPLY"
 }
 
 ask_path() { # $1=提示 $2=默认值 $3=变量名 [$4=opts]
-  local var=${3:-WPATH}
-  ask_valid "$1" "$2" valid_path "路径须以 / 开头且不能包含空白字符" "${4:-}" || return $?
+  local var=${3:-WPATH} opts=${4:-}
+  ask_valid "$1" "$2" valid_path "路径须以 / 开头且不能包含空白字符" "${opts:+$opts }trim" || return $?
   printf -v "$var" '%s' "$REPLY"
 }
 
@@ -811,9 +871,10 @@ gen_self_cert() { # $1=sni -> 设置 CERT 和 KEY
 }
 
 cleanup_unused_certs() {
-  [[ -d $CERT_DIR && -f $NODES ]] || return 0
+  [[ -d $CERT_DIR && -s $NODES ]] || return 0
   local f used
-  used=$(jq -r '[.[].cert, .[].key] | flatten | map(select(type == "string" and length > 0)) | .[]' "$NODES" 2>/dev/null)
+  jq -e 'type == "array"' "$NODES" >/dev/null 2>&1 || return 0
+  used=$(jq -r '[.[].cert, .[].key] | flatten | map(select(type == "string" and length > 0)) | .[]' "$NODES" 2>/dev/null) || return 0
   for f in "$CERT_DIR"/*.crt "$CERT_DIR"/*.key; do
     [[ -e $f ]] || continue
     grep -Fqx "$f" <<<"$used" || rm -f "$f"
@@ -826,7 +887,7 @@ ask_cert() { # $1=1 显示取消提示 [$2=默认SNI]；返回 0=成功 1=错误
   ask_sni "域名 / SNI$sfx" SNI "$def_sni" || return 2
   while :; do
     ask_c "证书路径（留空自动自签${sfx:+，0 取消}）" "" || return 2
-    CERT=$REPLY
+    CERT=$(_trim_ws "$REPLY")
     if [[ -z $CERT ]]; then
       gen_self_cert "$SNI" || return 1
       INSECURE=1
@@ -835,7 +896,7 @@ ask_cert() { # $1=1 显示取消提示 [$2=默认SNI]；返回 0=成功 1=错误
       return 0
     fi
     ask_c "私钥路径$sfx" "" || return 2
-    KEY=$REPLY
+    KEY=$(_trim_ws "$REPLY")
     [[ $CERT == "~/"* ]] && CERT="$HOME/${CERT#\~/}"
     [[ $KEY == "~/"* ]] && KEY="$HOME/${KEY#\~/}"
     if [[ ! -f $CERT || ! -f $KEY ]]; then
@@ -1063,17 +1124,25 @@ add_ss() {
 }
 
 _add_tls_pw() { # $1=type $2=tag前缀
-  ui_step 1 3 "监听端口"
+  local steps=3
+  [[ $1 == hysteria2 ]] && steps=4
+  ui_step 1 "$steps" "监听端口"
   ask_port "$1" || return 2
-  ui_step 2 3 "域名与 TLS 证书"
+  ui_step 2 "$steps" "域名与 TLS 证书"
   ask_cert || return $?
-  ui_step 3 3 "连接密码"
+  if [[ $1 == hysteria2 ]]; then
+    ui_step 3 "$steps" "BBR 拥塞控制配置"
+    pick_hy2_bbr "standard" || return 2
+    ui_step 4 "$steps" "连接密码"
+  else
+    ui_step 3 "$steps" "连接密码"
+  fi
   local p
   ask_cred "连接密码" "$(rnd 16)" p || return 2
-  jqw --arg t "$1" --arg pfx "$2" --argjson port "$PORT" --arg p "$p" \
+  jqw --arg t "$1" --arg pfx "$2" --argjson port "$PORT" --arg p "$p" --arg bbr "${HY2_BBR:-standard}" \
     --arg c "$CERT" --arg k "$KEY" --arg sni "$SNI" --arg h "$HOST" --argjson i "$INSECURE" \
     '. + [{type:$t,tag:($pfx+"-"+($port|tostring)),port:$port,password:$p,cert:$c,key:$k,sni:$sni,host:$h,insecure:$i}
-     + (if $t=="hysteria2" then {bbr_profile:"standard"} else {} end)]'
+     + (if $t=="hysteria2" then {bbr_profile:$bbr} else {} end)]'
 }
 
 add_tuic() {
@@ -1424,7 +1493,7 @@ menu_links() {
 # ───────── 编辑节点 ─────────
 node_fields() {
   case $_N_TYPE in
-    socks) FIELDS=("port:监听端口" "user:用户名" "pass:密码") ;;
+    socks) FIELDS=("port:监听端口" "_local:监听范围" "user:用户名" "pass:密码") ;;
     shadowsocks) FIELDS=("port:监听端口" "method:加密方式" "password:密码") ;;
     trojan | anytls) FIELDS=("port:监听端口" "password:连接密码" "sni:域名 / SNI" "_cert:TLS 证书") ;;
     hysteria2) FIELDS=("port:监听端口" "password:连接密码" "bbr_profile:BBR 配置" "sni:域名 / SNI" "_cert:TLS 证书") ;;
@@ -1437,6 +1506,7 @@ node_fields() {
 _field_display() { # 读取 node_load 缓存后的字段展示值
   case $1 in
     port) echo "$_N_PORT" ;;
+    _local) [[ $_N_LOCAL == 1 ]] && echo "仅本机 127.0.0.1" || echo "公网监听" ;;
     user) echo "$_N_USER" ;;
     pass) echo "$_N_PASS" ;;
     method) echo "$_N_METHOD" ;;
@@ -1543,6 +1613,17 @@ edit_field() {
       ask_cred "$lbl（0 取消）" "$([[ $k == pass ]] && echo "$_N_PASS" || echo "$_N_USER")" new_val "reject_same" || return 1
       setf "$IDX" "$k" "$new_val" || return 1
       EDIT_NOTICE="${lbl#新}已更新"
+      ;;
+    _local)
+      local loc=$_N_LOCAL host=""
+      pick_menu "$_N_LOCAL" loc \
+        "0:公网监听:0.0.0.0 / ::" \
+        "1:仅本机 127.0.0.1:推荐用于隧道落地" || return 1
+      [[ $loc == "$_N_LOCAL" ]] && return 1
+      ((loc == 1)) && host="127.0.0.1"
+      jqw --argjson i "$IDX" --argjson loc "$loc" --arg h "$host" \
+        '.[$i].local=$loc | if $h != "" then .[$i].host=$h else del(.[$i].host) end' || return 1
+      EDIT_NOTICE="监听范围已切换为 $([[ $loc == 1 ]] && echo "仅本机 127.0.0.1" || echo "公网监听")"
       ;;
   esac
 }
@@ -1758,6 +1839,15 @@ header() {
     case $(_listen_mode) in
       v4) lmode="仅 IPv4" ;;
       dual_split) lmode="分栈" ;;
+      *)
+        if _has_v6_default && _has_v4_default; then
+          lmode="双栈"
+        elif _has_v6_default; then
+          lmode="仅 IPv6"
+        else
+          lmode="仅 IPv4"
+        fi
+        ;;
     esac
     [[ -n $SB_VER ]] || SB_VER=$(sb_version)
     local v=${SB_VER:-?}
@@ -1776,8 +1866,67 @@ header() {
   echo
 }
 
+upgrade_sb_safe() { # 安全升级/重装内核：返回 0=成功 1=失败 2=取消
+  local urc=0 sb_bak=""
+  sb_installed && { sb_bak="$RUN_TMP/sing-box.bak"; cp -a "$SB_BIN" "$sb_bak" 2>/dev/null || sb_bak=""; }
+  install_sb || urc=$?
+  if ((urc == 0)); then
+    echo
+    if ! apply && [[ -n $sb_bak && -f $sb_bak ]]; then
+      warn "新内核应用配置失败，正在回滚至旧版本内核…"
+      if install -m755 "$sb_bak" "$SB_BIN" 2>/dev/null; then
+        SB_VER=$(sb_version)
+        apply || err "回滚旧内核失败，请手动检查"
+      else
+        err "回滚旧内核失败，请手动检查"
+      fi
+      rm -f "$sb_bak"
+      return 1
+    fi
+    rm -f "$sb_bak"
+    return 0
+  fi
+  rm -f "$sb_bak"
+  return "$urc"
+}
+
+update_panel() {
+  title "更新面板"
+  [[ -n $SCRIPT_URL ]] || { err "未配置脚本更新地址"; pause; return; }
+  info "正在下载最新面板脚本…"
+  local tmp_sh="$RUN_TMP/sb.new.sh" target="/usr/local/bin/sb"
+  if [[ -f $0 && $(readlink -f "$0" 2>/dev/null) != /usr/local/bin/sb ]]; then
+    target=$(readlink -f "$0" 2>/dev/null || printf '%s' "$0")
+  fi
+  if ! curl -fsSL -m 15 "$SCRIPT_URL" -o "$tmp_sh" 2>/dev/null \
+    || ! head -n 1 "$tmp_sh" 2>/dev/null | grep -q '^#!' \
+    || ! bash -n "$tmp_sh" 2>/dev/null; then
+    rm -f "$tmp_sh"
+    err "下载或校验面板脚本失败"
+    pause
+    return
+  fi
+  if [[ -f $target ]] && cmp -s "$tmp_sh" "$target" 2>/dev/null; then
+    rm -f "$tmp_sh"
+    ok "当前面板已是最新版本"
+    pause
+    return
+  fi
+  if install -m755 "$tmp_sh" "$target" 2>/dev/null; then
+    [[ $target != /usr/local/bin/sb && -x /usr/local/bin/sb ]] && install -m755 "$tmp_sh" /usr/local/bin/sb 2>/dev/null || true
+    rm -rf "${RUN_TMP:-}"
+    ok "面板脚本已更新，正在重新启动…"
+    sleep_frac 0.6
+    exec 9>&- 2>/dev/null || true
+    exec "$target"
+  fi
+  rm -f "$tmp_sh"
+  err "写入面板文件失败"
+  pause
+}
+
 main_menu() {
-  local c toast_msg="" urc sb_bak=""
+  local c toast_msg="" urc
   while :; do
     header
     printf "  "
@@ -1790,7 +1939,7 @@ main_menu() {
     printf "    ${C}[5]${N}  "; pad_print "分享链接" 21; printf "${D}[0]  退出面板${N}\n"
     echo
     printf "  %s\n" "$RULE"
-    printf "  ${D}单键直达 · 按 [0/q/Esc] 退出${N}\n"
+    printf "  ${D}单键直达 · ${C}[u]${N}${D} 更新面板 · [0/q/Esc] 退出${N}\n"
     show_toast err "$toast_msg"
     toast_msg=""
     prompt_key || exit 0
@@ -1807,32 +1956,13 @@ main_menu() {
       8)
         title "更新内核"
         urc=0
-        sb_bak=""
-        sb_installed && { sb_bak="$RUN_TMP/sing-box.bak"; cp -a "$SB_BIN" "$sb_bak" 2>/dev/null || sb_bak=""; }
-        install_sb || urc=$?
-        if ((urc == 0)); then
-          echo
-          if ! apply && [[ -n $sb_bak && -f $sb_bak ]]; then
-            warn "新内核应用配置失败，正在回滚至旧版本内核…"
-            if install -m755 "$sb_bak" "$SB_BIN" 2>/dev/null; then
-              SB_VER=$(sb_version)
-              apply || err "回滚旧内核失败，请手动检查"
-            else
-              err "回滚旧内核失败，请手动检查"
-            fi
-          fi
-          rm -f "$sb_bak"
-          pause
-        elif ((urc == 1)); then
-          rm -f "$sb_bak"
-          pause
-        else
-          rm -f "$sb_bak"
-        fi
+        upgrade_sb_safe || urc=$?
+        ((urc != 2)) && pause
         ;;
+      u | U) update_panel ;;
       9) uninstall ;;
       0 | q | Q | ESC) clr; exit 0 ;;
-      *) toast_msg="无效按键，请按 0-9" ;;
+      *) toast_msg="无效按键，请按 0-9 或 u" ;;
     esac
   done
 }
@@ -1855,8 +1985,9 @@ else
     echo
     if confirm "是否立即升级内核到最新版本？"; then
       echo
-      install_sb || exit 1
-      (($(node_count) > 0)) && { echo; apply || true; }
+      urc=0
+      upgrade_sb_safe || urc=$?
+      ((urc == 1)) && exit 1
       sleep_frac 0.6
     fi
   fi
@@ -1872,15 +2003,25 @@ if [[ $0 != bash && $0 != -bash && -f $0 && $(readlink -f "$0") != /usr/local/bi
       sleep_frac 0.8
     }
   fi
-elif [[ ! -x /usr/local/bin/sb && (! -f $0 || $0 == bash || $0 == -bash) && -n $SCRIPT_URL ]]; then
-  echo
-  if confirm "是否安装快捷命令 sb（便于后续一键启动）？"; then
-    if curl -fsSL "$SCRIPT_URL" -o "$RUN_TMP/sb.sh" 2>/dev/null && head -n 1 "$RUN_TMP/sb.sh" | grep -q '^#!'; then
-      install -m755 "$RUN_TMP/sb.sh" /usr/local/bin/sb 2>/dev/null && ok "快捷命令 sb 已安装"
-    else
-      err "快捷命令下载失败"
+elif [[ (! -f $0 || $0 == bash || $0 == -bash) && -n $SCRIPT_URL ]]; then
+  if [[ ! -x /usr/local/bin/sb ]]; then
+    echo
+    if confirm "是否安装快捷命令 sb（便于后续一键启动）？"; then
+      if curl -fsSL -m 10 "$SCRIPT_URL" -o "$RUN_TMP/sb.sh" 2>/dev/null \
+        && head -n 1 "$RUN_TMP/sb.sh" | grep -q '^#!' && bash -n "$RUN_TMP/sb.sh" 2>/dev/null; then
+        install -m755 "$RUN_TMP/sb.sh" /usr/local/bin/sb 2>/dev/null && ok "快捷命令 sb 已安装"
+      else
+        err "快捷命令下载失败"
+      fi
+      sleep_frac 0.8
     fi
-    sleep_frac 0.8
+  elif curl -fsSL -m 5 "$SCRIPT_URL" -o "$RUN_TMP/sb.sh" 2>/dev/null \
+    && head -n 1 "$RUN_TMP/sb.sh" | grep -q '^#!' && bash -n "$RUN_TMP/sb.sh" 2>/dev/null \
+    && ! cmp -s "$RUN_TMP/sb.sh" /usr/local/bin/sb 2>/dev/null; then
+    install -m755 "$RUN_TMP/sb.sh" /usr/local/bin/sb 2>/dev/null && {
+      note "已同步更新快捷命令 sb"
+      sleep_frac 0.8
+    }
   fi
 fi
 main_menu
