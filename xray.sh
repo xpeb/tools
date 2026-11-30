@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Xray-core 现代交互式面板（支持 Debian systemd / Alpine OpenRC，Alpine 需预装 bash）
-# 支持协议：VLESS (Reality: RAW/XHTTP) / Hysteria2 / Trojan (TLS) / VMess (WS+TLS) / Shadowsocks / SOCKS5
+# 支持协议：VLESS (Reality / VLESS Encryption / VLESS Encryption + Reality: RAW/XHTTP) / Hysteria2 / Trojan (TLS) / VMess (WS+TLS) / Shadowsocks / SOCKS5
 
 export PATH="$PATH:/usr/local/sbin:/usr/sbin:/sbin"
 
@@ -372,7 +372,8 @@ svc_ctl() { # is-active | is-enabled | enable | disable | restart | stop
       disable) rc-update del xray default >/dev/null 2>&1 ;;
       restart)
         rc-service xray stop >/dev/null 2>&1 || true
-        rc-service xray start >/dev/null 2>&1
+        rc-service xray start >/dev/null 2>&1 \
+          || { rc-service xray zap >/dev/null 2>&1 || true; rc-service xray start >/dev/null 2>&1; }
         ;;
       stop)
         rc-service xray status >/dev/null 2>&1 || return 0
@@ -439,9 +440,9 @@ _download_xray() { # $1=ver $2=arch $3=tmp_dir
   local expected actual
   command -v sha256sum >/dev/null || { err "缺少 sha256sum 工具，无法校验安装包"; return 1; }
   info "正在下载 Xray-core v$1（$2）…"
-  curl -fsSL -o "$3/xr.zip" "$base_url" 2>/dev/null || { err "安装包下载失败"; return 1; }
+  curl -fsSL --connect-timeout 15 --max-time 300 -o "$3/xr.zip" "$base_url" 2>/dev/null || { err "安装包下载失败"; return 1; }
   info "正在校验安装包 SHA256…"
-  curl -fsSL -o "$3/xr.zip.dgst" "$base_url.dgst" 2>/dev/null || { err "校验文件下载失败，已中止安装"; return 1; }
+  curl -fsSL --connect-timeout 10 --max-time 30 -o "$3/xr.zip.dgst" "$base_url.dgst" 2>/dev/null || { err "校验文件下载失败，已中止安装"; return 1; }
   expected=$(awk -F'=' '/^SHA2?-?256[[:space:]]*=/{gsub(/[[:space:]]/, "", $2); print tolower($2); exit}' "$3/xr.zip.dgst")
   [[ -n $expected ]] || { err "无法解析安装包 SHA256 校验值"; return 1; }
   actual=$(sha256sum "$3/xr.zip" | awk '{print tolower($1)}')
@@ -493,8 +494,8 @@ install_xray() {
 _listen_mode() {
   if ! grep -q . /proc/net/if_inet6 2>/dev/null; then
     echo v4
-  elif [[ $(cat /proc/sys/net/ipv6/bindv6only 2>/dev/null) == 1 ]] && ip -4 route show default 2>/dev/null | grep -q .; then
-    if ip -6 route show default 2>/dev/null | grep -q .; then
+  elif [[ $(cat /proc/sys/net/ipv6/bindv6only 2>/dev/null) == 1 ]] && ip -4 addr show scope global 2>/dev/null | grep -q .; then
+    if ip -6 addr show scope global 2>/dev/null | grep -q .; then
       echo dual_split
     else
       echo v4
@@ -526,33 +527,43 @@ gen_config() {
       elif .type == "shadowsocks" then
         {
           port: .port, protocol: "shadowsocks",
-          settings: {network: "tcp,udp", method: .method, password: .password}
+          settings: (
+            {network: "tcp,udp", method: .method, password: .password}
+            + (if (.method | startswith("2022-blake3-")) then {} else {ivCheck: true} end)
+          )
         }
       elif .type == "trojan" then
         {
           port: .port, protocol: "trojan",
           settings: {users: [{password: .password}]},
           streamSettings: {
-            network: "raw", security: "tls",
-            tlsSettings: {alpn: ["h2", "http/1.1"], certificates: [{certificateFile: .cert, keyFile: .key}]}
+            method: "raw", security: "tls",
+            tlsSettings: {minVersion: "1.2", alpn: ["h2", "http/1.1"], certificates: [{certificateFile: .cert, keyFile: .key}]}
           }
         }
       elif .type == "vless" then
+        (.security // "reality") as $sec |
+        (.transport // "raw") as $tr |
         {
           port: .port, protocol: "vless",
           settings: {
-            users: [(if (.transport // "raw") == "xhttp" then {id: .uuid} else {id: .uuid, flow: "xtls-rprx-vision"} end)],
-            decryption: "none"
+            users: [(if $tr == "xhttp" then {id: .uuid} else {id: .uuid, flow: "xtls-rprx-vision"} end)],
+            decryption: (.dec // "none")
           },
           streamSettings: (
             {
-              network: (.transport // "raw"),
-              security: "reality",
-              realitySettings: {
-                target: (.sni + ":443"), serverNames: [.sni],
-                privateKey: .priv, shortIds: [.sid]
-              }
-            } + (if (.transport // "raw") == "xhttp" then {xhttpSettings: ({path: (.path // "/")} + (if (.xhost // "") != "" then {host: .xhost} else {} end))} else {} end)
+              method: $tr,
+              security: $sec
+            }
+            + (if $sec == "reality" then {
+                realitySettings: {
+                  show: false, target: (.sni + ":443"), serverNames: [.sni],
+                  privateKey: .priv, shortIds: [.sid]
+                }
+              } else {} end)
+            + (if $tr == "xhttp" then {
+                xhttpSettings: ({path: (.path // "/")} + (if (.xhost // "") != "" then {host: .xhost} else {} end))
+              } else {} end)
           )
         }
       elif .type == "vmess" then
@@ -560,10 +571,10 @@ gen_config() {
           port: .port, protocol: "vmess",
           settings: {users: [{id: .uuid}]},
           streamSettings: {
-            network: "websocket",
+            method: "websocket",
             wsSettings: {path: .path},
             security: "tls",
-            tlsSettings: {alpn: ["http/1.1"], certificates: [{certificateFile: .cert, keyFile: .key}]}
+            tlsSettings: {minVersion: "1.2", alpn: ["http/1.1"], certificates: [{certificateFile: .cert, keyFile: .key}]}
           }
         }
       elif .type == "hysteria2" then
@@ -571,10 +582,10 @@ gen_config() {
           port: .port, protocol: "hysteria",
           settings: {version: 2, users: [{auth: .password}]},
           streamSettings: {
-            network: "hysteria",
-            hysteriaSettings: {version: 2},
+            method: "hysteria",
+            hysteriaSettings: {version: 2, udpIdleTimeout: 60},
             security: "tls",
-            tlsSettings: {alpn: ["h3"], certificates: [{certificateFile: .cert, keyFile: .key}]}
+            tlsSettings: {minVersion: "1.3", alpn: ["h3"], certificates: [{certificateFile: .cert, keyFile: .key}]}
           }
         }
       else empty end) as $base |
@@ -625,6 +636,11 @@ apply() {
   if ! out=$("$XR_BIN" run -test -c "$CONF_TMP" 2>&1); then
     err "配置校验未通过："
     printf '%s\n' "$out"
+    local v
+    v=$(xr_version)
+    if [[ $v =~ ^([0-9]+) ]] && ((BASH_REMATCH[1] < 26)); then
+      warn "当前 Xray-core v$v 低于 v26，请先返回主菜单执行「更新内核」"
+    fi
     rm -f "$CONF_TMP"
     return 1
   fi
@@ -669,7 +685,7 @@ rnd() { tr -dc 'A-Za-z0-9' </dev/urandom | head -c "${1:-16}"; }
 valid_port() { [[ $1 =~ ^[0-9]{1,5}$ ]] && ((10#$1 >= 1 && 10#$1 <= 65535)); }
 valid_sni() { [[ ${#1} -le 253 && $1 =~ ^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z][A-Za-z0-9-]{0,61}[A-Za-z0-9]$ ]]; }
 valid_path() { [[ $1 == /* && ! $1 =~ [[:space:]] ]]; }
-valid_cred() { [[ -n $1 && ! $1 =~ [[:cntrl:]] ]]; }
+valid_cred() { [[ -n $1 && ! $1 =~ [[:cntrl:]] && $1 =~ [^[:space:]] ]]; }
 valid_uuid() { [[ $1 =~ ^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$ ]]; }
 valid_sid() { [[ $1 =~ ^([0-9a-fA-F]{2}){1,8}$ ]]; }
 valid_ss2022_psk() {
@@ -692,13 +708,13 @@ check_reality_sni() {
 }
 
 port_free() { # $1=port $2=tcp|udp|both(默认 both)
-  local p=$1 l4=${2:-both} ss_opt="-lntu" col=5
+  local p=$1 l4=${2:-both} ss_opt="-lntu"
   valid_port "$p" || return 1
   case $l4 in
-    tcp) ss_opt="-lnt"; col=4 ;;
-    udp) ss_opt="-lnu"; col=4 ;;
+    tcp) ss_opt="-lnt" ;;
+    udp) ss_opt="-lnu" ;;
   esac
-  ! ss "$ss_opt" 2>/dev/null | awk -v c="$col" 'NR>1{print $c}' | grep -qE ":$p$" \
+  ! ss "$ss_opt" 2>/dev/null | awk 'NR>1{print $(NF-1)}' | grep -qE ":$p$" \
     && ! jq -e --argjson p "$p" --arg l4 "$l4" '
       def l4of: if .type == "hysteria2" then "udp"
                 elif .type == "shadowsocks" or .type == "socks" then "both"
@@ -849,13 +865,15 @@ node_load() { # 单次 jq 加载 $1(默认 IDX) 节点全部字段到 _N_* 变�
   raw=$(jq -r --argjson i "$i" '
     (.[$i] // {}) | [
       (.tag // ""), (.type // ""), (.port // "" | tostring), (.transport // "raw"),
+      (.security // "reality"), (.dec // ""), (.enc // ""),
       (.sni // ""), (.host // ""), (.insecure // 0 | tostring), (.local // 0 | tostring),
       (.user // ""), (.pass // ""), (.method // ""), (.password // ""),
       (.uuid // ""), (.pub // ""), (.sid // ""), (.path // ""), (.xhost // "")
     ] | join("\u001f")
   ' "$NODES")
-  IFS=$'\x1f' read -r _N_TAG _N_TYPE _N_PORT _N_TR _N_SNI _N_HOST _N_INSEC _N_LOCAL \
-    _N_USER _N_PASS _N_METHOD _N_PW _N_UUID _N_PUB _N_SID _N_PATH _N_XHOST <<<"$raw"
+  IFS=$'\x1f' read -r _N_TAG _N_TYPE _N_PORT _N_TR _N_SEC _N_DEC _N_ENC \
+    _N_SNI _N_HOST _N_INSEC _N_LOCAL _N_USER _N_PASS _N_METHOD _N_PW \
+    _N_UUID _N_PUB _N_SID _N_PATH _N_XHOST <<<"$raw"
 }
 
 choose_node() { # 交互选择节点并设置 IDX；取消返回 1
@@ -909,12 +927,136 @@ gen_reality() {
   RSID=$(openssl rand -hex 4)
 }
 
+gen_vlessenc() { # $1=pq|x25519 $2=native|xorpub|random -> 设置 VENC_DEC 和 VENC_ENC
+  local auth=$1 mode=$2 out parsed
+  out=$("$XR_BIN" vlessenc 2>/dev/null) || {
+    err "生成 VLESS Encryption 密钥失败，请确认当前 Xray-core 版本支持 vlessenc（建议先更新内核）"
+    return 1
+  }
+  parsed=$(awk -F'"' -v target="$auth" '
+    /^Authentication:/ {
+      if ($0 ~ /ML-KEM-768/ || ($0 ~ /Post-Quantum/ && $0 !~ /not Post-Quantum/)) sec="pq"
+      else if ($0 ~ /X25519/) sec="x25519"
+      else sec=""
+      next
+    }
+    sec == target && $2 == "decryption" { dec=$4 }
+    sec == target && $2 == "encryption" { enc=$4 }
+    END { print dec "\t" enc }
+  ' <<<"$out")
+  IFS=$'\t' read -r VENC_DEC VENC_ENC <<<"$parsed"
+  if [[ -z $VENC_DEC || -z $VENC_ENC ]]; then
+    err "解析 xray vlessenc 输出失败，请确认当前 Xray-core 版本支持 vlessenc"
+    return 1
+  fi
+  if [[ $VENC_DEC =~ ^([^.]+)\.(native|xorpub|random)\.(.+)$ ]]; then
+    VENC_DEC="${BASH_REMATCH[1]}.$mode.${BASH_REMATCH[3]}"
+  fi
+  if [[ $VENC_ENC =~ ^([^.]+)\.(native|xorpub|random)\.(.+)$ ]]; then
+    VENC_ENC="${BASH_REMATCH[1]}.$mode.${BASH_REMATCH[3]}"
+  fi
+}
+
+_vless_has_enc() { [[ -n ${1:-$_N_DEC} && ${1:-$_N_DEC} != none ]]; }
+
+_vless_sec_key() { # [$1=sec] [$2=dec] -> reality|vlessenc|vlessenc_reality
+  local sec=${1:-$_N_SEC} dec=${2:-$_N_DEC}
+  if _vless_has_enc "$dec"; then
+    [[ $sec == reality ]] && echo vlessenc_reality || echo vlessenc
+  else
+    echo reality
+  fi
+}
+
+_vless_sec_label() {
+  case $(_vless_sec_key "$@") in
+    vlessenc) echo "VLESS Encryption" ;;
+    vlessenc_reality) echo "VLESS Encryption + Reality" ;;
+    *) echo "Reality" ;;
+  esac
+}
+
+_vless_enc_label() { # $1=enc字符串 -> 可读摘要
+  local enc=$1 alg="X25519" mode=""
+  ((${#enc} > 200)) && alg="ML-KEM-768"
+  IFS=. read -r _ mode _ <<<"$enc"
+  printf '%s · %s' "$alg" "${mode:-native}"
+}
+
+pick_vless_sec() { # [$1=默认模式: reality|vlessenc|vlessenc_reality] -> VLESS_SEC VLESS_USE_ENC VLESS_SEC_KEY；取消返回 2
+  local def=${1:-reality} def_n=1
+  case $def in
+    vlessenc) def_n=2 ;;
+    vlessenc_reality) def_n=3 ;;
+  esac
+  printf "    ${C}[1]${N}  Reality                      ${D}免证书伪装${N}\n"
+  printf "    ${C}[2]${N}  VLESS Encryption             ${D}协议层加密（无需 TLS / Reality）${N}\n"
+  printf "    ${C}[3]${N}  VLESS Encryption + Reality   ${D}协议层加密 + Reality 伪装${N}\n"
+  printf "    ${D}[0]  取消  ·  回车默认 [%s]${N}\n" "$def_n"
+  while :; do
+    prompt_key || return 2
+    case $REPLY in
+      "") continue ;;
+      0 | q | Q | ESC) return 2 ;;
+      ENTER) REPLY=$def_n ;;
+    esac
+    case $REPLY in
+      1) VLESS_SEC=reality; VLESS_USE_ENC=0; VLESS_SEC_KEY=reality; return 0 ;;
+      2) VLESS_SEC=none; VLESS_USE_ENC=1; VLESS_SEC_KEY=vlessenc; return 0 ;;
+      3) VLESS_SEC=reality; VLESS_USE_ENC=1; VLESS_SEC_KEY=vlessenc_reality; return 0 ;;
+      *) err "无效选项，请按 1-3" ;;
+    esac
+  done
+}
+
+pick_vless_enc() { # $1=外层安全模式(none|reality) -> VENC_DEC VENC_ENC；取消返回 2
+  local sec=${1:-none} auth="" mode=""
+  printf "    ${D}密钥算法：${N}\n"
+  printf "    ${C}[1]${N}  ML-KEM-768 + X25519  ${D}抗量子 · 回车默认${N}\n"
+  printf "    ${C}[2]${N}  X25519               ${D}轻量，分享链接较短${N}\n"
+  printf "    ${D}[0]  取消${N}\n"
+  while :; do
+    prompt_key || return 2
+    case $REPLY in
+      "") continue ;;
+      0 | q | Q | ESC) return 2 ;;
+      1 | ENTER) auth=pq; break ;;
+      2) auth=x25519; break ;;
+      *) err "无效选项，请按 1 或 2" ;;
+    esac
+  done
+  echo
+  printf "    ${D}握手与流量外观：${N}\n"
+  if [[ $sec == reality ]]; then
+    printf "    ${C}[1]${N}  native   ${D}原生格式（外层已有 Reality）· 回车默认${N}\n"
+    printf "    ${C}[2]${N}  xorpub   ${D}混淆握手公钥${N}\n"
+    printf "    ${C}[3]${N}  random   ${D}全随机字节流${N}\n"
+  else
+    printf "    ${C}[1]${N}  random   ${D}全随机字节流（无 TLS 推荐）· 回车默认${N}\n"
+    printf "    ${C}[2]${N}  xorpub   ${D}混淆握手公钥${N}\n"
+    printf "    ${C}[3]${N}  native   ${D}原生格式（TLS 1.3 样式帧头）${N}\n"
+  fi
+  printf "    ${D}[0]  取消${N}\n"
+  while :; do
+    prompt_key || return 2
+    case $REPLY in
+      "") continue ;;
+      0 | q | Q | ESC) return 2 ;;
+      1 | ENTER) [[ $sec == reality ]] && mode=native || mode=random; break ;;
+      2) mode=xorpub; break ;;
+      3) [[ $sec == reality ]] && mode=random || mode=native; break ;;
+      *) err "无效选项，请按 1-3" ;;
+    esac
+  done
+  gen_vlessenc "$auth" "$mode" || return 1
+}
+
 gen_uuid() { "$XR_BIN" uuid 2>/dev/null || cat /proc/sys/kernel/random/uuid; }
 gen_sid() { openssl rand -hex 4; }
 
-pick_vless_tr() { # $1=默认值 $2=提示 -> VLESS_TR；取消返回 2
-  printf "    ${C}[1]${N}  RAW + Reality (Vision)  ${D}推荐${N}\n"
-  printf "    ${C}[2]${N}  XHTTP + Reality\n"
+pick_vless_tr() { # $1=默认值 -> VLESS_TR；取消返回 2
+  printf "    ${C}[1]${N}  RAW (Vision)  ${D}推荐${N}\n"
+  printf "    ${C}[2]${N}  XHTTP\n"
   printf "    ${D}[0]  取消  ·  回车默认 [%s]${N}\n" "$1"
   while :; do
     prompt_key || return 2
@@ -1002,28 +1144,45 @@ _add_tls_pw() { # $1=type $2=tag前缀
 }
 
 add_vless() {
-  ui_step 1 3 "监听端口"
+  ui_step 1 4 "监听端口"
   ask_port vless || return 2
-  ui_step 2 3 "传输方式"
-  local tr sni path="" xhost=""
-  pick_vless_tr "raw" "传输方式" || return 2
+  ui_step 2 4 "安全模式"
+  pick_vless_sec "reality" || return 2
+  local sec=$VLESS_SEC use_enc=$VLESS_USE_ENC tr sni="" path="" xhost=""
+  local total=$((3 + use_enc)) step=3
+  [[ $sec == reality ]] && ((total++))
+  ui_step "$step" "$total" "传输方式"
+  pick_vless_tr "raw" || return 2
   tr=$VLESS_TR
-  local total=3
-  [[ $tr == xhttp ]] && total=4
-  ui_step 3 "$total" "Reality 伪装域名"
-  ask_sni "Reality 伪装域名" sni || return 2
-  check_reality_sni "$sni"
+  [[ $tr == xhttp ]] && ((total++))
+  VENC_DEC="" VENC_ENC=""
+  if ((use_enc == 1)); then
+    ((step++))
+    ui_step "$step" "$total" "VLESS Encryption 密钥"
+    pick_vless_enc "$sec" || return $?
+  fi
+  RPRIV="" RPUB="" RSID=""
+  if [[ $sec == reality ]]; then
+    ((step++))
+    ui_step "$step" "$total" "Reality 伪装域名"
+    ask_sni "Reality 伪装域名" sni || return 2
+    check_reality_sni "$sni"
+    gen_reality || return 1
+  fi
   if [[ $tr == xhttp ]]; then
-    ui_step 4 4 "XHTTP 路径与 Host"
+    ((step++))
+    ui_step "$step" "$total" "XHTTP 路径与 Host"
     ask_path "XHTTP 路径" "/$(rnd 8)" path || return 2
     ask_valid "XHTTP Host（留空不限）" "" valid_sni "Host 格式无效" "empty_ok" || return 2
     xhost=$REPLY
   fi
-  gen_reality || return 1
-  jqw --argjson port "$PORT" --arg tr "$tr" --arg sni "$sni" --arg path "$path" --arg xhost "$xhost" \
+  jqw --argjson port "$PORT" --arg tr "$tr" --arg sec "$sec" --arg dec "$VENC_DEC" --arg enc "$VENC_ENC" \
+    --arg sni "$sni" --arg path "$path" --arg xhost "$xhost" \
     --arg priv "$RPRIV" --arg pub "$RPUB" --arg sid "$RSID" --arg uuid "$(gen_uuid)" \
-    '. + [{type:"vless",tag:("vless-"+($port|tostring)),port:$port,transport:$tr,uuid:$uuid,sni:$sni,priv:$priv,pub:$pub,sid:$sid}
-     + (if $tr=="xhttp" then ({path:$path} + (if $xhost != "" then {xhost:$xhost} else {} end)) else {} end)]'
+    '. + [{type:"vless",tag:("vless-"+($port|tostring)),port:$port,transport:$tr,security:$sec,uuid:$uuid}
+     + (if $dec != "" then {dec:$dec,enc:$enc} else {} end)
+     + (if $sec == "reality" then {sni:$sni,priv:$priv,pub:$pub,sid:$sid} else {} end)
+     + (if $tr == "xhttp" then ({path:$path} + (if $xhost != "" then {xhost:$xhost} else {} end)) else {} end)]'
 }
 
 add_vmess() {
@@ -1044,7 +1203,7 @@ menu_add() {
   local types=(vless hysteria2 trojan vmess shadowsocks socks)
   while :; do
     title "添加节点"
-    printf "    ${C}[1]${N}  "; pad_print "VLESS" 13; printf "${D}RAW / XHTTP + Reality（推荐）${N}\n"
+    printf "    ${C}[1]${N}  "; pad_print "VLESS" 13; printf "${D}Reality / VLESS Encryption (RAW/XHTTP)${N}\n"
     printf "    ${C}[2]${N}  "; pad_print "Hysteria2" 13; printf "${D}QUIC + TLS（高速抗丢包）${N}\n"
     printf "    ${C}[3]${N}  "; pad_print "Trojan" 13; printf "${D}RAW + TLS${N}\n"
     printf "    ${C}[4]${N}  "; pad_print "VMess" 13; printf "${D}WebSocket + TLS${N}\n"
@@ -1081,8 +1240,8 @@ menu_add() {
   if ((rc == 2)); then
     clear_snapshot
     return
-  elif ((rc != 0)) || (($(node_count) == n)); then
-    clear_snapshot
+  elif ((rc != 0)) || (($(node_count) <= n)); then
+    rollback "$BAK" ""
     pause
     return
   fi
@@ -1117,7 +1276,18 @@ list_nodes() {
     (.value.port | tostring),
     (if .value.type == "shadowsocks" then .value.method
      elif .value.type == "vless" then
-       (if (.value.transport // "raw") == "xhttp" then ("XHTTP · " + (.value.path // "/")) else ("Reality · " + .value.sni) end)
+       ((.value.security // "reality") == "reality") as $rel |
+       ((.value.dec // "none") != "none") as $enc |
+       (if (.value.transport // "raw") == "xhttp" then "XHTTP" else "RAW" end) as $tr |
+       if $enc and $rel then
+         "VEnc+Reality · \($tr) · " + (.value.sni // "")
+       elif $enc then
+         "VLESS Enc · \($tr)" + (if $tr == "XHTTP" then " · " + (.value.path // "/") else "" end)
+       elif $tr == "XHTTP" then
+         "XHTTP+Reality · " + (.value.path // "/")
+       else
+         "Reality · " + (.value.sni // "")
+       end
      elif .value.type == "trojan" or .value.type == "hysteria2" then
        ((if (.value.insecure // 0) == 1 then "自签 TLS · " else "TLS · " end) + .value.sni)
      elif .value.type == "vmess" then ("WS+TLS · " + .value.path)
@@ -1187,13 +1357,21 @@ build_link() { # $1=raw_ip；单次 jq 完成编码与拼接
       elif $n.type == "trojan" then
         "trojan://\($n.password | e)@\($h):\($n.port)?security=tls&sni=\($n.sni | e)&allowInsecure=\($n.insecure // 0)#\($n.tag | e)"
       elif $n.type == "vless" then
-        if ($n.transport // "raw") == "xhttp" then
-          "vless://\($n.uuid | e)@\($h):\($n.port)?encryption=none&security=reality&sni=\($n.sni | e)&fp=chrome&pbk=\($n.pub | e)&sid=\($n.sid | e)&type=xhttp"
-          + (if ($n.xhost // "") != "" then "&host=\($n.xhost | e)" else "" end)
-          + "&path=\(($n.path // "/") | e)&mode=auto#\($n.tag | e)"
-        else
-          "vless://\($n.uuid | e)@\($h):\($n.port)?encryption=none&flow=xtls-rprx-vision&security=reality&sni=\($n.sni | e)&fp=chrome&pbk=\($n.pub | e)&sid=\($n.sid | e)&type=tcp#\($n.tag | e)"
-        end
+        ($n.security // "reality") as $sec |
+        ($n.transport // "raw") as $tr |
+        ($n.enc // "none") as $enc |
+        "vless://\($n.uuid | e)@\($h):\($n.port)?encryption=\($enc | e)"
+        + (if $tr != "xhttp" then "&flow=xtls-rprx-vision" else "" end)
+        + "&security=\($sec | e)"
+        + (if $sec == "reality" then "&sni=\($n.sni | e)&fp=chrome&pbk=\($n.pub | e)&sid=\($n.sid | e)" else "" end)
+        + (if $tr == "xhttp" then
+            "&type=xhttp"
+            + (if ($n.xhost // "") != "" then "&host=\($n.xhost | e)" else "" end)
+            + "&path=\(($n.path // "/") | e)&mode=auto"
+          else
+            "&type=tcp"
+          end)
+        + "#\($n.tag | e)"
       elif $n.type == "hysteria2" then
         "hysteria2://\($n.password | e)@\($h):\($n.port)/?sni=\($n.sni | e)&insecure=\($n.insecure // 0)#\($n.tag | e)"
       elif $n.type == "vmess" then
@@ -1215,17 +1393,28 @@ show_link() {
 
   case $_N_TYPE in
     vless)
+      local tr_txt sec_txt
+      [[ $_N_TR == xhttp ]] && tr_txt="XHTTP" || tr_txt="RAW (Vision)"
+      sec_txt=$(_vless_sec_label)
+      ui_kv "传输模式" "$tr_txt · $sec_txt"
+      ui_kv "UUID" "$_N_UUID"
       if [[ $_N_TR == xhttp ]]; then
-        ui_kv "传输模式" "XHTTP + Reality"
         ui_kv "Path" "${_N_PATH:-/}"
         [[ -n $_N_XHOST ]] && ui_kv "Host" "$_N_XHOST"
-      else
-        ui_kv "传输模式" "RAW + Reality (Vision)"
       fi
-      ui_kv "UUID" "$_N_UUID"
-      ui_kv "SNI" "$_N_SNI"
-      ui_kv "PublicKey" "$_N_PUB"
-      ui_kv "ShortID" "$_N_SID"
+      if _vless_has_enc; then
+        ui_kv "加密套件" "$(_vless_enc_label "$_N_ENC")"
+        if ((${#_N_ENC} <= 200)); then
+          ui_kv "Encryption" "$_N_ENC"
+        else
+          ui_kv "Encryption" "已内置于下方分享链接（ML-KEM-768 参数较长）"
+        fi
+      fi
+      if [[ $_N_SEC == reality ]]; then
+        ui_kv "SNI" "$_N_SNI"
+        ui_kv "PublicKey" "$_N_PUB"
+        ui_kv "ShortID" "$_N_SID"
+      fi
       ;;
     trojan | hysteria2)
       cert_txt="自定义证书"
@@ -1270,7 +1459,10 @@ show_link() {
       printf "  ${G}%s${N}\n" "$(build_link "YOUR_IP")"
     fi
   fi
-  if [[ $_N_TYPE == vmess && $_N_INSEC == 1 ]]; then
+  if [[ $_N_TYPE == vless ]] && _vless_has_enc && ((${#_N_ENC} > 200)); then
+    echo
+    note "ML-KEM-768 分享链接较长，建议直接复制链接导入客户端（部分扫码工具可能超出二维码容量）"
+  elif [[ $_N_TYPE == vmess && $_N_INSEC == 1 ]]; then
     echo
     note "部分客户端不识别 VMess 链接中的 allowInsecure，若连接失败请手动开启「跳过证书验证」"
   fi
@@ -1340,9 +1532,11 @@ node_fields() {
     shadowsocks) FIELDS=("port:监听端口" "method:加密方式" "password:密码") ;;
     trojan | hysteria2) FIELDS=("port:监听端口" "password:连接密码" "sni:域名 / SNI" "_cert:TLS 证书") ;;
     vless)
-      FIELDS=("port:监听端口" "transport:传输方式" "sni:伪装域名")
+      FIELDS=("port:监听端口" "security:安全模式" "transport:传输方式")
       [[ $_N_TR == xhttp ]] && FIELDS+=("path:XHTTP 路径" "xhost:XHTTP Host")
-      FIELDS+=("uuid:UUID" "sid:ShortID" "_reality:Reality 密钥")
+      FIELDS+=("uuid:UUID")
+      _vless_has_enc && FIELDS+=("_vlessenc:VLESS 加密密钥")
+      [[ $_N_SEC == reality ]] && FIELDS+=("sni:伪装域名" "sid:ShortID" "_reality:Reality 密钥")
       ;;
     vmess) FIELDS=("port:监听端口" "uuid:UUID" "path:WebSocket 路径" "sni:域名 / SNI" "_cert:TLS 证书") ;;
   esac
@@ -1356,6 +1550,7 @@ _field_display() { # 读取 node_load 缓存后的字段展示值
     method) echo "$_N_METHOD" ;;
     password) echo "$_N_PW" ;;
     transport) echo "$_N_TR" ;;
+    security) _vless_sec_label ;;
     sni) echo "$_N_SNI" ;;
     path) echo "${_N_PATH:-—}" ;;
     xhost) echo "${_N_XHOST:-不限}" ;;
@@ -1363,6 +1558,7 @@ _field_display() { # 读取 node_load 缓存后的字段展示值
     sid) echo "$_N_SID" ;;
     _cert) [[ $_N_INSEC == 1 ]] && echo "自签 (${_N_SNI})" || echo "自定义 (${_N_SNI})" ;;
     _reality) echo "重新生成密钥对与 ShortID" ;;
+    _vlessenc) echo "$(_vless_enc_label "$_N_ENC")（重新生成）" ;;
   esac
 }
 
@@ -1393,7 +1589,7 @@ edit_field() {
       EDIT_NOTICE="密码已更新"
       ;;
     transport)
-      pick_vless_tr "$_N_TR" "传输方式" || return 1
+      pick_vless_tr "$_N_TR" || return 1
       [[ $VLESS_TR == "$_N_TR" ]] && return 1
       if [[ $VLESS_TR == xhttp ]]; then
         local np_path np_xhost=""
@@ -1407,6 +1603,49 @@ edit_field() {
         jqw --argjson i "$IDX" '.[$i].transport="raw" | del(.[$i].path, .[$i].xhost)' || return 1
         EDIT_NOTICE="传输方式已切换为 RAW (Vision)"
       fi
+      ;;
+    security)
+      local cur_key new_sec use_enc rc=0 new_sni=""
+      cur_key=$(_vless_sec_key)
+      pick_vless_sec "$cur_key" || return 1
+      [[ $VLESS_SEC_KEY == "$cur_key" ]] && return 1
+      new_sec=$VLESS_SEC
+      use_enc=$VLESS_USE_ENC
+      VENC_DEC=$_N_DEC
+      VENC_ENC=$_N_ENC
+      if ((use_enc == 1)) && ! _vless_has_enc; then
+        echo
+        pick_vless_enc "$new_sec" || rc=$?
+        ((rc == 0)) || { ((rc != 2)) && pause; return 1; }
+      elif ((use_enc == 1)) && [[ $new_sec == none && $VENC_ENC == *.native.* ]]; then
+        echo
+        warn "当前密钥为 native 外观，无外层 Reality 保护时建议使用 random 外观"
+        if confirm "是否自动将加密外观切换为 random（客户端链接需同步更新）？"; then
+          [[ $VENC_DEC =~ ^([^.]+)\.native\.(.+)$ ]] && VENC_DEC="${BASH_REMATCH[1]}.random.${BASH_REMATCH[2]}"
+          [[ $VENC_ENC =~ ^([^.]+)\.native\.(.+)$ ]] && VENC_ENC="${BASH_REMATCH[1]}.random.${BASH_REMATCH[2]}"
+        fi
+      fi
+      RPRIV="" RPUB="" RSID=""
+      if [[ $new_sec == reality ]] && [[ -z $_N_SNI || -z $_N_PUB ]]; then
+        echo
+        ask_sni "Reality 伪装域名（0 取消）" new_sni || return 1
+        check_reality_sni "$new_sni"
+        gen_reality || { pause; return 1; }
+      fi
+      jqw --argjson i "$IDX" --arg sec "$new_sec" --argjson use_enc "$use_enc" \
+        --arg dec "$VENC_DEC" --arg enc "$VENC_ENC" \
+        --arg sni "$new_sni" --arg priv "$RPRIV" --arg pub "$RPUB" --arg sid "$RSID" '
+        .[$i].security = $sec
+        | (if $use_enc == 1 then (.[$i].dec = $dec | .[$i].enc = $enc) else del(.[$i].dec, .[$i].enc) end)
+        | (if $sec == "reality" then
+             (if $sni != "" then (.[$i] += {sni:$sni, priv:$priv, pub:$pub, sid:$sid}) else .[$i] end)
+           else
+             del(.[$i].sni, .[$i].priv, .[$i].pub, .[$i].sid)
+           end)
+      ' || return 1
+      local dec_flag=none
+      ((use_enc == 1)) && dec_flag=$VENC_DEC
+      EDIT_NOTICE="安全模式已切换为 $(_vless_sec_label "$new_sec" "$dec_flag")"
       ;;
     sni)
       ask_sni "新域名 / SNI（0 取消）" new_val "$_N_SNI" "reject_same" || return 1
@@ -1462,6 +1701,14 @@ edit_field() {
         '.[$i] += {priv:$priv,pub:$pub,sid:$sid}' || return 1
       EDIT_NOTICE="已重新生成 Reality 密钥对与 ShortID"
       ;;
+    _vlessenc)
+      local rc=0
+      pick_vless_enc "$_N_SEC" || rc=$?
+      ((rc == 0)) || { ((rc != 2)) && pause; return 1; }
+      jqw --argjson i "$IDX" --arg dec "$VENC_DEC" --arg enc "$VENC_ENC" \
+        '.[$i] += {dec:$dec,enc:$enc}' || return 1
+      EDIT_NOTICE="已重新生成 VLESS Encryption 密钥（$(_vless_enc_label "$VENC_ENC")）"
+      ;;
     user)
       ask_cred "新用户名（0 取消）" "$_N_USER" new_val "reject_same" || return 1
       setf "$IDX" user "$new_val" || return 1
@@ -1490,7 +1737,8 @@ menu_edit() {
     i=1
     for f in "${FIELDS[@]}"; do
       k=${f%%:*}
-      printf "    ${C}[%s]${N}  " "$i"
+      printf "    "
+      pad_print "[$i]" 5 "$C" "$N"
       pad_print "${f#*:}" 18
       printf "${D}%s${N}\n" "$(_field_display "$k")"
       ((i++))
@@ -1505,11 +1753,21 @@ menu_edit() {
     show_toast "$toast_fn" "$toast_msg"
     toast_fn=""
     toast_msg=""
-    prompt_key || {
-      ((dirty)) && rollback "$BAK" "已取消修改" || clear_snapshot
-      return
-    }
-    c=$REPLY
+    if ((${#FIELDS[@]} <= 9)); then
+      prompt_key || {
+        ((dirty)) && rollback "$BAK" "已取消修改" || clear_snapshot
+        return
+      }
+      c=$REPLY
+    else
+      echo
+      ask "选项（1-${#FIELDS[@]}，$( ((dirty)) && echo 's 保存，' )0 返回）" "" || {
+        ((dirty)) && rollback "$BAK" "已取消修改" || clear_snapshot
+        return
+      }
+      c=${REPLY#"${REPLY%%[![:space:]]*}"}
+      c=${c%"${c##*[![:space:]]}"}
+    fi
     case $c in
       "" | ENTER) continue ;;
       0 | q | Q | ESC)
@@ -1526,10 +1784,10 @@ menu_edit() {
         toast_fn=err
         toast_msg="当前没有未保存的修改"
         ;;
-      [1-9])
-        if ((c <= ${#FIELDS[@]})); then
+      [1-9] | [1-9][0-9])
+        if ((10#$c <= ${#FIELDS[@]})); then
           echo
-          if edit_field "${FIELDS[$((c - 1))]%%:*}"; then
+          if edit_field "${FIELDS[$((10#$c - 1))]%%:*}"; then
             dirty=1
             toast_fn=note
             toast_msg=$EDIT_NOTICE
@@ -1688,6 +1946,10 @@ header() {
     printf "${C}╭─${N} ${B}Xray-core${N}  %s  ${D}v%s${N} ${C}%s${N}\n" "$st" "$v" "$(_repeat_ch '─' "$fill")"
     printf "${C}│${N}  ${D}节点 %s 个 · 自启 %s · %s · %s${N}\n" "$(node_count)" "$auto" "$lmode" "$(os_label)"
     printf "${C}╰%s${N}\n" "$(_repeat_ch '─' $((UI_W - 1)))"
+    if [[ $v =~ ^([0-9]+) ]] && ((BASH_REMATCH[1] < 26)); then
+      echo
+      warn "当前内核 v$v 低于 v26，请按 [8] 更新内核以兼容最新配置"
+    fi
   else
     fill=$((UI_W - 21))
     ((fill < 2)) && fill=2
