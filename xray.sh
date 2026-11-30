@@ -1576,8 +1576,11 @@ node_fields() {
       [[ $_N_TR == xhttp ]] && FIELDS+=("path:XHTTP 路径" "xhost:XHTTP Host")
       FIELDS+=("uuid:UUID")
       _vless_has_enc && FIELDS+=("_vlessenc:VLESS 加密密钥")
-      [[ $_N_SEC == reality ]] && FIELDS+=("sni:伪装域名" "sid:ShortID" "_reality:Reality 密钥")
-      [[ $_N_SEC == tls ]] && FIELDS+=("sni:域名 / SNI" "_cert:TLS 证书")
+      if [[ $_N_SEC == reality ]]; then
+        FIELDS+=("sni:伪装域名" "sid:ShortID" "_reality:Reality 密钥")
+      elif [[ $_N_SEC == tls ]]; then
+        FIELDS+=("sni:域名 / SNI" "_cert:TLS 证书")
+      fi
       ;;
     vmess) FIELDS=("port:监听端口" "uuid:UUID" "path:WebSocket 路径" "sni:域名 / SNI" "_cert:TLS 证书") ;;
   esac
