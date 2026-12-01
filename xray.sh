@@ -50,6 +50,15 @@ readonly XR_LOG="/var/log/xray.log"
 readonly ACME_HOME="/root/.acme.sh"
 readonly ACME_BIN="${ACME_HOME}/acme.sh"
 readonly DEFAULT_SNI="www.apache.org"
+readonly _JQ_INB_L4='def inb_l4:
+  (.protocol // "") as $pr |
+  (.streamSettings.method // .streamSettings.network // "raw") as $net |
+  (.streamSettings.security // "none") as $sec |
+  (.streamSettings.tlsSettings.alpn // []) as $alpn |
+  if $pr == "hysteria" then "udp"
+  elif $pr == "socks" then "both"
+  elif $pr == "vless" and $net == "xhttp" and $sec == "tls" and $alpn == ["h3"] then "udp"
+  else "tcp" end;'
 
 LOCK_DIR="/run/xray-panel.lock"
 [[ -d /run && -w /run ]] || LOCK_DIR="${TMPDIR:-/tmp}/xray-panel.lock"
@@ -523,13 +532,10 @@ valid_json_obj() {
 port_in_conf() { # $1=port $2=l4(tcp|udp|both) [$3=exclude_tag]
   local port=$1 l4=$2 ex=${3:-}
   [[ -s $CONF ]] || return 1
-  jq -e --argjson p "$port" --arg l4 "$l4" --arg ex "$ex" '
+  jq -e --argjson p "$port" --arg l4 "$l4" --arg ex "$ex" "$_JQ_INB_L4"'
     any((.inbounds // [])[];
       (.tag // "") != $ex and (.port // 0) == $p and (
-        ((.protocol // "") as $pr |
-          if $pr == "hysteria" then "udp"
-          elif $pr == "socks" then "both"
-          else "tcp" end) as $il4 |
+        inb_l4 as $il4 |
         ($l4 == "both" or $il4 == "both" or $l4 == $il4)
       )
     )
@@ -1319,13 +1325,18 @@ proto_l4() {
 }
 
 _inbound_summary_line() { # $1=json_row_tsv
-  local tag proto port listen net sec dec enc_tag="" l4
-  IFS=$'\t' read -r tag proto port listen net sec dec <<<"$1"
-  l4=$(proto_l4 "$proto")
+  local tag proto port listen net sec dec alpn_csv="" l4="" enc_tag=""
+  IFS=$'\t' read -r tag proto port listen net sec dec alpn_csv l4 <<<"$1"
+  [[ -n $l4 ]] || l4=$(proto_l4 "$proto")
+  local l4_lbl=${l4^^}
+  [[ $l4 == both ]] && l4_lbl="TCP+UDP"
   local desc=""
   case $proto in
     vless)
       local net_u=${net^^} sec_u=${sec^^}
+      if [[ $net == xhttp && $sec == tls && $alpn_csv == "h3" ]]; then
+        net_u="XHTTP(H3)"
+      fi
       [[ $sec == none ]] && sec_u="NO-TLS"
       [[ -n $dec && $dec != none ]] && enc_tag="+VEnc"
       desc="VLESS · ${net_u} · ${sec_u}${enc_tag}"
@@ -1342,8 +1353,33 @@ _inbound_summary_line() { # $1=json_row_tsv
       ;;
   esac
   pad_print "$tag" 15
-  pad_print "$desc" 30
-  printf ":%s/%s" "$port" "${l4^^}"
+  pad_print "$desc" 32
+  printf ":%s/%s" "$port" "$l4_lbl"
+}
+
+pick_xhttp_alpn() { # $1=out_alpn_json $2=out_l4
+  local _pxa_oalpn=$1 _pxa_ol4=$2
+  echo
+  printf "    ${D}XHTTP TLS HTTP 协议版本 (ALPN)：${N}\n"
+  printf "    ${C}[1]${N}  HTTP/2 + HTTP/1.1 ${D}(TCP 监听，兼容 CDN / 反代，默认)${N}\n"
+  printf "    ${C}[2]${N}  HTTP/3 (QUIC) ${D}(UDP 监听，Xray-core 独立 H3 入站)${N}\n"
+  printf "    ${D}[0]  取消${N}\n"
+  local _pxa_json='["h2","http/1.1"]' _pxa_l4="tcp"
+  while :; do
+    prompt_key || return 2
+    case $REPLY in
+      "" | ENTER) continue ;;
+      0 | q | Q | ESC) return 2 ;;
+      1) _pxa_json='["h2","http/1.1"]'; _pxa_l4="tcp"; break ;;
+      2) _pxa_json='["h3"]'; _pxa_l4="udp"; break ;;
+      *) c_warning "请输入 1、2 或 0。" ;;
+    esac
+  done
+  if [[ $_pxa_l4 == udp ]]; then
+    c_important "已启用 HTTP/3 (QUIC)，请确保云防火墙/安全组放行对应端口的 UDP 流量。"
+  fi
+  printf -v "$_pxa_oalpn" '%s' "$_pxa_json"
+  printf -v "$_pxa_ol4" '%s' "$_pxa_l4"
 }
 
 pick_vless_enc_opts() { # $1=out_dec $2=out_enc $3=security
@@ -1406,12 +1442,10 @@ wizard_xhttp_extra() { # $1=out_extra_json
 
 wizard_add_vless() { # $1=out_tag
   xr_probe_schema
-  local port tr sec use_enc=0 dec="none" enc="" sni="" priv="" pub="" sid="" crt="" key=""
-  local path="" xhost="" xmode="auto" xextra="" uuid="" tag=""
-  ui_step 1 4 "监听端口"
-  ask_port tcp port || return 2
+  local port l4="tcp" tr sec use_enc=0 dec="none" enc="" sni="" priv="" pub="" sid="" crt="" key=""
+  local alpn_json='["h2","http/1.1"]' path="" xhost="" xmode="auto" xextra="" uuid="" tag=""
 
-  ui_step 2 4 "传输方式 (Transport)"
+  ui_step 1 4 "传输方式 (Transport)"
   printf "    ${C}[1]${N}  RAW ${D}(原 TCP，配合 Reality/TLS 支持 Vision 流控)${N}\n"
   printf "    ${C}[2]${N}  XHTTP ${D}(支持 CDN / HTTP2·HTTP3 / 上下行分离)${N}\n"
   printf "    ${D}[0]  取消${N}\n"
@@ -1426,7 +1460,7 @@ wizard_add_vless() { # $1=out_tag
     esac
   done
 
-  ui_step 3 4 "传输安全 (Security)"
+  ui_step 2 4 "传输安全 (Security)"
   printf "    ${C}[1]${N}  REALITY ${D}(无需证书，抗主动探测，推荐)${N}\n"
   printf "    ${C}[2]${N}  TLS ${D}(需域名证书或自签证书)${N}\n"
   printf "    ${C}[3]${N}  无 TLS ${D}(强制搭配 VLESS Encryption 独立加密)${N}\n"
@@ -1443,6 +1477,10 @@ wizard_add_vless() { # $1=out_tag
     esac
   done
 
+  if [[ $tr == xhttp && $sec == tls ]]; then
+    pick_xhttp_alpn alpn_json l4 || return $?
+  fi
+
   if ((use_enc == 0)); then
     echo
     confirm "是否额外叠加 VLESS Encryption (ML-KEM-768 / X25519)？" && use_enc=1
@@ -1450,6 +1488,9 @@ wizard_add_vless() { # $1=out_tag
   if ((use_enc == 1)); then
     pick_vless_enc_opts dec enc "$sec" || return $?
   fi
+
+  ui_step 3 4 "监听端口 (${l4^^})"
+  ask_port "$l4" port || return 2
 
   ui_step 4 4 "传输与安全参数配置"
   if [[ $tr == xhttp ]]; then
@@ -1483,7 +1524,10 @@ wizard_add_vless() { # $1=out_tag
 
   uuid=$(xr_uuid)
   [[ -n $uuid ]] || { c_caution "生成 UUID 失败。"; return 1; }
-  tag="vless-${port}"
+  [[ $tr == xhttp && $l4 == udp ]] && tag="vless-h3-${port}" || tag="vless-${port}"
+  if [[ -s $CONF ]] && jq -e --arg t "$tag" 'any((.inbounds // [])[]; .tag == $t)' "$CONF" >/dev/null 2>&1; then
+    tag="${tag}-$(rnd 3)"
+  fi
   local listen xextra_json
   listen=$(default_public_listen)
   xextra_json=${xextra:-'{}'}
@@ -1494,7 +1538,7 @@ wizard_add_vless() { # $1=out_tag
     --arg net_k "$_STREAM_NET_KEY" --arg users_k "$_VLESS_USERS_KEY" \
     --arg tr "$tr" --arg sec "$sec" --arg dec "$dec" --arg uuid "$uuid" \
     --arg sni "$sni" --arg priv "$priv" --arg sid "$sid" \
-    --arg crt "$crt" --arg key "$key" \
+    --arg crt "$crt" --arg key "$key" --argjson alpn "$alpn_json" \
     --arg path "$path" --arg xhost "$xhost" --arg xmode "$xmode" --arg xextra "$xextra_json" '
     {
       tag: $tag,
@@ -1513,7 +1557,7 @@ wizard_add_vless() { # $1=out_tag
         + (if $sec == "reality" then {
             realitySettings: {show: false, target: ($sni + ":443"), serverNames: [$sni], privateKey: $priv, shortIds: [$sid]}
           } elif $sec == "tls" then {
-            tlsSettings: ({minVersion: "1.2", alpn: ["h2", "http/1.1"], certificates: [{certificateFile: $crt, keyFile: $key}]}
+            tlsSettings: ({minVersion: "1.2", alpn: $alpn, certificates: [{certificateFile: $crt, keyFile: $key}]}
               + (if $sni != "" then {serverName: $sni} else {} end))
           } else {} end)
         + (if $tr == "xhttp" then {
@@ -1715,6 +1759,7 @@ link_build() { # $1=tag $2=connect_host [$3=extra_client_override_json [$4=port_
       ($inb.streamSettings.xhttpSettings.host // "") as $xhost |
       ($inb.streamSettings.xhttpSettings.path // "/") as $xpath |
       ($inb.streamSettings.xhttpSettings.mode // "auto") as $xmode |
+      ($inb.streamSettings.tlsSettings.alpn // []) as $alpn |
       (if $eovr != "" then $eovr elif ($inb.streamSettings.xhttpSettings.extra // null) != null then ($inb.streamSettings.xhttpSettings.extra | tojson) else "" end) as $xextra |
       "vless://\($u.id | e)@\($h):\($cport)?encryption=\($use_enc | e)"
       + (if ($u.flow // "") != "" then "&flow=\($u.flow | e)" else "" end)
@@ -1723,6 +1768,7 @@ link_build() { # $1=tag $2=connect_host [$3=extra_client_override_json [$4=port_
           "&sni=\($rsni | e)&fp=chrome&pbk=\($pbk | e)&sid=\($sid | e)"
         elif $sec == "tls" then
           "&sni=\($tsni | e)&fp=chrome&allowInsecure=\($insec)"
+          + (if $tr == "xhttp" and ($alpn | index("h3")) != null then "&alpn=" + (($alpn | join(",")) | e) else "" end)
           + (if $pcs != "" then "&pcs=\($pcs | e)" else "" end)
         else "" end)
       + (if $tr == "xhttp" then
@@ -1805,7 +1851,8 @@ build_xhttp_split_extra() { # $1=up_tag $2=host $3=out_var -> 0=ok 1=err 2=cance
         + (if $sec == "reality" then {
             realitySettings: {serverName: $rsni, fingerprint: "chrome", publicKey: $pbk, shortId: $sid}
           } elif $sec == "tls" then {
-            tlsSettings: {serverName: $tsni, fingerprint: "chrome"}
+            tlsSettings: ({serverName: $tsni, fingerprint: "chrome"}
+              + (if (($d.streamSettings.tlsSettings.alpn // []) | index("h3")) != null then {alpn: $d.streamSettings.tlsSettings.alpn} else {} end))
           } else {} end)
       )
     }
@@ -1827,11 +1874,12 @@ show_inbound_detail() { # $1=tag
       ($inb.streamSettings.security // "none"),
       ($inb.settings.decryption // "none"),
       ($u.id // $u.auth // $u.user // ""),
-      ($u.pass // "")
+      ($u.pass // ""),
+      (($inb.streamSettings.tlsSettings.alpn // []) | join(","))
     ] | join("\u001f")
   ' "$CONF")
-  local proto port listen tr sec dec cred1 cred2
-  IFS=$'\x1f' read -r proto port listen tr sec dec cred1 cred2 <<<"$raw"
+  local proto port listen tr sec dec cred1 cred2 alpn_csv
+  IFS=$'\x1f' read -r proto port listen tr sec dec cred1 cred2 alpn_csv <<<"$raw"
   [[ -n $proto ]] || { c_caution "未找到入站：${tag}"; pause; return 1; }
 
   detect_public_ips
@@ -1844,6 +1892,9 @@ show_inbound_detail() { # $1=tag
     ui_kv "协议" "$(proto_label "$proto")"
     ui_kv "监听地址" "${listen}:${port}"
     ui_kv "传输 / 安全" "${tr^^} · ${sec^^}"
+    if [[ $proto == vless && $tr == xhttp && $sec == tls ]]; then
+      ui_kv "ALPN" "${alpn_csv:-h2,http/1.1}"
+    fi
     case $proto in
       vless)
         ui_kv "UUID" "$cred1"
@@ -1928,7 +1979,7 @@ _read_inbound_rows() { # 填充全局数组 _INBOUND_ROWS
   local line
   while IFS= read -r line; do
     [[ -n $line ]] && _INBOUND_ROWS+=("$line")
-  done < <(jq -r '
+  done < <(jq -r "$_JQ_INB_L4"'
     (.inbounds // [])[] |
     [
       (.tag // ""),
@@ -1937,7 +1988,9 @@ _read_inbound_rows() { # 填充全局数组 _INBOUND_ROWS
       (.listen // "::"),
       (.streamSettings.method // .streamSettings.network // "raw"),
       (.streamSettings.security // "none"),
-      (.settings.decryption // "none")
+      (.settings.decryption // "none"),
+      ((.streamSettings.tlsSettings.alpn // []) | join(",")),
+      inb_l4
     ] | @tsv
   ' "$CONF" 2>/dev/null)
 }
@@ -1985,23 +2038,28 @@ edit_inbound_menu() { # $1=tag
   local tag=$1
   while :; do
     local meta
-    meta=$(jq -r --arg t "$tag" '
+    meta=$(jq -r --arg t "$tag" "$_JQ_INB_L4"'
       ([(.inbounds // [])[] | select(.tag == $t)] | .[0] // {}) as $inb |
       [
         ($inb.protocol // ""),
         ($inb.port // 0 | tostring),
         ($inb.streamSettings.method // $inb.streamSettings.network // "raw"),
-        ($inb.streamSettings.security // "none")
+        ($inb.streamSettings.security // "none"),
+        (($inb.streamSettings.tlsSettings.alpn // []) | join(",")),
+        ($inb | inb_l4)
       ] | join("\t")
     ' "$CONF")
-    local proto port tr sec
-    IFS=$'\t' read -r proto port tr sec <<<"$meta"
+    local proto port tr sec alpn_csv l4
+    IFS=$'\t' read -r proto port tr sec alpn_csv l4 <<<"$meta"
     [[ -n $proto ]] || return 0
 
     title "编辑入站 · ${tag}"
     ui_kv "协议" "$(proto_label "$proto")"
-    ui_kv "当前端口" "$port"
+    ui_kv "当前端口" "${port} (${l4^^})"
     ui_kv "传输 / 安全" "${tr^^} · ${sec^^}"
+    if [[ $proto == vless && $tr == xhttp && $sec == tls ]]; then
+      ui_kv "ALPN" "${alpn_csv:-h2,http/1.1}"
+    fi
     echo
     printf "    ${C}[1]${N}  修改监听端口\n"
     printf "    ${C}[2]${N}  重置认证凭据 (UUID / 密码)\n"
@@ -2013,8 +2071,9 @@ edit_inbound_menu() { # $1=tag
       opt3_label="更换 TLS 证书"
     fi
     [[ -n $opt3_label ]] && printf "    ${C}[3]${N}  %s\n" "$opt3_label"
-    [[ -n $opt4_label ]] && printf "    ${C}[4]  %s\n" "$opt4_label"
+    [[ -n $opt4_label ]] && printf "    ${C}[4]${N}  %s\n" "$opt4_label"
     [[ $proto == vless && $tr == xhttp ]] && printf "    ${C}[5]${N}  修改 XHTTP Path / Host / Mode\n"
+    [[ $proto == vless && $tr == xhttp && $sec == tls ]] && printf "    ${C}[6]${N}  切换 HTTP/3 / ALPN 协议版本\n"
     printf "    ${D}[0]  返回${N}\n"
 
     prompt_key || return 0
@@ -2022,7 +2081,6 @@ edit_inbound_menu() { # $1=tag
       "" | ENTER) continue ;;
       0 | q | Q | ESC) return 0 ;;
       1)
-        local l4; l4=$(proto_l4 "$proto")
         local new_p=""
         ask_port "$l4" new_p "$port" "$tag" || continue
         conf_apply_jq '(.inbounds[] | select(.tag == $t) | .port) = $p' --arg t "$tag" --argjson p "$new_p" \
@@ -2089,6 +2147,21 @@ edit_inbound_menu() { # $1=tag
           conf_apply_jq '(.inbounds[] | select(.tag == $t) | .streamSettings.xhttpSettings) |= (del(.host) + {path: $p} + (if $h != "" then {host: $h} else {} end))' \
             --arg t "$tag" --arg p "$npath" --arg h "$nhost" \
             && c_tip "XHTTP 参数已更新。" || true
+          pause
+        fi
+        ;;
+      6)
+        if [[ $proto == vless && $tr == xhttp && $sec == tls ]]; then
+          local nalpn="" nl4=""
+          pick_xhttp_alpn nalpn nl4 || continue
+          if port_in_conf "$port" "$nl4" "$tag"; then
+            c_caution "当前端口 ${port} 与其他入站在 ${nl4^^} 层存在冲突，请先修改端口后再切换。"
+            pause
+            continue
+          fi
+          conf_apply_jq '(.inbounds[] | select(.tag == $t) | .streamSettings.tlsSettings.alpn) = $a' \
+            --arg t "$tag" --argjson a "$nalpn" \
+            && c_tip "ALPN 已切换为 $(jq -r 'join(",")' <<<"$nalpn")。" || true
           pause
         fi
         ;;
