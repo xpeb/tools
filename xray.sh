@@ -1,16 +1,19 @@
 #!/usr/bin/env bash
-# Xray-core 现代交互式面板（支持 Debian systemd / Alpine OpenRC，Alpine 需预装 bash）
-# 支持协议：VLESS (Reality / TLS / VLESS Encryption: RAW/XHTTP) / Hysteria2 / Trojan (TLS) / VMess (WS+TLS) / Shadowsocks / SOCKS5
+# Xray-core v26+ 现代化交互式管理面板（Debian systemd / Alpine OpenRC）
+# 以 /etc/xray/config.json 为唯一配置源（SSOT）+ /etc/xray/meta.json 旁路元数据
+# 核心协议：VLESS (RAW/XHTTP × Reality/TLS/VLESS Encryption) / Hysteria2 / SOCKS5
 
 export PATH="$PATH:/usr/local/sbin:/usr/sbin:/sbin"
 
 XR_BIN=/usr/local/bin/xray
 XR_DIR=/etc/xray
 CERT_DIR=/etc/xray/cert
-NODES=/etc/xray/nodes.json
 CONF=/etc/xray/config.json
+META=/etc/xray/meta.json
 XR_LOG=/var/log/xray.log
-SCRIPT_URL="https://raw.githubusercontent.com/xpeb/vps-tools/main/xray.sh"
+ACME_HOME=/root/.acme.sh
+ACME_BIN=/root/.acme.sh/acme.sh
+SCRIPT_URL="https://raw.githubusercontent.com/xpeb/tools/main/xray.sh"
 DEFAULT_SNI=www.apache.org
 
 [[ $EUID -eq 0 ]] || { echo "请使用 root 权限运行此脚本"; exit 1; }
@@ -24,11 +27,11 @@ else
   exit 1
 fi
 
-# ───────── 界面样式与交互引擎 ─────────
+# ───────── 1. UI 样式与交互引擎 ─────────
 B=$'\e[1m' D=$'\e[2m' G=$'\e[32m' R=$'\e[31m' Y=$'\e[33m' C=$'\e[36m' N=$'\e[0m'
 RL_B=$'\001\e[1m\002' RL_D=$'\001\e[2m\002' RL_N=$'\001\e[0m\002'
 _UTF8_CHAR="中"
-UI_W=58
+UI_W=60
 RULE=""
 
 info() { printf "  ${D}·${N} %s\n" "$*"; }
@@ -39,7 +42,7 @@ err() { printf "  ${R}✗${N} %s\n" "$*"; }
 clr() { clear 2>/dev/null || printf '\033[H\033[2J'; }
 sleep_frac() { sleep "$1" 2>/dev/null || sleep 1; }
 
-show_toast() { # $1=函数名 $2=消息
+show_toast() {
   [[ -n ${2:-} ]] || return 0
   echo
   "$1" "$2"
@@ -52,7 +55,7 @@ _repeat_ch() {
   printf '%s' "${out// /$1}"
 }
 
-_str_width() { # $1=文本 -> 设置 _W
+_str_width() {
   local s=$1 ascii
   ascii=${s//[^ -~]/}
   if ((${#_UTF8_CHAR} == 1)); then
@@ -65,14 +68,14 @@ _str_width() { # $1=文本 -> 设置 _W
 ui_refresh() {
   local cols=""
   [[ -t 1 ]] && cols=$(stty size 2>/dev/null | awk '{print $2}') || true
-  [[ $cols =~ ^[0-9]+$ ]] || cols=${COLUMNS:-58}
-  ((cols < 54)) && cols=54
-  ((cols > 68)) && cols=68
+  [[ $cols =~ ^[0-9]+$ ]] || cols=${COLUMNS:-60}
+  ((cols < 56)) && cols=56
+  ((cols > 72)) && cols=72
   UI_W=$cols
   RULE="${D}$(_repeat_ch '─' $((UI_W - 2)))${N}"
 }
 
-pad_print() { # $1=文本 $2=目标宽度 [$3=前缀色 [$4=后缀色]]
+pad_print() { # $1=text $2=target_width [$3=pre_color [$4=suf_color]]
   local s=$1 target=$2 pre=${3:-} suf=${4:-} pad
   _str_width "$s"
   pad=$((target - _W))
@@ -80,17 +83,24 @@ pad_print() { # $1=文本 $2=目标宽度 [$3=前缀色 [$4=后缀色]]
   printf "%s%s%s%*s" "$pre" "$s" "$suf" "$pad" ""
 }
 
-ui_kv() { # $1=标签 $2=值 [$3=值颜色]
+ui_kv() {
   printf "  "
-  pad_print "$1" 12 "$D" "$N"
+  pad_print "$1" 14 "$D" "$N"
   printf "%s%s${N}\n" "${3:-}" "$2"
 }
 
-ui_step() { # $1=当前步骤 $2=总步骤 $3=标题
+ui_step() {
   printf "\n  ${C}[%s/%s]${N} ${B}%s${N}\n" "$1" "$2" "$3"
 }
 
-read_key() { # 读取单键并过滤方向键序列 -> REPLY (ESC|ENTER|char)；EOF 返回 1
+trim_ws() {
+  local s=$1
+  s=${s#"${s%%[![:space:]]*}"}
+  s=${s%"${s##*[![:space:]]}"}
+  printf '%s' "$s"
+}
+
+read_key() { # -> REPLY (ESC|ENTER|char); EOF returns 1
   local k seq ch
   IFS= read -rsn1 k || return 1
   if [[ $k == $'\e' ]]; then
@@ -124,12 +134,7 @@ pause() {
   echo
 }
 
-title() {
-  header
-  printf "  ${C}▸${N} ${B}%s${N}\n\n" "$1"
-}
-
-ask() { # $1=提示 $2=默认值 -> REPLY；EOF 返回 1（支持左右键行内编辑）
+ask() { # $1=prompt $2=default -> REPLY
   local p
   if [[ -n $2 ]]; then
     p="  ${RL_B}$1${RL_N} ${RL_D}[$2]${RL_N}: "
@@ -141,15 +146,15 @@ ask() { # $1=提示 $2=默认值 -> REPLY；EOF 返回 1（支持左右键行内
   fi
 }
 
-ask_c() { ask "$@" && [[ $REPLY != 0 ]] || return 2; } # 0 / EOF 取消返回 2
+ask_c() { ask "$@" && [[ $REPLY != 0 ]] || return 2; }
 
-# 通用带校验输入：$1=提示 $2=默认值 $3=校验函数 $4=错误提示 [$5=flags: empty_ok|reject_same|clear_dash|rand=<fn>]
-# 返回：0=有效输入(REPLY)  1=与默认值相同(reject_same)  2=取消(0/EOF)
+# $1=prompt $2=default $3=validator $4=errmsg [$5=flags: empty_ok|reject_same|clear_dash|trim|rand=<fn>]
 ask_valid() {
   local prompt=$1 def=$2 check=$3 errmsg=$4 opts=${5:-} rand_fn=""
   [[ $opts =~ rand=([^[:space:]]+) ]] && rand_fn=${BASH_REMATCH[1]}
   while :; do
     ask_c "$prompt" "$def" || return 2
+    [[ $opts == *trim* ]] && REPLY=$(trim_ws "$REPLY")
     if [[ $opts == *reject_same* && $REPLY == "$def" ]]; then
       return 1
     fi
@@ -172,7 +177,7 @@ ask_valid() {
   done
 }
 
-confirm() { # $1=提示；默认 N，支持单键 y/n/Enter/Esc
+confirm() {
   printf "  ${Y}?${N} %s ${D}[y/N]${N}: " "$1"
   local rc=0
   read_key || rc=$?
@@ -180,49 +185,50 @@ confirm() { # $1=提示；默认 N，支持单键 y/n/Enter/Esc
   ((rc == 0)) && [[ $REPLY =~ ^[Yy]$ ]]
 }
 
-os_label() {
-  [[ $OS == debian ]] && echo "Debian (systemd)" || echo "Alpine (OpenRC)"
+# ───────── 2. 校验与基础工具 ─────────
+rnd() { tr -dc 'A-Za-z0-9' </dev/urandom | head -c "${1:-16}"; }
+valid_port() { [[ $1 =~ ^[0-9]{1,5}$ ]] && ((10#$1 >= 1 && 10#$1 <= 65535)); }
+valid_sni() { [[ ${#1} -le 253 && $1 =~ ^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z][A-Za-z0-9-]{0,61}[A-Za-z0-9]$ ]]; }
+valid_host_or_ip() {
+  valid_sni "$1" && return 0
+  [[ $1 =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] && {
+    local a b c d
+    IFS=. read -r a b c d <<<"$1"
+    ((10#$a <= 255 && 10#$b <= 255 && 10#$c <= 255 && 10#$d <= 255)) && return 0
+  }
+  [[ $1 == *:* && $1 =~ ^[0-9a-fA-F:]+$ && ${#1} -le 45 ]]
 }
+valid_path() { [[ $1 == /* && ! $1 =~ [[:space:]] ]]; }
+valid_cred() { [[ -n $1 && ! $1 =~ [[:cntrl:]] && $1 =~ [^[:space:]] ]]; }
+valid_uuid() { [[ $1 =~ ^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$ ]]; }
+valid_sid() { [[ $1 =~ ^([0-9a-fA-F]{2}){1,8}$ ]]; }
+valid_email() { [[ -n $1 && ! $1 =~ [[:space:][:cntrl:]] && $1 == *@*.* ]]; }
+valid_tag() { [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,47}$ ]]; }
+valid_sha256() { [[ $1 =~ ^[0-9a-fA-F]{64}$ ]]; }
+valid_domain_rule() { [[ -n $1 && ! $1 =~ [[:space:][:cntrl:]] ]]; }
+valid_ip_rule() { [[ -n $1 && ! $1 =~ [[:space:][:cntrl:]] ]]; }
 
-proto_name() {
-  case $1 in
-    vless) echo "VLESS" ;;
-    hysteria2) echo "Hysteria2" ;;
-    trojan) echo "Trojan" ;;
-    vmess) echo "VMess" ;;
-    shadowsocks) echo "Shadowsocks" ;;
-    socks) echo "SOCKS5" ;;
-    *) echo "$1" ;;
-  esac
-}
-
-proto_l4() {
-  case $1 in
-    hysteria2) echo udp ;;
-    shadowsocks | socks) echo both ;;
-    *) echo tcp ;;
-  esac
-}
-
-l4_label() {
-  case $1 in
-    udp) echo UDP ;;
-    both) echo TCP+UDP ;;
-    *) echo TCP ;;
-  esac
-}
-
-LOCK_DIR=/run/xr-panel.lock
-LOCK_OWNED=0
-RUN_TMP=$(mktemp -d "${TMPDIR:-/tmp}/xr-panel.XXXXXX") || { err "无法创建临时目录"; exit 1; }
-CONF_TMP="$RUN_TMP/config.json"
-PENDING_BAK=""
-CONF_DIRTY=0
-WAS_ENABLED=0
-
-node_count() { [[ -f $NODES ]] && jq length "$NODES" 2>/dev/null || echo 0; }
 xr_installed() { [[ -x $XR_BIN ]]; }
 xr_version() { "$XR_BIN" version 2>/dev/null | awk 'NR==1{print $2}'; }
+xr_uuid() { "$XR_BIN" uuid 2>/dev/null || cat /proc/sys/kernel/random/uuid; }
+xr_sid() { openssl rand -hex 4; }
+os_label() { [[ $OS == debian ]] && echo "Debian (systemd)" || echo "Alpine (OpenRC)"; }
+
+# ───────── 3. 锁与双文件原子事务引擎 (config.json + meta.json) ─────────
+LOCK_DIR=/run/xr-panel.lock
+LOCK_OWNED=0
+RUN_TMP=$(mktemp -d "${TMPDIR:-/tmp}/xr-panel.XXXXXX") || { echo "无法创建临时目录"; exit 1; }
+
+TX_ACTIVE=0
+TX_CONF="$RUN_TMP/tx.config.json"
+TX_META="$RUN_TMP/tx.meta.json"
+TX_BAK_CONF="$RUN_TMP/bak.config.json"
+TX_BAK_META="$RUN_TMP/bak.meta.json"
+TX_CONF_WRITTEN=0
+TX_WAS_ENABLED=0
+
+active_conf() { ((TX_ACTIVE)) && printf '%s' "$TX_CONF" || printf '%s' "$CONF"; }
+active_meta() { ((TX_ACTIVE)) && printf '%s' "$TX_META" || printf '%s' "$META"; }
 
 acquire_lock() {
   if mkdir "$LOCK_DIR" 2>/dev/null; then
@@ -244,29 +250,209 @@ acquire_lock() {
   exit 1
 }
 
-_restore_snapshot() { # $1=快照文件
-  local bak=$1
-  [[ -n $bak && -f $bak && -n ${NODES:-} ]] || return 0
-  cp "$bak" "$NODES" 2>/dev/null || true
-  chmod 600 "$NODES" 2>/dev/null || true
-  if [[ ${CONF_DIRTY:-0} == 1 ]] && xr_installed; then
-    if gen_config 2>/dev/null && chmod 600 "$CONF_TMP" 2>/dev/null && mv "$CONF_TMP" "$CONF" 2>/dev/null; then
-      if (($(node_count) == 0)); then
-        svc_ctl stop || true
-        [[ ${WAS_ENABLED:-0} == 0 ]] && svc_ctl disable || true
-      else
-        svc_ctl restart || true
-      fi
+init_store() {
+  mkdir -p "$XR_DIR" "$CERT_DIR" && chmod 700 "$XR_DIR" "$CERT_DIR"
+  if [[ ! -s $CONF ]] || ! jq empty "$CONF" >/dev/null 2>&1; then
+    cat >"$CONF" <<'EOF'
+{
+  "log": {
+    "loglevel": "warning"
+  },
+  "inbounds": [],
+  "outbounds": [
+    {
+      "protocol": "freedom",
+      "tag": "direct"
+    },
+    {
+      "protocol": "blackhole",
+      "tag": "block"
+    }
+  ],
+  "routing": {
+    "domainStrategy": "IPIfNonMatch",
+    "rules": [
+      {
+        "type": "field",
+        "domain": [
+          "domain:localhost"
+        ],
+        "outboundTag": "block"
+      },
+      {
+        "type": "field",
+        "ip": [
+          "0.0.0.0/8",
+          "127.0.0.0/8",
+          "10.0.0.0/8",
+          "100.64.0.0/10",
+          "172.16.0.0/12",
+          "192.168.0.0/16",
+          "169.254.0.0/16",
+          "::/128",
+          "::1/128",
+          "fc00::/7",
+          "fe80::/10"
+        ],
+        "outboundTag": "block"
+      }
+    ]
+  }
+}
+EOF
+    chmod 600 "$CONF"
+  fi
+  if [[ ! -s $META ]] || ! jq empty "$META" >/dev/null 2>&1; then
+    printf '{"schema_version":2,"inbounds":{},"acme":{}}\n' >"$META"
+    chmod 600 "$META"
+  fi
+}
+
+_jq_edit_file() { # $1=file jq_args...
+  local target=$1 t
+  shift
+  t=$(mktemp "$RUN_TMP/jq.XXXXXX") || return 1
+  jq "$@" "$target" >"$t" && chmod 600 "$t" && mv "$t" "$target"
+}
+
+cfg_mut() { _jq_edit_file "$(active_conf)" "$@"; }
+meta_mut() { _jq_edit_file "$(active_meta)" "$@"; }
+
+tx_begin() {
+  init_store
+  cp "$CONF" "$TX_BAK_CONF" && cp "$META" "$TX_BAK_META" || return 1
+  cp "$CONF" "$TX_CONF" && cp "$META" "$TX_META" || return 1
+  TX_ACTIVE=1
+  TX_CONF_WRITTEN=0
+  TX_WAS_ENABLED=0
+  svc_ctl is-enabled && TX_WAS_ENABLED=1 || true
+}
+
+_meta_prune() { # 清理 meta.json 中已不存在于 config.json 的孤立入站元数据
+  local cf=$1 mf=$2
+  local tags
+  tags=$(jq -c '[(.inbounds // [])[] | .tag // empty]' "$cf" 2>/dev/null) || return 0
+  _jq_edit_file "$mf" --argjson tags "$tags" '
+    .schema_version = 2
+    | .inbounds = ((.inbounds // {}) | with_entries(select(.key as $k | $tags | index($k))))
+  ' 2>/dev/null || true
+}
+
+tx_clear() {
+  TX_ACTIVE=0
+  TX_CONF_WRITTEN=0
+  rm -f "$TX_CONF" "$TX_META" "$TX_BAK_CONF" "$TX_BAK_META" 2>/dev/null || true
+}
+
+tx_rollback() {
+  local msg=${1:-}
+  ((TX_ACTIVE)) || return 0
+  [[ -f $TX_BAK_CONF ]] && cp "$TX_BAK_CONF" "$CONF" 2>/dev/null && chmod 600 "$CONF" 2>/dev/null || true
+  [[ -f $TX_BAK_META ]] && cp "$TX_BAK_META" "$META" 2>/dev/null && chmod 600 "$META" 2>/dev/null || true
+  if ((TX_CONF_WRITTEN)) && xr_installed; then
+    if (($(inb_total_count "$CONF") == 0)); then
+      svc_ctl stop || true
+      ((TX_WAS_ENABLED == 0)) && svc_ctl disable || true
+    else
+      svc_ctl restart || true
     fi
   fi
-  cleanup_unused_certs 2>/dev/null || true
-  PENDING_BAK=""
-  CONF_DIRTY=0
+  cert_gc 2>/dev/null || true
+  tx_clear
+  [[ -n $msg ]] && err "$msg" || true
+}
+
+tx_commit() {
+  ((TX_ACTIVE)) || return 1
+  info "正在校验并应用配置…"
+  _meta_prune "$TX_CONF" "$TX_META"
+  local out v i ok_cnt=0 n_inb
+  if ! out=$("$XR_BIN" run -test -c "$TX_CONF" 2>&1); then
+    err "配置校验未通过："
+    printf '%s\n' "$out"
+    v=$(xr_version)
+    if [[ $v =~ ^([0-9]+) ]] && ((BASH_REMATCH[1] < 26)); then
+      warn "当前内核 v$v 低于 v26，请返回主菜单执行「更新内核」"
+    fi
+    return 1
+  fi
+  if ! { chmod 600 "$TX_CONF" && chmod 600 "$TX_META" && mv "$TX_CONF" "$CONF" && mv "$TX_META" "$META"; }; then
+    err "写入配置文件失败"
+    return 1
+  fi
+  TX_CONF_WRITTEN=1
+  n_inb=$(inb_total_count "$CONF")
+  if ((n_inb == 0)); then
+    svc_ctl stop || true
+    tx_clear
+    cert_gc 2>/dev/null || true
+    ok "当前无活跃入站，已自动停止服务"
+    return 0
+  fi
+  if ! svc_ctl restart; then
+    err "服务重启命令执行失败，请前往「运行日志」排查"
+    return 1
+  fi
+  for i in 1 2 3 4 5 6; do
+    sleep_frac 0.5
+    if svc_ctl is-active; then
+      ((++ok_cnt))
+      if ((ok_cnt >= 2)); then
+        svc_ctl enable || warn "开启开机自启失败，请手动检查服务状态"
+        tx_clear
+        cert_gc 2>/dev/null || true
+        ok "配置已生效，服务运行正常"
+        return 0
+      fi
+    else
+      ok_cnt=0
+    fi
+  done
+  err "服务未能稳定运行，请前往「运行日志」排查"
+  return 1
+}
+
+# 直接对正式配置执行校验并重启（用于服务管理 / 更新内核）
+apply_live() {
+  init_store
+  info "正在校验并应用配置…"
+  local out v i ok_cnt=0 n_inb
+  if ! out=$("$XR_BIN" run -test -c "$CONF" 2>&1); then
+    err "配置校验未通过："
+    printf '%s\n' "$out"
+    v=$(xr_version)
+    if [[ $v =~ ^([0-9]+) ]] && ((BASH_REMATCH[1] < 26)); then
+      warn "当前内核 v$v 低于 v26，请先更新内核"
+    fi
+    return 1
+  fi
+  n_inb=$(inb_total_count "$CONF")
+  if ((n_inb == 0)); then
+    svc_ctl stop || true
+    ok "当前无活跃入站，服务保持停止"
+    return 0
+  fi
+  svc_ctl restart || { err "服务重启失败"; return 1; }
+  for i in 1 2 3 4 5 6; do
+    sleep_frac 0.5
+    if svc_ctl is-active; then
+      ((++ok_cnt))
+      if ((ok_cnt >= 2)); then
+        svc_ctl enable || warn "开启开机自启失败"
+        ok "服务运行正常"
+        return 0
+      fi
+    else
+      ok_cnt=0
+    fi
+  done
+  err "服务未能稳定运行，请查看运行日志"
+  return 1
 }
 
 cleanup() {
   trap - EXIT INT TERM
-  _restore_snapshot "${PENDING_BAK:-}"
+  ((TX_ACTIVE)) && tx_rollback ""
   [[ -n ${RUN_TMP:-} ]] && rm -rf "$RUN_TMP"
   [[ ${LOCK_OWNED:-0} == 1 && -n ${LOCK_DIR:-} ]] && rm -rf "$LOCK_DIR" 2>/dev/null || true
 }
@@ -274,7 +460,7 @@ trap cleanup EXIT
 trap 'echo; exit 130' INT
 trap 'exit 143' TERM
 
-# ───────── 基础环境与服务 ─────────
+# ───────── 4. 系统环境、服务、网络与内核安装 ─────────
 ensure_deps() {
   local pk=() c log="$RUN_TMP/deps.log"
   for c in curl jq openssl unzip ss; do
@@ -296,7 +482,22 @@ ensure_deps() {
   }
 }
 
-svc_install() { # [$1=force]
+install_pkg() { # 按需安装单个工具依赖（如 socat）
+  local pkg=$1 log="$RUN_TMP/pkg.log"
+  info "正在安装 $pkg…"
+  if [[ $OS == debian ]]; then
+    DEBIAN_FRONTEND=noninteractive apt-get update -qq >"$log" 2>&1 \
+      && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "$pkg" >>"$log" 2>&1
+  else
+    apk add --no-cache "$pkg" >"$log" 2>&1
+  fi || {
+    err "安装 $pkg 失败"
+    tail -n 15 "$log" 2>/dev/null
+    return 1
+  }
+}
+
+svc_install() {
   if [[ $OS == debian ]]; then
     [[ -f /etc/systemd/system/xray.service && ${1:-} != force ]] && return 0
     cat >/etc/systemd/system/xray.service <<EOF
@@ -354,7 +555,7 @@ EOF
   fi
 }
 
-svc_ctl() { # is-active | is-enabled | enable | disable | restart | stop
+svc_ctl() {
   if [[ $OS == debian ]]; then
     case $1 in
       is-active | is-enabled) systemctl "$1" --quiet xray ;;
@@ -383,6 +584,10 @@ svc_ctl() { # is-active | is-enabled | enable | disable | restart | stop
   fi
 }
 
+svc_reload_cmd() {
+  [[ $OS == debian ]] && echo "systemctl restart xray" || echo "rc-service xray restart"
+}
+
 svc_logs() {
   local out=""
   if [[ $OS == debian ]]; then
@@ -397,7 +602,7 @@ svc_logs() {
   fi
 }
 
-_fetch_ip() { # $1=-4|-6
+_fetch_ip() {
   local ip u a b c d colons
   for u in "https://api${1#-}.ipify.org" "https://ip.sb" "https://ifconfig.me"; do
     ip=$(curl -fsS "$1" -m 2 "$u" 2>/dev/null | tr -d '[:space:]') || continue
@@ -428,14 +633,31 @@ detect_ips() {
   [[ -s $RUN_TMP/ip6 ]] && PUBIP6=$(<"$RUN_TMP/ip6") || PUBIP6=""
 }
 
-init_dirs() {
-  mkdir -p "$XR_DIR" "$CERT_DIR" && chmod 700 "$XR_DIR" "$CERT_DIR"
-  [[ -f $NODES ]] || { echo '[]' >"$NODES"; chmod 600 "$NODES"; }
+_listen_mode() {
+  if ! grep -q . /proc/net/if_inet6 2>/dev/null; then
+    echo v4
+  elif [[ $(cat /proc/sys/net/ipv6/bindv6only 2>/dev/null) == 1 ]] && ip -4 addr show scope global 2>/dev/null | grep -q .; then
+    if ip -6 addr show scope global 2>/dev/null | grep -q .; then
+      echo dual_split
+    else
+      echo v4
+    fi
+  else
+    echo dual
+  fi
+}
+
+_listen_label() {
+  case $(_listen_mode) in
+    v4) echo "仅 IPv4 (0.0.0.0)" ;;
+    dual_split) echo "分栈双听 (0.0.0.0 + ::)" ;;
+    *) echo "双栈监听 (::)" ;;
+  esac
 }
 
 _valid_ver() { [[ $1 =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?(-[A-Za-z0-9.]+)?$ ]]; }
 
-_download_xray() { # $1=ver $2=arch $3=tmp_dir
+_download_xray() {
   local base_url="https://github.com/XTLS/Xray-core/releases/download/v$1/Xray-linux-$2.zip"
   local expected actual
   command -v sha256sum >/dev/null || { err "缺少 sha256sum 工具，无法校验安装包"; return 1; }
@@ -479,463 +701,49 @@ install_xray() {
     ok "当前已是最新版本 v$ver"
     confirm "是否强制重新安装？" || return 2
   fi
-  tmp=$(mktemp -d "$RUN_TMP"/dl.XXXXXX) || { err "创建临时下载目录失败"; return 1; }
+  tmp=$(mktemp -d "$RUN_TMP/dl.XXXXXX") || { err "创建临时下载目录失败"; return 1; }
   _download_xray "$ver" "$arch" "$tmp" || rc=$?
   rm -rf "$tmp"
   ((rc == 0)) || return 1
-  init_dirs
+  init_store
   ((was_installed == 0)) && svc_install force || svc_install
   v=$(xr_version)
   [[ -n $v ]] || { err "安装完成但无法执行 Xray-core"; return 1; }
   ok "Xray-core v$v 安装完成"
 }
 
-# ───────── 配置生成（路由仅依赖 CIDR 与域名，无需 geoip/geosite）─────────
-_listen_mode() {
-  if ! grep -q . /proc/net/if_inet6 2>/dev/null; then
-    echo v4
-  elif [[ $(cat /proc/sys/net/ipv6/bindv6only 2>/dev/null) == 1 ]] && ip -4 addr show scope global 2>/dev/null | grep -q .; then
-    if ip -6 addr show scope global 2>/dev/null | grep -q .; then
-      echo dual_split
-    else
-      echo v4
-    fi
-  else
-    echo dual
-  fi
-}
+# ───────── 5. Xray 密钥派生与协议辅助 ─────────
+declare -A _PUB_CACHE=()
 
-_listen_label() {
-  case $(_listen_mode) in
-    v4) echo "仅 IPv4 (0.0.0.0)" ;;
-    dual_split) echo "分栈双听 (0.0.0.0 + ::)" ;;
-    *) echo "双栈监听 (::)" ;;
-  esac
-}
-
-gen_config() {
-  jq --arg mode "$(_listen_mode)" '{
-    log: {loglevel: "warning"},
-    inbounds: ([
-      .[] |
-      (.local // 0) as $loc |
-      (if .type == "socks" then
-        {
-          port: .port, protocol: "socks",
-          settings: {auth: "password", users: [{user: .user, pass: .pass}], udp: true}
-        }
-      elif .type == "shadowsocks" then
-        {
-          port: .port, protocol: "shadowsocks",
-          settings: (
-            {network: "tcp,udp", method: .method, password: .password}
-            + (if (.method | startswith("2022-blake3-")) then {} else {ivCheck: true} end)
-          )
-        }
-      elif .type == "trojan" then
-        {
-          port: .port, protocol: "trojan",
-          settings: {users: [{password: .password}]},
-          streamSettings: {
-            method: "raw", security: "tls",
-            tlsSettings: {minVersion: "1.2", alpn: ["h2", "http/1.1"], certificates: [{certificateFile: .cert, keyFile: .key}]}
-          }
-        }
-      elif .type == "vless" then
-        (.security // "reality") as $sec |
-        (.transport // "raw") as $tr |
-        {
-          port: .port, protocol: "vless",
-          settings: {
-            users: [(if $tr == "xhttp" then {id: .uuid} else {id: .uuid, flow: "xtls-rprx-vision"} end)],
-            decryption: (.dec // "none")
-          },
-          streamSettings: (
-            {
-              method: $tr,
-              security: $sec
-            }
-            + (if $sec == "reality" then {
-                realitySettings: {
-                  show: false, target: (.sni + ":443"), serverNames: [.sni],
-                  privateKey: .priv, shortIds: [.sid]
-                }
-              } elif $sec == "tls" then {
-                tlsSettings: {
-                  minVersion: "1.2", alpn: ["h2", "http/1.1"],
-                  certificates: [{certificateFile: .cert, keyFile: .key}]
-                }
-              } else {} end)
-            + (if $tr == "xhttp" then {
-                xhttpSettings: ({path: (.path // "/")} + (if (.xhost // "") != "" then {host: .xhost} else {} end))
-              } else {} end)
-          )
-        }
-      elif .type == "vmess" then
-        {
-          port: .port, protocol: "vmess",
-          settings: {users: [{id: .uuid}]},
-          streamSettings: {
-            method: "websocket",
-            wsSettings: {path: .path},
-            security: "tls",
-            tlsSettings: {minVersion: "1.2", alpn: ["http/1.1"], certificates: [{certificateFile: .cert, keyFile: .key}]}
-          }
-        }
-      elif .type == "hysteria2" then
-        {
-          port: .port, protocol: "hysteria",
-          settings: {version: 2, users: [{auth: .password}]},
-          streamSettings: {
-            method: "hysteria",
-            hysteriaSettings: {version: 2, udpIdleTimeout: 60},
-            security: "tls",
-            tlsSettings: {minVersion: "1.3", alpn: ["h3"], certificates: [{certificateFile: .cert, keyFile: .key}]}
-          }
-        }
-      else empty end) as $base |
-      ($base + {sniffing: {enabled: true, destOverride: ["http", "tls", "quic"], routeOnly: true}}) as $inb |
-      if $loc == 1 then
-        [$inb + {tag: .tag, listen: "127.0.0.1"}]
-      elif $mode == "v4" then
-        [$inb + {tag: .tag, listen: "0.0.0.0"}]
-      elif $mode == "dual_split" then
-        [
-          $inb + {tag: .tag, listen: "0.0.0.0"},
-          $inb + {tag: (.tag + "-v6"), listen: "::"}
-        ]
-      else
-        [$inb + {tag: .tag, listen: "::"}]
-      end
-    ] | add // []),
-    outbounds: [
-      {protocol: "freedom", tag: "direct"},
-      {protocol: "blackhole", tag: "block"}
-    ],
-    routing: {
-      domainStrategy: "IPIfNonMatch",
-      rules: [
-        {
-          type: "field",
-          domain: ["domain:localhost"],
-          outboundTag: "block"
-        },
-        {
-          type: "field",
-          ip: [
-            "0.0.0.0/8", "127.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10",
-            "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16",
-            "::/128", "::1/128", "fc00::/7", "fe80::/10"
-          ],
-          outboundTag: "block"
-        }
-      ]
-    }
-  }' "$NODES" >"$CONF_TMP"
-}
-
-apply() {
-  info "正在校验并应用配置…"
-  gen_config || { err "生成配置文件失败"; rm -f "$CONF_TMP"; return 1; }
-  local out i ok_cnt=0
-  if ! out=$("$XR_BIN" run -test -c "$CONF_TMP" 2>&1); then
-    err "配置校验未通过："
-    printf '%s\n' "$out"
-    local v
-    v=$(xr_version)
-    if [[ $v =~ ^([0-9]+) ]] && ((BASH_REMATCH[1] < 26)); then
-      warn "当前 Xray-core v$v 低于 v26，请先返回主菜单执行「更新内核」"
-    fi
-    rm -f "$CONF_TMP"
-    return 1
-  fi
-  if ! { chmod 600 "$CONF_TMP" && mv "$CONF_TMP" "$CONF"; }; then
-    err "写入配置文件失败"
-    rm -f "$CONF_TMP"
-    return 1
-  fi
-  CONF_DIRTY=1
-  if (($(node_count) == 0)); then
-    svc_ctl stop || true
-    PENDING_BAK=""
-    CONF_DIRTY=0
-    ok "当前无可用节点，已自动停止服务"
-    return 0
-  fi
-  if ! svc_ctl restart; then
-    err "服务重启命令执行失败，请前往「运行日志」排查原因"
-    return 1
-  fi
-  for i in 1 2 3 4 5 6; do
-    sleep_frac 0.5
-    if svc_ctl is-active; then
-      ((ok_cnt++))
-      if ((ok_cnt >= 2)); then
-        svc_ctl enable || warn "开启开机自启失败，请手动检查服务状态"
-        PENDING_BAK=""
-        CONF_DIRTY=0
-        ok "配置已生效，服务运行正常"
-        return 0
-      fi
-    else
-      ok_cnt=0
-    fi
-  done
-  err "服务未能稳定运行，请前往「运行日志」排查原因"
-  return 1
-}
-
-# ───────── 通用校验与输入封装 ─────────
-rnd() { tr -dc 'A-Za-z0-9' </dev/urandom | head -c "${1:-16}"; }
-valid_port() { [[ $1 =~ ^[0-9]{1,5}$ ]] && ((10#$1 >= 1 && 10#$1 <= 65535)); }
-valid_sni() { [[ ${#1} -le 253 && $1 =~ ^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z][A-Za-z0-9-]{0,61}[A-Za-z0-9]$ ]]; }
-valid_path() { [[ $1 == /* && ! $1 =~ [[:space:]] ]]; }
-valid_cred() { [[ -n $1 && ! $1 =~ [[:cntrl:]] && $1 =~ [^[:space:]] ]]; }
-valid_uuid() { [[ $1 =~ ^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$ ]]; }
-valid_sid() { [[ $1 =~ ^([0-9a-fA-F]{2}){1,8}$ ]]; }
-valid_ss2022_psk() {
-  local need=16 blen=24 decoded
-  [[ $1 == 2022-blake3-aes-128-gcm ]] || { need=32; blen=44; }
-  [[ ${#2} -eq $blen && $2 =~ ^[A-Za-z0-9+/]+={0,2}$ ]] || return 1
-  decoded=$(printf %s "$2" | base64 -d 2>/dev/null | wc -c; exit "${PIPESTATUS[1]}") || return 1
-  ((decoded == need))
-}
-_valid_node_pw() {
-  valid_cred "$1" || return 1
-  [[ ${_PW_SSM:-} != 2022-blake3-* ]] || valid_ss2022_psk "$_PW_SSM" "$1"
-}
-
-check_reality_sni() {
-  local sni=$1 rc=0
-  curl -sI -m 3 -o /dev/null --tlsv1.3 "https://$sni" 2>/dev/null || rc=$?
-  ((rc != 0 && rc != 2)) && warn "本机访问 https://$sni (TLS 1.3) 未成功响应，请确认目标域名可达且支持 TLS 1.3"
-  return 0
-}
-
-port_free() { # $1=port $2=tcp|udp|both(默认 both)
-  local p=$1 l4=${2:-both} ss_opt="-lntu"
-  valid_port "$p" || return 1
-  case $l4 in
-    tcp) ss_opt="-lnt" ;;
-    udp) ss_opt="-lnu" ;;
-  esac
-  ! ss "$ss_opt" 2>/dev/null | awk 'NR>1{print $(NF-1)}' | grep -qE ":$p$" \
-    && ! jq -e --argjson p "$p" --arg l4 "$l4" '
-      def l4of: if .type == "hysteria2" then "udp"
-                elif .type == "shadowsocks" or .type == "socks" then "both"
-                else "tcp" end;
-      any(.[]; .port == $p and ($l4 == "both" or l4of == "both" or l4of == $l4))
-    ' "$NODES" >/dev/null 2>&1
-}
-
-ask_port() { # $1=协议类型 [$2=当前端口] -> 设置 PORT；1=未改 2=取消
-  local l4 l4_txt def=${2:-} p
-  l4=$(proto_l4 "$1")
-  l4_txt=$(l4_label "$l4")
-  if [[ -z $def ]]; then
-    while :; do
-      def=$((20000 + RANDOM % 30000))
-      port_free "$def" "$l4" && break
-    done
-  fi
-  while :; do
-    ask_valid "监听端口（$l4_txt）" "$def" valid_port "端口无效，请输入 1-65535 之间的整数" "${2:+reject_same}" || return $?
-    p=$((10#$REPLY))
-    if port_free "$p" "$l4"; then
-      PORT=$p
-      return 0
-    fi
-    err "端口 $p（$l4_txt）已被占用，请更换其他端口"
-  done
-}
-
-ask_sni() { # $1=提示 $2=变量名 [$3=默认值] [$4=opts]
-  local var=${2:-SNI} def=${3:-$DEFAULT_SNI}
-  ask_valid "$1" "$def" valid_sni "域名 / SNI 格式无效（须为合法域名，如 example.com）" "${4:-}" || return $?
-  printf -v "$var" '%s' "$REPLY"
-}
-
-ask_path() { # $1=提示 $2=默认值 $3=变量名 [$4=opts]
-  local var=${3:-WPATH}
-  ask_valid "$1" "$2" valid_path "路径须以 / 开头且不能包含空白字符" "${4:-}" || return $?
-  printf -v "$var" '%s' "$REPLY"
-}
-
-ask_cred() { # $1=提示 $2=默认值 $3=变量名 [$4=opts]
-  local var=$3
-  ask_valid "$1" "$2" valid_cred "输入不能为空或包含控制字符" "${4:-}" || return $?
-  printf -v "$var" '%s' "$REPLY"
-}
-
-gen_self_cert() { # $1=sni -> 设置 CERT 和 KEY
-  local sni=$1 pub_c="" pub_k=""
-  CERT=$CERT_DIR/$sni.crt
-  KEY=$CERT_DIR/$sni.key
-  if [[ -f $CERT && -f $KEY ]]; then
-    pub_c=$(openssl x509 -noout -pubkey -in "$CERT" 2>/dev/null || true)
-    pub_k=$(openssl pkey -pubout -in "$KEY" 2>/dev/null || true)
-    if [[ -n $pub_c && $pub_c == "$pub_k" ]] && openssl x509 -noout -checkend 86400 -in "$CERT" >/dev/null 2>&1; then
-      return 0
-    fi
-    rm -f "$CERT" "$KEY"
-  fi
-  local ossl=(req -x509 -nodes -newkey ec -pkeyopt ec_paramgen_curve:prime256v1
-    -keyout "$KEY" -out "$CERT" -days 3650 -subj "/CN=$sni")
-  openssl "${ossl[@]}" -addext "subjectAltName=DNS:$sni" >/dev/null 2>&1 \
-    || openssl "${ossl[@]}" >/dev/null 2>&1 \
-    || { err "自签证书生成失败"; rm -f "$CERT" "$KEY"; return 1; }
-  chmod 600 "$KEY"
-  chmod 644 "$CERT"
-}
-
-cleanup_unused_certs() {
-  [[ -d $CERT_DIR && -f $NODES ]] || return 0
-  local f used
-  used=$(jq -r '[.[].cert, .[].key] | flatten | map(select(type == "string" and length > 0)) | .[]' "$NODES" 2>/dev/null)
-  for f in "$CERT_DIR"/*.crt "$CERT_DIR"/*.key; do
-    [[ -e $f ]] || continue
-    grep -Fqx "$f" <<<"$used" || rm -f "$f"
-  done
-}
-
-ask_cert() { # $1=1 显示取消提示 [$2=默认SNI]；返回 0=成功 1=错误 2=取消
-  local sfx="" def_sni=${2:-$DEFAULT_SNI} pub_c pub_k
-  [[ ${1:-0} == 1 ]] && sfx="（0 取消）"
-  ask_sni "域名 / SNI$sfx" SNI "$def_sni" || return 2
-  while :; do
-    ask_c "证书路径（留空自动自签${sfx:+，0 取消}）" "" || return 2
-    CERT=$REPLY
-    if [[ -z $CERT ]]; then
-      gen_self_cert "$SNI" || return 1
-      INSECURE=1
-      HOST=""
-      info "已使用自签证书（$SNI）"
-      return 0
-    fi
-    ask_c "私钥路径$sfx" "" || return 2
-    KEY=$REPLY
-    if [[ ! -f $CERT || ! -f $KEY ]]; then
-      err "证书或私钥文件不存在（留空证书路径可改用自签证书）"
-      continue
-    fi
-    if ! openssl x509 -noout -in "$CERT" >/dev/null 2>&1 || ! openssl pkey -noout -in "$KEY" >/dev/null 2>&1; then
-      err "证书或私钥格式无效（须为标准 PEM 格式）"
-      continue
-    fi
-    pub_c=$(openssl x509 -noout -pubkey -in "$CERT" 2>/dev/null)
-    pub_k=$(openssl pkey -pubout -in "$KEY" 2>/dev/null)
-    if [[ -z $pub_c || $pub_c != "$pub_k" ]]; then
-      err "证书与私钥不匹配，请重新输入"
-      continue
-    fi
-    openssl x509 -noout -checkend 0 -in "$CERT" >/dev/null 2>&1 || warn "注意：所选证书已过期"
-    INSECURE=0
-    HOST=$SNI
-    return 0
-  done
-}
-
-# ───────── 数据读写与事务辅助 ─────────
-jqw() {
-  local t
-  t=$(mktemp "$RUN_TMP"/jq.XXXXXX) || return 1
-  jq "$@" "$NODES" >"$t" && chmod 600 "$t" && mv "$t" "$NODES"
-}
-
-snapshot() {
-  BAK="$RUN_TMP/nodes.$$.$RANDOM.bak"
-  cp "$NODES" "$BAK"
-  PENDING_BAK=$BAK
-  CONF_DIRTY=0
-  WAS_ENABLED=0
-  svc_ctl is-enabled && WAS_ENABLED=1 || true
-}
-
-clear_snapshot() {
-  rm -f "${BAK:-}"
-  PENDING_BAK=""
-  cleanup_unused_certs 2>/dev/null || true
-}
-
-rollback() {
-  _restore_snapshot "$1"
-  rm -f "$1"
-  [[ -n ${2:-} ]] && err "$2"
-}
-
-setf() { jqw --argjson i "$1" --arg k "$2" --arg v "$3" '.[$i][$k]=$v'; }
-
-node_load() { # 单次 jq 加载 $1(默认 IDX) 节点全部字段到 _N_* 变量
-  local i=${1:-$IDX} raw
-  raw=$(jq -r --argjson i "$i" '
-    (.[$i] // {}) | [
-      (.tag // ""), (.type // ""), (.port // "" | tostring), (.transport // "raw"),
-      (.security // "reality"), (.dec // ""), (.enc // ""),
-      (.sni // ""), (.host // ""), (.insecure // 0 | tostring), (.local // 0 | tostring),
-      (.user // ""), (.pass // ""), (.method // ""), (.password // ""),
-      (.uuid // ""), (.pub // ""), (.sid // ""), (.path // ""), (.xhost // "")
-    ] | join("\u001f")
-  ' "$NODES")
-  IFS=$'\x1f' read -r _N_TAG _N_TYPE _N_PORT _N_TR _N_SEC _N_DEC _N_ENC \
-    _N_SNI _N_HOST _N_INSEC _N_LOCAL _N_USER _N_PASS _N_METHOD _N_PW \
-    _N_UUID _N_PUB _N_SID _N_PATH _N_XHOST <<<"$raw"
-}
-
-choose_node() { # 交互选择节点并设置 IDX；取消返回 1
-  local n
-  n=$(node_count)
-  if ((n <= 9)); then
-    echo
-    printf "  ${D}输入节点编号 [1-%s]${N}" "$n"
-    ((n == 1)) && printf " ${D}（回车默认 1）${N}"
-    printf "  ${D}[0/q/Esc] 返回${N}"
-    while :; do
-      prompt_key || return 1
-      case $REPLY in
-        "") continue ;;
-        0 | q | Q | ESC) return 1 ;;
-        ENTER)
-          if ((n == 1)); then
-            IDX=0
-            return 0
-          fi
-          err "请输入节点编号 1-$n"
-          ;;
-        [1-9])
-          if ((REPLY <= n)); then
-            IDX=$((REPLY - 1))
-            return 0
-          fi
-          err "编号无效，请输入 1-$n"
-          ;;
-        *) err "编号无效，请输入 1-$n" ;;
-      esac
-    done
-  fi
-  echo
-  while :; do
-    ask_c "节点编号（1-$n，0 返回）" "" || return 1
-    if [[ $REPLY =~ ^[0-9]{1,4}$ ]] && ((10#$REPLY >= 1 && 10#$REPLY <= n)); then
-      IDX=$((10#$REPLY - 1))
-      return 0
-    fi
-    [[ -n $REPLY ]] && err "编号无效，请输入 1-$n"
-  done
-}
-
-gen_reality() {
-  local out
+xr_x25519_gen() { # $1=priv_var $2=pub_var
+  local out priv pub
   out=$("$XR_BIN" x25519 2>/dev/null) || { err "生成 Reality 密钥失败"; return 1; }
-  RPRIV=$(awk -F': *' '/^Private([[:space:]]*[Kk]ey)?:[[:space:]]*/{print $2; exit}' <<<"$out" | tr -d '[:space:]')
-  RPUB=$(awk -F': *' '/^(Public ?[Kk]ey|Password([[:space:]]*\(PublicKey\))?):[[:space:]]*/{print $2; exit}' <<<"$out" | tr -d '[:space:]')
-  [[ -n $RPRIV && -n $RPUB ]] || { err "解析 xray x25519 输出失败"; return 1; }
-  RSID=$(openssl rand -hex 4)
+  priv=$(awk -F': *' '/^Private([[:space:]]*[Kk]ey)?:[[:space:]]*/{print $2; exit}' <<<"$out" | tr -d '[:space:]')
+  pub=$(awk -F': *' '/^(Public ?[Kk]ey|Password([[:space:]]*\(PublicKey\))?):[[:space:]]*/{print $2; exit}' <<<"$out" | tr -d '[:space:]')
+  [[ -n $priv && -n $pub ]] || { err "解析 xray x25519 输出失败"; return 1; }
+  _PUB_CACHE["$priv"]=$pub
+  printf -v "$1" '%s' "$priv"
+  printf -v "$2" '%s' "$pub"
 }
 
-gen_vlessenc() { # $1=pq|x25519 $2=native|xorpub|random -> 设置 VENC_DEC 和 VENC_ENC
-  local auth=$1 mode=$2 out parsed
+xr_x25519_pub() { # $1=priv -> stdout publicKey（利用 xray x25519 -i 实时派生，零漂移）
+  local priv=$1 out pub
+  [[ -n $priv ]] || return 1
+  if [[ -n ${_PUB_CACHE["$priv"]:-} ]]; then
+    printf '%s' "${_PUB_CACHE["$priv"]}"
+    return 0
+  fi
+  out=$("$XR_BIN" x25519 -i "$priv" 2>/dev/null) || return 1
+  pub=$(awk -F': *' '/^(Public ?[Kk]ey|Password([[:space:]]*\(PublicKey\))?):[[:space:]]*/{print $2; exit}' <<<"$out" | tr -d '[:space:]')
+  [[ -n $pub ]] || return 1
+  _PUB_CACHE["$priv"]=$pub
+  printf '%s' "$pub"
+}
+
+xr_vlessenc_gen() { # $1=pq|x25519 $2=native|xorpub|random $3=dec_var $4=enc_var
+  local auth=$1 mode=$2 out parsed dec enc
   out=$("$XR_BIN" vlessenc 2>/dev/null) || {
-    err "生成 VLESS Encryption 密钥失败，请确认当前 Xray-core 版本支持 vlessenc（建议先更新内核）"
+    err "生成 VLESS Encryption 密钥失败，请确认当前内核版本支持 vlessenc"
     return 1
   }
   parsed=$(awk -F'"' -v target="$auth" '
@@ -949,53 +757,538 @@ gen_vlessenc() { # $1=pq|x25519 $2=native|xorpub|random -> 设置 VENC_DEC 和 V
     sec == target && $2 == "encryption" { enc=$4 }
     END { print dec "\t" enc }
   ' <<<"$out")
-  IFS=$'\t' read -r VENC_DEC VENC_ENC <<<"$parsed"
-  if [[ -z $VENC_DEC || -z $VENC_ENC ]]; then
-    err "解析 xray vlessenc 输出失败，请确认当前 Xray-core 版本支持 vlessenc"
+  IFS=$'\t' read -r dec enc <<<"$parsed"
+  if [[ -z $dec || -z $enc ]]; then
+    err "解析 xray vlessenc 输出失败"
     return 1
   fi
-  if [[ $VENC_DEC =~ ^([^.]+)\.(native|xorpub|random)\.(.+)$ ]]; then
-    VENC_DEC="${BASH_REMATCH[1]}.$mode.${BASH_REMATCH[3]}"
-  fi
-  if [[ $VENC_ENC =~ ^([^.]+)\.(native|xorpub|random)\.(.+)$ ]]; then
-    VENC_ENC="${BASH_REMATCH[1]}.$mode.${BASH_REMATCH[3]}"
-  fi
+  [[ $dec =~ ^([^.]+)\.(native|xorpub|random)\.(.+)$ ]] && dec="${BASH_REMATCH[1]}.$mode.${BASH_REMATCH[3]}"
+  [[ $enc =~ ^([^.]+)\.(native|xorpub|random)\.(.+)$ ]] && enc="${BASH_REMATCH[1]}.$mode.${BASH_REMATCH[3]}"
+  printf -v "$3" '%s' "$dec"
+  printf -v "$4" '%s' "$enc"
 }
 
-_vless_has_enc() { [[ -n ${1:-$_N_DEC} && ${1:-$_N_DEC} != none ]]; }
-
-_vless_sec_key() { # [$1=sec] [$2=dec] -> reality|tls|vlessenc|vlessenc_reality|vlessenc_tls
-  local sec=${1:-$_N_SEC} dec=${2:-$_N_DEC}
-  if _vless_has_enc "$dec"; then
-    case $sec in
-      reality) echo vlessenc_reality ;;
-      tls) echo vlessenc_tls ;;
-      *) echo vlessenc ;;
-    esac
-  else
-    [[ $sec == tls ]] && echo tls || echo reality
-  fi
-}
-
-_vless_sec_label() {
-  case $(_vless_sec_key "$@") in
-    tls) echo "TLS" ;;
-    vlessenc) echo "VLESS Encryption" ;;
-    vlessenc_reality) echo "VLESS Encryption + Reality" ;;
-    vlessenc_tls) echo "VLESS Encryption + TLS" ;;
-    *) echo "Reality" ;;
+proto_label() {
+  case $1 in
+    vless) echo "VLESS" ;;
+    hysteria2 | hysteria) echo "Hysteria2" ;;
+    socks) echo "SOCKS5" ;;
+    *) echo "$1" ;;
   esac
 }
 
-_vless_enc_label() { # $1=enc字符串 -> 可读摘要
-  local enc=$1 alg="X25519" mode=""
-  ((${#enc} > 200)) && alg="ML-KEM-768"
-  IFS=. read -r _ mode _ <<<"$enc"
+proto_l4() {
+  case $1 in
+    hysteria2 | hysteria) echo udp ;;
+    socks) echo both ;;
+    *) echo tcp ;;
+  esac
+}
+
+l4_label() {
+  case $1 in
+    udp) echo UDP ;;
+    both) echo TCP+UDP ;;
+    *) echo TCP ;;
+  esac
+}
+
+vless_enc_label() {
+  local s=$1 alg="X25519" mode=""
+  ((${#s} > 200)) && alg="ML-KEM-768"
+  IFS=. read -r _ mode _ <<<"$s"
   printf '%s · %s' "$alg" "${mode:-native}"
 }
 
-pick_vless_sec() { # [$1=默认模式] -> VLESS_SEC VLESS_USE_ENC VLESS_SEC_KEY；取消返回 2
-  local def=${1:-reality} def_n=1
+vless_sec_label() { # $1=sec(reality|tls|none) $2=dec
+  local sec=$1 dec=${2:-none}
+  if [[ -n $dec && $dec != none ]]; then
+    case $sec in
+      reality) echo "VLESS Encryption + Reality" ;;
+      tls) echo "VLESS Encryption + TLS" ;;
+      *) echo "VLESS Encryption" ;;
+    esac
+  else
+    case $sec in
+      tls) echo "TLS" ;;
+      reality) echo "Reality" ;;
+      *) echo "无加密" ;;
+    esac
+  fi
+}
+
+# ───────── 6. 端口检测与基础输入辅助 ─────────
+port_free() { # $1=port $2=tcp|udp|both [$3=ignore_tag]
+  local p=$1 l4=${2:-both} ignore=${3:-} ss_opt="-lntu" cf
+  valid_port "$p" || return 1
+  case $l4 in
+    tcp) ss_opt="-lnt" ;;
+    udp) ss_opt="-lnu" ;;
+  esac
+  cf=$(active_conf)
+  # 若编辑现有入站时不拦截自身当前占用端口
+  local self_port=""
+  if [[ -n $ignore && -f $cf ]]; then
+    self_port=$(jq -r --arg t "$ignore" '[(.inbounds // [])[] | select(.tag == $t) | .port] | .[0] // empty' "$cf" 2>/dev/null)
+  fi
+  if [[ $self_port != "$p" ]]; then
+    ! ss "$ss_opt" 2>/dev/null | awk 'NR>1{print $(NF-1)}' | grep -qE ":$p$" || return 1
+  fi
+  ! jq -e --argjson p "$p" --arg l4 "$l4" --arg ign "$ignore" '
+    def l4of:
+      if .protocol == "hysteria" then "udp"
+      elif .protocol == "socks" then "both"
+      else "tcp" end;
+    any((.inbounds // [])[];
+      .tag != $ign and .tag != ($ign + "-v6")
+      and .port == $p
+      and ($l4 == "both" or l4of == "both" or l4of == $l4))
+  ' "$cf" >/dev/null 2>&1
+}
+
+ask_port() { # $1=l4(tcp|udp|both) $2=out_var [$3=cur_port [$4=ignore_tag]]
+  local l4=$1 var=$2 def=${3:-} ign=${4:-} l4_txt p
+  l4_txt=$(l4_label "$l4")
+  if [[ -z $def ]]; then
+    while :; do
+      def=$((20000 + RANDOM % 30000))
+      port_free "$def" "$l4" && break
+    done
+  fi
+  while :; do
+    ask_valid "监听端口（$l4_txt）" "$def" valid_port "端口无效，请输入 1-65535 整数" "${3:+reject_same }"trim || return $?
+    p=$((10#$REPLY))
+    if port_free "$p" "$l4" "$ign"; then
+      printf -v "$var" '%s' "$p"
+      return 0
+    fi
+    err "端口 $p（$l4_txt）已被占用，请更换其他端口"
+  done
+}
+
+ask_sni() { # $1=prompt $2=out_var [$3=default [$4=opts]]
+  local var=$2 def=${3:-$DEFAULT_SNI}
+  ask_valid "$1" "$def" valid_sni "域名 / SNI 格式无效（如 example.com）" "${4:-} trim" || return $?
+  printf -v "$var" '%s' "$REPLY"
+}
+
+ask_path() { # $1=prompt $2=default $3=out_var [$4=opts]
+  local var=$3
+  ask_valid "$1" "$2" valid_path "路径须以 / 开头且不能包含空白字符" "${4:-} trim" || return $?
+  printf -v "$var" '%s' "$REPLY"
+}
+
+ask_cred() { # $1=prompt $2=default $3=out_var [$4=opts]
+  local var=$3
+  ask_valid "$1" "$2" valid_cred "输入不能为空、纯空白或包含控制字符" "${4:-}" || return $?
+  printf -v "$var" '%s' "$REPLY"
+}
+
+check_reality_sni() {
+  local sni=$1 rc=0
+  curl -sI -m 3 -o /dev/null --tlsv1.3 "https://$sni" 2>/dev/null || rc=$?
+  ((rc != 0 && rc != 2)) && warn "本机访问 https://$sni (TLS 1.3) 未成功响应，请确认目标域名可达且支持 TLS 1.3"
+  return 0
+}
+
+# ───────── 7. 证书与 ACME 生命周期管理 ─────────
+cert_sha256() { # $1=crt_file -> stdout 64-hex
+  [[ -f $1 ]] || return 1
+  openssl x509 -in "$1" -outform DER 2>/dev/null | sha256sum | awk '{print tolower($1)}'
+}
+
+cert_self_issue() { # $1=sni $2=crt_var $3=key_var
+  local sni=$1 crt="$CERT_DIR/$1.crt" key="$CERT_DIR/$1.key" pub_c="" pub_k=""
+  if [[ -f $crt && -f $key ]]; then
+    pub_c=$(openssl x509 -noout -pubkey -in "$crt" 2>/dev/null || true)
+    pub_k=$(openssl pkey -pubout -in "$key" 2>/dev/null || true)
+    if [[ -n $pub_c && $pub_c == "$pub_k" ]] && openssl x509 -noout -checkend 86400 -in "$crt" >/dev/null 2>&1; then
+      printf -v "$2" '%s' "$crt"
+      printf -v "$3" '%s' "$key"
+      return 0
+    fi
+    rm -f "$crt" "$key"
+  fi
+  local ossl=(req -x509 -nodes -newkey ec -pkeyopt ec_paramgen_curve:prime256v1
+    -keyout "$key" -out "$crt" -days 3650 -subj "/CN=$sni")
+  openssl "${ossl[@]}" -addext "subjectAltName=DNS:$sni" >/dev/null 2>&1 \
+    || openssl "${ossl[@]}" >/dev/null 2>&1 \
+    || { err "自签证书生成失败"; rm -f "$crt" "$key"; return 1; }
+  chmod 600 "$key"
+  chmod 644 "$crt"
+  printf -v "$2" '%s' "$crt"
+  printf -v "$3" '%s' "$key"
+}
+
+cert_validate_pem() { # $1=crt $2=key
+  local crt=$1 key=$2 pub_c pub_k
+  if [[ ! -f $crt || ! -f $key ]]; then
+    err "证书或私钥文件不存在"
+    return 1
+  fi
+  if ! openssl x509 -noout -in "$crt" >/dev/null 2>&1 || ! openssl pkey -noout -in "$key" >/dev/null 2>&1; then
+    err "证书或私钥格式无效（须为标准 PEM 格式）"
+    return 1
+  fi
+  pub_c=$(openssl x509 -noout -pubkey -in "$crt" 2>/dev/null)
+  pub_k=$(openssl pkey -pubout -in "$key" 2>/dev/null)
+  if [[ -z $pub_c || $pub_c != "$pub_k" ]]; then
+    err "证书与私钥不匹配"
+    return 1
+  fi
+  openssl x509 -noout -checkend 0 -in "$crt" >/dev/null 2>&1 || warn "注意：所选证书已过期"
+}
+
+cert_acme_installed() { [[ -x $ACME_BIN ]]; }
+
+cert_acme_ensure() {
+  cert_acme_installed && return 0
+  local email=""
+  ask_valid "ACME 账户邮箱（用于证书到期提醒，0 取消）" "" valid_email "邮箱格式无效" "trim" || return $?
+  email=$REPLY
+  info "正在安装 acme.sh 并配置 Let's Encrypt 默认 CA…"
+  if ! curl -fsSL --connect-timeout 15 --max-time 60 https://get.acme.sh | sh -s "email=$email" >/dev/null 2>&1; then
+    err "acme.sh 安装失败，请检查网络连接"
+    return 1
+  fi
+  [[ -x $ACME_BIN ]] || { err "未找到 $ACME_BIN"; return 1; }
+  "$ACME_BIN" --set-default-ca --server letsencrypt >/dev/null 2>&1 || true
+  meta_mut --arg e "$email" '.acme.email = $e | .acme.provider = "letsencrypt"' 2>/dev/null || true
+  ok "acme.sh 安装完成"
+}
+
+cert_acme_issue() { # $1=domain $2=crt_var $3=key_var -> returns 0|1|2
+  local domain=$1 crt="$CERT_DIR/$1.crt" key="$CERT_DIR/$1.key" rc=0 mode="" reload_cmd dns_type=""
+  cert_acme_ensure || return $?
+  reload_cmd=$(svc_reload_cmd)
+  echo
+  printf "    ${D}ACME 域名验证方式（%s）：${N}\n" "$domain"
+  printf "    ${C}[1]${N}  HTTP-01 Standalone  ${D}临时监听 80 端口（无需 Web 服务）· 回车默认${N}\n"
+  printf "    ${C}[2]${N}  HTTP-01 Webroot     ${D}使用已有网站根目录验证${N}\n"
+  printf "    ${C}[3]${N}  DNS-01 API          ${D}通过 DNS API 验证（无需开放 80 端口）${N}\n"
+  printf "    ${D}[0]  取消${N}\n"
+  while :; do
+    prompt_key || return 2
+    case $REPLY in
+      "") continue ;;
+      0 | q | Q | ESC) return 2 ;;
+      1 | ENTER) mode=standalone; break ;;
+      2) mode=webroot; break ;;
+      3) mode=dns; break ;;
+      *) err "无效选项，请按 1-3" ;;
+    esac
+  done
+
+  if [[ $mode == standalone ]]; then
+    if ss -lnt 2>/dev/null | awk 'NR>1{print $(NF-1)}' | grep -qE ':80$'; then
+      err "80 端口当前已被占用，请释放 80 端口或改用 Webroot / DNS-01 模式"
+      return 1
+    fi
+    command -v socat >/dev/null || install_pkg socat || return 1
+    info "正在通过 HTTP-01 Standalone 为 $domain 申请证书…"
+    "$ACME_BIN" --issue -d "$domain" --standalone --keylength ec-256 || rc=$?
+  elif [[ $mode == webroot ]]; then
+    local wroot=""
+    ask_path "网站根目录路径（0 取消）" "/var/www/html" wroot || return 2
+    [[ -d $wroot ]] || { err "目录不存在：$wroot"; return 1; }
+    info "正在通过 HTTP-01 Webroot 为 $domain 申请证书…"
+    "$ACME_BIN" --issue -d "$domain" -w "$wroot" --keylength ec-256 || rc=$?
+  else
+    local k1 v1 k2 v2
+    echo
+    printf "    ${D}DNS API 提供商：${N}\n"
+    printf "    ${C}[1]${N}  Cloudflare (dns_cf)  ${D}回车默认${N}\n"
+    printf "    ${C}[2]${N}  自定义 acme.sh DNS 插件 (如 dns_dp / dns_ali)\n"
+    printf "    ${D}[0]  取消${N}\n"
+    while :; do
+      prompt_key || return 2
+      case $REPLY in
+        "") continue ;;
+        0 | q | Q | ESC) return 2 ;;
+        1 | ENTER) dns_type=dns_cf; break ;;
+        2)
+          ask_valid "输入 acme.sh DNS 插件名（如 dns_ali）" "" valid_cred "插件名无效" "trim" || return 2
+          dns_type=$REPLY
+          break
+          ;;
+        *) err "无效选项，请按 1 或 2" ;;
+      esac
+    done
+    if [[ $dns_type == dns_cf ]]; then
+      ask_cred "Cloudflare API Token (CF_Token)" "" v1 || return 2
+      ask_c "Cloudflare Account ID（CF_Account_ID，可留空）" "" || return 2
+      v2=$(trim_ws "$REPLY")
+      export CF_Token="$v1"
+      [[ -n $v2 ]] && export CF_Account_ID="$v2"
+    else
+      ask_cred "环境变量 1 名称（如 Ali_Key）" "" k1 || return 2
+      ask_cred "环境变量 1 值" "" v1 || return 2
+      ask_c "环境变量 2 名称（如 Ali_Secret，可留空）" "" || return 2
+      k2=$(trim_ws "$REPLY")
+      [[ -n $k2 ]] && { ask_cred "环境变量 2 值" "" v2 || return 2; }
+      export "$k1=$v1"
+      [[ -n $k2 ]] && export "$k2=$v2"
+    fi
+    info "正在通过 DNS-01 ($dns_type) 为 $domain 申请证书…"
+    "$ACME_BIN" --issue --dns "$dns_type" -d "$domain" --keylength ec-256 || rc=$?
+  fi
+
+  # acme.sh 返回 2 表示证书已在有效期且未到期（--force 可重签），此处视作已有证书继续安装
+  if ((rc != 0 && rc != 2)); then
+    err "ACME 证书申请失败（退出码: $rc），请确认域名解析与验证参数"
+    return 1
+  fi
+  info "正在安装证书至 $CERT_DIR 并绑定自动续期重载…"
+  if ! "$ACME_BIN" --install-cert -d "$domain" --ecc \
+    --key-file "$key" --fullchain-file "$crt" \
+    --reloadcmd "$reload_cmd"; then
+    err "安装 ACME 证书失败"
+    return 1
+  fi
+  chmod 600 "$key"
+  chmod 644 "$crt"
+  meta_mut --arg d "$dns_type" 'if $d != "" then .acme.dns_provider = $d else . end' 2>/dev/null || true
+  ok "ACME 证书已签发并绑定自动续期：$domain"
+  printf -v "$2" '%s' "$crt"
+  printf -v "$3" '%s' "$key"
+}
+
+# 统一证书向导：$1=allow_cancel(0|1) $2=default_sni $3=sni_var $4=crt_var $5=key_var $6=host_var $7=insec_var $8=mode_var
+cert_pick() {
+  local can_cancel=${1:-1} def_sni=${2:-$DEFAULT_SNI} sfx="" sni="" crt="" key="" host="" insec=0 cmode=""
+  ((can_cancel)) && sfx="（0 取消）"
+  ask_sni "域名 / SNI$sfx" sni "$def_sni" || return 2
+  echo
+  printf "    ${D}TLS 证书获取方式：${N}\n"
+  printf "    ${C}[1]${N}  自动自签证书             ${D}无需域名解析，客户端需跳过验证/指纹锁定 · 回车默认${N}\n"
+  printf "    ${C}[2]${N}  ACME 自动申请与续签      ${D}Let's Encrypt 正式证书（HTTP-01 / DNS-01）${N}\n"
+  printf "    ${C}[3]${N}  手动指定 PEM 证书路径    ${D}使用服务器上已有证书${N}\n"
+  printf "    ${D}[0]  取消${N}\n"
+  while :; do
+    prompt_key || return 2
+    case $REPLY in
+      "") continue ;;
+      0 | q | Q | ESC) return 2 ;;
+      1 | ENTER)
+        cert_self_issue "$sni" crt key || return 1
+        insec=1; host=""; cmode="self"
+        info "已使用自签证书（$sni）"
+        break
+        ;;
+      2)
+        local rc=0
+        cert_acme_issue "$sni" crt key || rc=$?
+        ((rc == 0)) || return "$rc"
+        insec=0; host=$sni; cmode="acme"
+        break
+        ;;
+      3)
+        while :; do
+          ask_c "证书路径$sfx" "" || return 2
+          crt=$(trim_ws "$REPLY")
+          ask_c "私钥路径$sfx" "" || return 2
+          key=$(trim_ws "$REPLY")
+          cert_validate_pem "$crt" "$key" && break
+        done
+        insec=0; host=$sni; cmode="custom"
+        break
+        ;;
+      *) err "无效选项，请按 1-3" ;;
+    esac
+  done
+  printf -v "$3" '%s' "$sni"
+  printf -v "$4" '%s' "$crt"
+  printf -v "$5" '%s' "$key"
+  printf -v "$6" '%s' "$host"
+  printf -v "$7" '%s' "$insec"
+  printf -v "$8" '%s' "$cmode"
+}
+
+cert_gc() {
+  [[ -d $CERT_DIR && -f $(active_conf) ]] || return 0
+  local f used
+  used=$(jq -r '
+    [
+      (.inbounds // [])[]
+      | .streamSettings.tlsSettings.certificates[]?
+      | .certificateFile, .keyFile
+    ] | map(select(type == "string" and length > 0)) | .[]
+  ' "$(active_conf)" 2>/dev/null)
+  for f in "$CERT_DIR"/*.crt "$CERT_DIR"/*.key; do
+    [[ -e $f ]] || continue
+    grep -Fqx "$f" <<<"$used" || rm -f "$f"
+  done
+}
+
+cert_menu() {
+  local c toast_fn="" toast_msg="" cf f dom exp cnt src
+  while :; do
+    title "证书中心"
+    cf=$(active_conf)
+    printf "  "
+    pad_print "域名 / 文件" 24 "$D" "$N"
+    pad_print "类型" 10 "$D" "$N"
+    pad_print "到期时间" 18 "$D" "$N"
+    printf "${D}%s${N}\n  %s\n" "引用" "$RULE"
+
+    local any=0
+    for f in "$CERT_DIR"/*.crt; do
+      [[ -e $f ]] || continue
+      any=1
+      dom=$(basename "$f" .crt)
+      exp=$(openssl x509 -noout -enddate -in "$f" 2>/dev/null | sed 's/^notAfter=//; s/ GMT$//')
+      cnt=$(jq -r --arg f "$f" '[(.inbounds // [])[] | select(any(.streamSettings.tlsSettings.certificates[]?; .certificateFile == $f))] | length' "$cf" 2>/dev/null)
+      src="自签/本地"
+      if cert_acme_installed && "$ACME_BIN" --list 2>/dev/null | awk 'NR>1{print $1}' | grep -Fqx "$dom"; then
+        src="ACME"
+      fi
+      printf "  "
+      pad_print "$dom" 24 "$B" "$N"
+      pad_print "$src" 10 "$C" "$N"
+      pad_print "${exp:-?}" 18 "$D" "$N"
+      printf "${D}%s 个入站${N}\n" "$cnt"
+    done
+    ((any == 0)) && info "证书目录 $CERT_DIR 暂无托管证书"
+
+    echo
+    printf "  %s\n" "$RULE"
+    printf "    ${C}[1]${N}  "; pad_print "ACME 申请新证书" 22; printf "${C}[3]${N}  清理未引用证书\n"
+    printf "    ${C}[2]${N}  "; pad_print "立即触发 ACME 续签" 22; printf "${D}[0]  返回主菜单${N}\n"
+    show_toast "$toast_fn" "$toast_msg"
+    toast_fn=""; toast_msg=""
+    prompt_key || return
+    c=$REPLY
+    case $c in
+      "" | ENTER) continue ;;
+      0 | q | Q | ESC) return ;;
+      1)
+        echo
+        local dom_in crt_out key_out rc=0
+        ask_sni "申请证书域名（0 取消）" dom_in "" || continue
+        cert_acme_issue "$dom_in" crt_out key_out || rc=$?
+        ((rc == 0)) && { toast_fn=ok; toast_msg="证书已写入 $crt_out"; } || ((rc != 2)) && pause
+        ;;
+      2)
+        if ! cert_acme_installed; then
+          toast_fn=warn; toast_msg="尚未安装 acme.sh"
+        else
+          echo
+          info "正在运行 acme.sh 续签检查…"
+          "$ACME_BIN" --cron --home "$ACME_HOME" && { toast_fn=ok; toast_msg="ACME 续签检查完成"; } || { toast_fn=err; toast_msg="ACME 续签检查失败"; }
+        fi
+        ;;
+      3)
+        cert_gc
+        toast_fn=ok; toast_msg="已清理未被入站引用的多余证书"
+        ;;
+      *) toast_fn=err; toast_msg="无效按键" ;;
+    esac
+  done
+}
+
+# ───────── 8. 入站管理（SSOT: config.json + meta.json）─────────
+inb_total_count() {
+  local cf=${1:-$(active_conf)}
+  [[ -f $cf ]] && jq '(.inbounds // []) | length' "$cf" 2>/dev/null || echo 0
+}
+
+# 列出逻辑入站（自动隐藏被主 tag 配对的 -v6 监听项）
+inb_list_json() { # -> jq lines: tag \x1f kind \x1f port \x1f l4 \x1f users_cnt \x1f summary
+  local cf mf
+  cf=$(active_conf)
+  mf=$(active_meta)
+  jq -r --slurpfile m "$mf" '
+    def is_managed:
+      (.protocol == "vless" and ((.streamSettings.method // .streamSettings.network // "raw") | IN("raw", "xhttp")) and ((.streamSettings.security // "none") | IN("reality", "tls", "none")))
+      or (.protocol == "hysteria" and ((.settings.version // 2) == 2))
+      or (.protocol == "socks");
+    (.inbounds // []) as $all |
+    ([$all[] | .tag // ""]) as $tags |
+    $all[] |
+    (.tag // "") as $tag |
+    select(($tag | endswith("-v6") and (($tag | sub("-v6$"; "")) as $base | ($tags | index($base)) != null)) | not) |
+    (if is_managed | not then "unmanaged"
+     elif .protocol == "hysteria" then "hysteria2"
+     else .protocol end) as $kind |
+    (if $kind == "hysteria2" then "UDP"
+     elif $kind == "socks" then "TCP+UDP"
+     else "TCP" end) as $l4 |
+    (($m[0].inbounds[$tag]) // {}) as $meta |
+    ((.settings.users // []) | length) as $ucnt |
+    (if $kind == "unmanaged" then
+       "[只读] " + (.protocol // "?") + " · " + (.streamSettings.method // .streamSettings.network // "raw")
+     elif $kind == "socks" then
+       (if .listen == "127.0.0.1" then "本机 · " else "公网 · " end) + ($ucnt | tostring) + " 用户"
+     elif $kind == "hysteria2" then
+       (if ($meta.insecure // 0) == 1 then "自签 TLS · " else "TLS · " end)
+       + ($meta.host // "公网IP") + " · " + ($ucnt | tostring) + " 用户"
+     else
+       (.streamSettings.security // "none") as $sec |
+       ((.settings.decryption // "none") != "none") as $enc |
+       (if (.streamSettings.method // .streamSettings.network // "raw") == "xhttp" then "XHTTP" else "RAW" end) as $tr |
+       (if $enc and $sec == "reality" then "VEnc+Reality · \($tr) · " + (.streamSettings.realitySettings.serverNames[0] // "")
+        elif $enc and $sec == "tls" then "VEnc+" + (if ($meta.insecure // 0) == 1 then "自签TLS" else "TLS" end) + " · \($tr)"
+        elif $enc then "VLESS Enc · \($tr)"
+        elif $sec == "tls" then (if ($meta.insecure // 0) == 1 then "自签TLS" else "TLS" end) + " · \($tr)"
+        elif $tr == "XHTTP" then "XHTTP+Reality · " + (.streamSettings.xhttpSettings.path // "/")
+        else "Reality · " + (.streamSettings.realitySettings.serverNames[0] // "")
+        end) + " · " + ($ucnt | tostring) + " 用户"
+     end) as $sum |
+    [$tag, $kind, (.port // 0 | tostring), $l4, ($ucnt | tostring), $sum] | join("\u001f")
+  ' "$cf"
+}
+
+# 将单个入站按当前监听模式同步（dual_split 时维护 tag + tag-v6）
+inb_upsert() { # $1=base_inbound_json $2=meta_obj_json $3=is_local(0|1)
+  local inb_json=$1 meta_json=$2 is_local=${3:-0} tag lmode
+  tag=$(jq -r '.tag' <<<"$inb_json")
+  lmode=$(_listen_mode)
+  cfg_mut --arg t "$tag" --argjson obj "$inb_json" --arg lm "$lmode" --argjson loc "$is_local" '
+    def pair:
+      if $loc == 1 then [$obj + {listen: "127.0.0.1"}]
+      elif $lm == "v4" then [$obj + {listen: "0.0.0.0"}]
+      elif $lm == "dual_split" then [
+        $obj + {listen: "0.0.0.0"},
+        $obj + {tag: ($t + "-v6"), listen: "::"}
+      ]
+      else [$obj + {listen: "::"}] end;
+    .inbounds = (
+      [(.inbounds // [])[] | select(.tag != $t and .tag != ($t + "-v6"))]
+      + pair
+    )
+  ' || return 1
+  if [[ -n $meta_json && $meta_json != "{}" ]]; then
+    meta_mut --arg t "$tag" --argjson m "$meta_json" '.inbounds[$t] = $m'
+  else
+    meta_mut --arg t "$tag" 'del(.inbounds[$t])'
+  fi
+}
+
+# 对已有入站执行变更，并自动同步 -v6 配对监听（若存在）：$1=tag [extra jq args...] $last=jq_expr
+inb_patch() {
+  local tag=$1
+  shift
+  (($# >= 1)) || return 1
+  local jq_args=("${@:1:$#-1}") expr="${!#}"
+  cfg_mut --arg t "$tag" "${jq_args[@]}" "
+    .inbounds = [(.inbounds // [])[] | if (.tag == \$t or .tag == (\$t + \"-v6\")) then ($expr) else . end]
+  "
+}
+
+inb_delete() { # $1=tag
+  local tag=$1
+  cfg_mut --arg t "$tag" '
+    .inbounds = [(.inbounds // [])[] | select(.tag != $t and .tag != ($t + "-v6"))]
+    | if .routing.rules then
+        .routing.rules = [.routing.rules[] | select(((.inboundTag // []) | index($t)) == null)]
+      else . end
+  ' || return 1
+  meta_mut --arg t "$tag" 'del(.inbounds[$t])'
+}
+
+# ── 交互式选择器：VLESS 安全模式 / 加密参数 / 传输方式 ──
+pick_vless_sec() { # $1=default_key $2=sec_var $3=use_enc_var $4=key_var
+  local def=${1:-reality} def_n=1 sec="" ue=0 key=""
   case $def in
     tls) def_n=2 ;;
     vlessenc) def_n=3 ;;
@@ -1003,7 +1296,7 @@ pick_vless_sec() { # [$1=默认模式] -> VLESS_SEC VLESS_USE_ENC VLESS_SEC_KEY�
     vlessenc_tls) def_n=5 ;;
   esac
   printf "    ${C}[1]${N}  Reality                      ${D}免证书伪装${N}\n"
-  printf "    ${C}[2]${N}  TLS                          ${D}标准 TLS 证书（支持自签 / CDN）${N}\n"
+  printf "    ${C}[2]${N}  TLS                          ${D}标准 TLS（支持 ACME / 自签 / 手动证书）${N}\n"
   printf "    ${C}[3]${N}  VLESS Encryption             ${D}协议层加密（无需 TLS / Reality）${N}\n"
   printf "    ${C}[4]${N}  VLESS Encryption + Reality   ${D}协议层加密 + Reality 伪装${N}\n"
   printf "    ${C}[5]${N}  VLESS Encryption + TLS       ${D}协议层加密 + TLS 证书${N}\n"
@@ -1016,18 +1309,21 @@ pick_vless_sec() { # [$1=默认模式] -> VLESS_SEC VLESS_USE_ENC VLESS_SEC_KEY�
       ENTER) REPLY=$def_n ;;
     esac
     case $REPLY in
-      1) VLESS_SEC=reality; VLESS_USE_ENC=0; VLESS_SEC_KEY=reality; return 0 ;;
-      2) VLESS_SEC=tls; VLESS_USE_ENC=0; VLESS_SEC_KEY=tls; return 0 ;;
-      3) VLESS_SEC=none; VLESS_USE_ENC=1; VLESS_SEC_KEY=vlessenc; return 0 ;;
-      4) VLESS_SEC=reality; VLESS_USE_ENC=1; VLESS_SEC_KEY=vlessenc_reality; return 0 ;;
-      5) VLESS_SEC=tls; VLESS_USE_ENC=1; VLESS_SEC_KEY=vlessenc_tls; return 0 ;;
+      1) sec=reality; ue=0; key=reality; break ;;
+      2) sec=tls; ue=0; key=tls; break ;;
+      3) sec=none; ue=1; key=vlessenc; break ;;
+      4) sec=reality; ue=1; key=vlessenc_reality; break ;;
+      5) sec=tls; ue=1; key=vlessenc_tls; break ;;
       *) err "无效选项，请按 1-5" ;;
     esac
   done
+  printf -v "$2" '%s' "$sec"
+  printf -v "$3" '%s' "$ue"
+  printf -v "$4" '%s' "$key"
 }
 
-pick_vless_enc() { # $1=外层安全模式(none|reality|tls) -> VENC_DEC VENC_ENC；取消返回 2
-  local sec=${1:-none} auth="" mode=""
+pick_vless_enc() { # $1=outer_sec(none|reality|tls) $2=dec_var $3=enc_var
+  local sec=$1 auth="" mode=""
   printf "    ${D}密钥算法：${N}\n"
   printf "    ${C}[1]${N}  ML-KEM-768 + X25519  ${D}抗量子 · 回车默认${N}\n"
   printf "    ${C}[2]${N}  X25519               ${D}轻量，分享链接较短${N}\n"
@@ -1065,13 +1361,10 @@ pick_vless_enc() { # $1=外层安全模式(none|reality|tls) -> VENC_DEC VENC_EN
       *) err "无效选项，请按 1-3" ;;
     esac
   done
-  gen_vlessenc "$auth" "$mode" || return 1
+  xr_vlessenc_gen "$auth" "$mode" "$2" "$3" || return 1
 }
 
-gen_uuid() { "$XR_BIN" uuid 2>/dev/null || cat /proc/sys/kernel/random/uuid; }
-gen_sid() { openssl rand -hex 4; }
-
-pick_vless_tr() { # $1=默认值 -> VLESS_TR；取消返回 2
+pick_vless_tr() { # $1=default $2=out_var
   printf "    ${C}[1]${N}  RAW (Vision)  ${D}推荐${N}\n"
   printf "    ${C}[2]${N}  XHTTP\n"
   printf "    ${D}[0]  取消  ·  回车默认 [%s]${N}\n" "$1"
@@ -1079,47 +1372,127 @@ pick_vless_tr() { # $1=默认值 -> VLESS_TR；取消返回 2
     prompt_key || return 2
     case $REPLY in
       "") continue ;;
-      ENTER) VLESS_TR=$1; return 0 ;;
+      ENTER) printf -v "$2" '%s' "$1"; return 0 ;;
       0 | q | Q | ESC) return 2 ;;
-      1) VLESS_TR=raw; return 0 ;;
-      2) VLESS_TR=xhttp; return 0 ;;
+      1) printf -v "$2" '%s' "raw"; return 0 ;;
+      2) printf -v "$2" '%s' "xhttp"; return 0 ;;
       *) err "无效选项，请按 1 或 2" ;;
     esac
   done
 }
 
-pick_ss_method() { # 设置 SS_M 和 SS_P；取消返回 2
-  printf "    ${C}[1]${N}  2022-blake3-aes-128-gcm      ${D}推荐 · 回车默认${N}\n"
-  printf "    ${C}[2]${N}  2022-blake3-aes-256-gcm\n"
-  printf "    ${C}[3]${N}  2022-blake3-chacha20-poly1305\n"
-  printf "    ${C}[4]${N}  aes-256-gcm\n"
-  printf "    ${C}[5]${N}  chacha20-ietf-poly1305\n"
-  printf "    ${D}[0]  取消${N}\n"
-  while :; do
-    prompt_key || return 2
-    case $REPLY in
-      "") continue ;;
-      0 | q | Q | ESC) return 2 ;;
-      1 | ENTER) SS_M=2022-blake3-aes-128-gcm; SS_P=$(openssl rand -base64 16); return 0 ;;
-      2) SS_M=2022-blake3-aes-256-gcm; SS_P=$(openssl rand -base64 32); return 0 ;;
-      3) SS_M=2022-blake3-chacha20-poly1305; SS_P=$(openssl rand -base64 32); return 0 ;;
-      4) SS_M=aes-256-gcm; SS_P=$(rnd 16); return 0 ;;
-      5) SS_M=chacha20-ietf-poly1305; SS_P=$(rnd 16); return 0 ;;
-      *) err "无效选项，请按 1-5" ;;
-    esac
-  done
+# ── 添加各现代协议入站 ──
+wizard_add_vless() { # $1=out_tag_var
+  local port sec use_enc sec_key tr dec="none" enc="" sni="" priv="" pub="" sid="" crt="" key="" host="" insec=0 cmode="" path="" xhost="" uuid="" email=""
+  ui_step 1 4 "监听端口"
+  ask_port tcp port || return 2
+  ui_step 2 4 "安全模式"
+  pick_vless_sec "reality" sec use_enc sec_key || return 2
+  local total=$((3 + use_enc)) step=3
+  [[ $sec == reality || $sec == tls ]] && ((total++))
+  ui_step "$step" "$total" "传输方式"
+  pick_vless_tr "raw" tr || return 2
+  [[ $tr == xhttp ]] && ((total++))
+  if ((use_enc == 1)); then
+    ((step++))
+    ui_step "$step" "$total" "VLESS Encryption 密钥"
+    pick_vless_enc "$sec" dec enc || return $?
+  fi
+  if [[ $sec == reality ]]; then
+    ((step++))
+    ui_step "$step" "$total" "Reality 伪装域名"
+    ask_sni "Reality 伪装域名" sni || return 2
+    check_reality_sni "$sni"
+    xr_x25519_gen priv pub || return 1
+    sid=$(xr_sid)
+  elif [[ $sec == tls ]]; then
+    ((step++))
+    ui_step "$step" "$total" "域名与 TLS 证书"
+    cert_pick 1 "$DEFAULT_SNI" sni crt key host insec cmode || return $?
+  fi
+  if [[ $tr == xhttp ]]; then
+    ((step++))
+    ui_step "$step" "$total" "XHTTP 路径与 Host"
+    ask_path "XHTTP 路径" "/$(rnd 8)" path || return 2
+    ask_valid "XHTTP Host（留空不限）" "" valid_sni "Host 格式无效" "empty_ok trim" || return 2
+    xhost=$REPLY
+  fi
+  uuid=$(xr_uuid)
+  email="u1"
+  local tag="vless-$port" inb_json meta_json
+  inb_json=$(jq -n \
+    --arg tag "$tag" --argjson port "$port" --arg tr "$tr" --arg sec "$sec" \
+    --arg dec "$dec" --arg uuid "$uuid" --arg email "$email" \
+    --arg sni "$sni" --arg priv "$priv" --arg sid "$sid" \
+    --arg crt "$crt" --arg key "$key" --arg path "$path" --arg xhost "$xhost" '
+    {
+      tag: $tag, port: $port, protocol: "vless",
+      settings: {
+        users: [(if $tr == "xhttp" then {id: $uuid, email: $email} else {id: $uuid, flow: "xtls-rprx-vision", email: $email} end)],
+        decryption: $dec
+      },
+      streamSettings: (
+        {method: $tr, security: $sec}
+        + (if $sec == "reality" then {
+            realitySettings: {show: false, target: ($sni + ":443"), serverNames: [$sni], privateKey: $priv, shortIds: [$sid]}
+          } elif $sec == "tls" then {
+            tlsSettings: {minVersion: "1.2", alpn: ["h2", "http/1.1"], certificates: [{certificateFile: $crt, keyFile: $key}]}
+          } else {} end)
+        + (if $tr == "xhttp" then {
+            xhttpSettings: ({path: $path} + (if $xhost != "" then {host: $xhost} else {} end))
+          } else {} end)
+      ),
+      sniffing: {enabled: true, destOverride: ["http", "tls", "quic"], routeOnly: true}
+    }
+  ')
+  meta_json=$(jq -n --arg enc "$enc" --arg host "$host" --arg cmode "$cmode" --argjson insec "$insec" '
+    (if $enc != "" then {enc: $enc} else {} end)
+    + (if $cmode != "" then {cert_mode: $cmode, insecure: $insec} else {} end)
+    + (if $host != "" then {host: $host} else {} end)
+  ')
+  inb_upsert "$inb_json" "$meta_json" 0 || return 1
+  printf -v "$1" '%s' "$tag"
 }
 
-# ───────── 添加节点（向导流程）─────────
-add_socks() {
-  warn "SOCKS5 为明文协议，直接暴露公网存在密码与流量被窃听风险，建议仅作内网或隧道落地使用"
+wizard_add_hy2() { # $1=out_tag_var
+  local port sni="" crt="" key="" host="" insec=0 cmode="" pw=""
   ui_step 1 3 "监听端口"
-  ask_port socks || return 2
+  ask_port udp port || return 2
+  ui_step 2 3 "域名与 TLS 证书"
+  cert_pick 1 "$DEFAULT_SNI" sni crt key host insec cmode || return $?
+  ui_step 3 3 "连接密码"
+  ask_cred "连接密码" "$(rnd 16)" pw || return 2
+  local tag="hy2-$port" inb_json meta_json
+  inb_json=$(jq -n \
+    --arg tag "$tag" --argjson port "$port" --arg pw "$pw" --arg crt "$crt" --arg key "$key" '
+    {
+      tag: $tag, port: $port, protocol: "hysteria",
+      settings: {version: 2, users: [{auth: $pw, email: "u1"}]},
+      streamSettings: {
+        method: "hysteria",
+        hysteriaSettings: {version: 2, udpIdleTimeout: 60},
+        security: "tls",
+        tlsSettings: {minVersion: "1.3", alpn: ["h3"], certificates: [{certificateFile: $crt, keyFile: $key}]}
+      },
+      sniffing: {enabled: true, destOverride: ["http", "tls", "quic"], routeOnly: true}
+    }
+  ')
+  meta_json=$(jq -n --arg host "$host" --arg cmode "$cmode" --argjson insec "$insec" '
+    {cert_mode: $cmode, insecure: $insec} + (if $host != "" then {host: $host} else {} end)
+  ')
+  inb_upsert "$inb_json" "$meta_json" 0 || return 1
+  printf -v "$1" '%s' "$tag"
+}
+
+wizard_add_socks() { # $1=out_tag_var
+  warn "SOCKS5 为明文协议，直接暴露公网存在窃听风险，建议仅用于本机或隧道落地"
+  ui_step 1 3 "监听端口"
+  ask_port both port || return 2
   ui_step 2 3 "监听范围"
   printf "    ${C}[1]${N}  公网监听  ${D}回车默认${N}\n"
-  printf "    ${C}[2]${N}  仅本机监听 127.0.0.1  ${D}推荐用于隧道落地${N}\n"
+  printf "    ${C}[2]${N}  仅本机监听 127.0.0.1  ${D}推荐${N}\n"
   printf "    ${D}[0]  取消${N}\n"
-  local loc=0 host="" u p
+  local loc=0 host="" u="" p=""
   while :; do
     prompt_key || return 2
     case $REPLY in
@@ -1133,668 +1506,383 @@ add_socks() {
   ui_step 3 3 "认证凭据"
   ask_cred "用户名" "u$(rnd 5)" u || return 2
   ask_cred "密码" "$(rnd 12)" p || return 2
-  jqw --argjson port "$PORT" --arg u "$u" --arg p "$p" --argjson loc "$loc" --arg h "$host" \
-    '. + [{type:"socks",tag:("socks-"+($port|tostring)),port:$port,user:$u,pass:$p,local:$loc}
-     + (if $h != "" then {host:$h} else {} end)]'
+  local tag="socks-$port" inb_json meta_json
+  inb_json=$(jq -n --arg tag "$tag" --argjson port "$port" --arg u "$u" --arg p "$p" '
+    {
+      tag: $tag, port: $port, protocol: "socks",
+      settings: {auth: "password", users: [{user: $u, pass: $p}], udp: true},
+      sniffing: {enabled: true, destOverride: ["http", "tls", "quic"], routeOnly: true}
+    }
+  ')
+  meta_json=$(jq -n --arg host "$host" 'if $host != "" then {host: $host} else {} end')
+  inb_upsert "$inb_json" "$meta_json" "$loc" || return 1
+  printf -v "$1" '%s' "$tag"
 }
 
-add_ss() {
-  ui_step 1 2 "监听端口"
-  ask_port shadowsocks || return 2
-  ui_step 2 2 "加密方式"
-  pick_ss_method || return 2
-  jqw --argjson port "$PORT" --arg m "$SS_M" --arg p "$SS_P" \
-    '. + [{type:"shadowsocks",tag:("ss-"+($port|tostring)),port:$port,method:$m,password:$p}]'
-}
-
-_add_tls_pw() { # $1=type $2=tag前缀
-  ui_step 1 3 "监听端口"
-  ask_port "$1" || return 2
-  ui_step 2 3 "域名与 TLS 证书"
-  ask_cert || return $?
-  ui_step 3 3 "连接密码"
-  local p
-  ask_cred "连接密码" "$(rnd 16)" p || return 2
-  jqw --arg t "$1" --arg pfx "$2" --argjson port "$PORT" --arg p "$p" \
-    --arg c "$CERT" --arg k "$KEY" --arg sni "$SNI" --arg h "$HOST" --argjson i "$INSECURE" \
-    '. + [{type:$t,tag:($pfx+"-"+($port|tostring)),port:$port,password:$p,cert:$c,key:$k,sni:$sni,host:$h,insecure:$i}]'
-}
-
-add_vless() {
-  ui_step 1 4 "监听端口"
-  ask_port vless || return 2
-  ui_step 2 4 "安全模式"
-  pick_vless_sec "reality" || return 2
-  local sec=$VLESS_SEC use_enc=$VLESS_USE_ENC tr sni="" path="" xhost=""
-  local total=$((3 + use_enc)) step=3
-  [[ $sec == reality || $sec == tls ]] && ((total++))
-  ui_step "$step" "$total" "传输方式"
-  pick_vless_tr "raw" || return 2
-  tr=$VLESS_TR
-  [[ $tr == xhttp ]] && ((total++))
-  VENC_DEC="" VENC_ENC=""
-  if ((use_enc == 1)); then
-    ((step++))
-    ui_step "$step" "$total" "VLESS Encryption 密钥"
-    pick_vless_enc "$sec" || return $?
+# ── 分享链接生成与详情展示 ──
+link_build() { # $1=tag $2=user_idx $3=raw_ip -> stdout URI
+  local tag=$1 uidx=$2 ip=$3 cf mf pbk="" pcs="" tsni=""
+  cf=$(active_conf)
+  mf=$(active_meta)
+  local priv crt
+  priv=$(jq -r --arg t "$tag" '[(.inbounds // [])[] | select(.tag == $t) | .streamSettings.realitySettings.privateKey // empty] | .[0] // empty' "$cf")
+  if [[ -n $priv ]]; then
+    pbk=$(xr_x25519_pub "$priv" 2>/dev/null || true)
   fi
-  RPRIV="" RPUB="" RSID="" CERT="" KEY="" SNI="" HOST="" INSECURE=0
-  if [[ $sec == reality ]]; then
-    ((step++))
-    ui_step "$step" "$total" "Reality 伪装域名"
-    ask_sni "Reality 伪装域名" sni || return 2
-    check_reality_sni "$sni"
-    gen_reality || return 1
-  elif [[ $sec == tls ]]; then
-    ((step++))
-    ui_step "$step" "$total" "域名与 TLS 证书"
-    ask_cert || return $?
-    sni=$SNI
+  crt=$(jq -r --arg t "$tag" '[(.inbounds // [])[] | select(.tag == $t) | .streamSettings.tlsSettings.certificates[0].certificateFile // empty] | .[0] // empty' "$cf")
+  local insec
+  insec=$(jq -r --arg t "$tag" '.inbounds[$t].insecure // 0' "$mf")
+  if [[ $insec == 1 && -n $crt && -f $crt ]]; then
+    pcs=$(cert_sha256 "$crt" 2>/dev/null || true)
   fi
-  if [[ $tr == xhttp ]]; then
-    ((step++))
-    ui_step "$step" "$total" "XHTTP 路径与 Host"
-    ask_path "XHTTP 路径" "/$(rnd 8)" path || return 2
-    ask_valid "XHTTP Host（留空不限）" "" valid_sni "Host 格式无效" "empty_ok" || return 2
-    xhost=$REPLY
-  fi
-  jqw --argjson port "$PORT" --arg tr "$tr" --arg sec "$sec" --arg dec "$VENC_DEC" --arg enc "$VENC_ENC" \
-    --arg sni "$sni" --arg path "$path" --arg xhost "$xhost" \
-    --arg priv "$RPRIV" --arg pub "$RPUB" --arg sid "$RSID" \
-    --arg cert "$CERT" --arg key "$KEY" --arg host "$HOST" --argjson insec "$INSECURE" \
-    --arg uuid "$(gen_uuid)" \
-    '. + [{type:"vless",tag:("vless-"+($port|tostring)),port:$port,transport:$tr,security:$sec,uuid:$uuid}
-     + (if $dec != "" then {dec:$dec,enc:$enc} else {} end)
-     + (if $sec == "reality" then {sni:$sni,priv:$priv,pub:$pub,sid:$sid}
-        elif $sec == "tls" then {sni:$sni,cert:$cert,key:$key,host:$host,insecure:$insec}
-        else {} end)
-     + (if $tr == "xhttp" then ({path:$path} + (if $xhost != "" then {xhost:$xhost} else {} end)) else {} end)]'
-}
-
-add_vmess() {
-  ui_step 1 3 "监听端口"
-  ask_port vmess || return 2
-  ui_step 2 3 "域名与 TLS 证书"
-  ask_cert || return $?
-  ui_step 3 3 "WebSocket 路径"
-  local path
-  ask_path "WebSocket 路径" "/$(rnd 8)" path || return 2
-  jqw --argjson port "$PORT" --arg uuid "$(gen_uuid)" --arg path "$path" \
-    --arg c "$CERT" --arg k "$KEY" --arg sni "$SNI" --arg h "$HOST" --argjson i "$INSECURE" \
-    '. + [{type:"vmess",tag:("vmess-"+($port|tostring)),port:$port,uuid:$uuid,path:$path,cert:$c,key:$k,sni:$sni,host:$h,insecure:$i}]'
-}
-
-menu_add() {
-  local c toast_msg="" rc=0 n ptype
-  local types=(vless hysteria2 trojan vmess shadowsocks socks)
-  while :; do
-    title "添加节点"
-    printf "    ${C}[1]${N}  "; pad_print "VLESS" 13; printf "${D}Reality / TLS / VLESS Encryption (RAW/XHTTP)${N}\n"
-    printf "    ${C}[2]${N}  "; pad_print "Hysteria2" 13; printf "${D}QUIC + TLS（高速抗丢包）${N}\n"
-    printf "    ${C}[3]${N}  "; pad_print "Trojan" 13; printf "${D}RAW + TLS${N}\n"
-    printf "    ${C}[4]${N}  "; pad_print "VMess" 13; printf "${D}WebSocket + TLS${N}\n"
-    printf "    ${C}[5]${N}  "; pad_print "Shadowsocks" 13; printf "${D}SS 2022 / AEAD${N}\n"
-    printf "    ${C}[6]${N}  "; pad_print "SOCKS5" 13; printf "${D}账号密码认证${N}\n"
-    echo
-    printf "    ${D}[0]  返回主菜单${N}\n"
-    show_toast err "$toast_msg"
-    toast_msg=""
-    prompt_key || return
-    c=$REPLY
-    case $c in
-      "" | ENTER) continue ;;
-      0 | q | Q | ESC) return ;;
-      [1-6]) break ;;
-      *) toast_msg="无效选项，请按 1-6（0 返回）" ;;
-    esac
-  done
-
-  ptype=${types[$((c - 1))]}
-  title "添加 $(proto_name "$ptype") 节点"
-  info "直接回车采用默认值，文本输入阶段输入 0 可随时取消"
-
-  n=$(node_count)
-  snapshot
-  case $ptype in
-    vless) add_vless || rc=$? ;;
-    hysteria2) _add_tls_pw hysteria2 hy2 || rc=$? ;;
-    trojan) _add_tls_pw trojan trojan || rc=$? ;;
-    vmess) add_vmess || rc=$? ;;
-    shadowsocks) add_ss || rc=$? ;;
-    socks) add_socks || rc=$? ;;
-  esac
-  if ((rc == 2)); then
-    clear_snapshot
-    return
-  elif ((rc != 0)) || (($(node_count) <= n)); then
-    rollback "$BAK" ""
-    pause
-    return
-  fi
-  echo
-  IDX=$n
-  if apply; then
-    clear_snapshot
-    echo
-    show_link "$IDX"
-    echo
-    [[ $_N_LOCAL == 1 ]] || note "请在防火墙 / 安全组放行端口 ${B}${_N_PORT}/$(l4_label "$(proto_l4 "$ptype")")${N}"
-  else
-    rollback "$BAK" "配置未生效，已撤销本次添加"
-  fi
-  pause
-}
-
-# ───────── 节点列表与详情分享 ─────────
-list_nodes() {
-  (($(node_count) == 0)) && {
-    info "暂无节点，按 ${B}a${N} 立即添加，或前往主菜单选择「添加节点」"
-    return 1
-  }
-  printf "  "
-  pad_print "#" 5 "$D" "$N"
-  pad_print "协议" 13 "$D" "$N"
-  pad_print "端口" 15 "$D" "$N"
-  printf "${D}%s${N}\n  %s\n" "配置摘要" "$RULE"
-  jq -r 'to_entries[] | [
-    (.key+1 | tostring),
-    .value.type,
-    (.value.port | tostring),
-    (if .value.type == "shadowsocks" then .value.method
-     elif .value.type == "vless" then
-       (.value.security // "reality") as $sec |
-       ((.value.dec // "none") != "none") as $enc |
-       (if (.value.transport // "raw") == "xhttp" then "XHTTP" else "RAW" end) as $tr |
-       (if (.value.insecure // 0) == 1 then "自签 TLS" else "TLS" end) as $tls |
-       if $enc and $sec == "reality" then
-         "VEnc+Reality · \($tr) · " + (.value.sni // "")
-       elif $enc and $sec == "tls" then
-         "VEnc+\($tls) · \($tr) · " + (.value.sni // "")
-       elif $enc then
-         "VLESS Enc · \($tr)" + (if $tr == "XHTTP" then " · " + (.value.path // "/") else "" end)
-       elif $sec == "tls" then
-         "\($tls) · \($tr) · " + (.value.sni // "")
-       elif $tr == "XHTTP" then
-         "XHTTP+Reality · " + (.value.path // "/")
-       else
-         "Reality · " + (.value.sni // "")
-       end
-     elif .value.type == "trojan" or .value.type == "hysteria2" then
-       ((if (.value.insecure // 0) == 1 then "自签 TLS · " else "TLS · " end) + .value.sni)
-     elif .value.type == "vmess" then ("WS+TLS · " + .value.path)
-     else ((if (.value.local // 0) == 1 then "本机 · " else "" end) + "用户 " + .value.user) end)
-  ] | join("\u001f")' "$NODES" \
-    | while IFS=$'\x1f' read -r i t p d; do
-      printf "  "
-      pad_print "$i" 5 "$C" "$N"
-      pad_print "$(proto_name "$t")" 13
-      pad_print "$p/$(l4_label "$(proto_l4 "$t")")" 15 "$B" "$N"
-      printf "${D}%s${N}\n" "$d"
-    done
-}
-
-menu_nodes() {
-  local n c toast_msg=""
-  while :; do
-    title "节点列表"
-    n=$(node_count)
-    list_nodes || true
-    echo
-    printf "  %s\n" "$RULE"
-    if ((n > 0)); then
-      if ((n <= 9)); then
-        printf "  ${D}操作：${N}${C}[1-%s]${N} ${D}链接  ${C}[a]${N} 添加  ${C}[e]${N} 编辑  ${C}[d]${N} 删除  ${D}[0] 返回${N}\n" "$n"
-      else
-        printf "  ${D}操作：${N}${C}[l]${N} ${D}链接  ${C}[a]${N} 添加  ${C}[e]${N} 编辑  ${C}[d]${N} 删除  ${D}[0] 返回${N}\n"
-      fi
-    else
-      printf "  ${D}操作：${N}${C}[a]${N} ${D}添加节点  ${D}[0] 返回主菜单${N}\n"
-    fi
-    show_toast err "$toast_msg"
-    toast_msg=""
-    prompt_key || return
-    c=$REPLY
-    case $c in
-      "") continue ;;
-      0 | q | Q | ESC | ENTER) return ;;
-      a | A) menu_add ;;
-      e | E) ((n > 0)) && menu_edit || toast_msg="暂无可编辑的节点" ;;
-      d | D) ((n > 0)) && menu_del || toast_msg="暂无可删除的节点" ;;
-      l | L) ((n > 0)) && menu_links || toast_msg="暂无节点" ;;
-      [1-9])
-        if ((n > 0 && n <= 9 && c <= n)); then
-          title "节点详情"
-          show_link "$((c - 1))"
-          pause
-        else
-          toast_msg="编号无效"
-        fi
-        ;;
-      *) toast_msg="无效按键" ;;
-    esac
-  done
-}
-
-build_link() { # $1=raw_ip；单次 jq 完成编码与拼接
-  jq -r --argjson i "$IDX" --arg ip "$1" '
+  tsni=$(_tls_sni_of "$tag" 2>/dev/null || true)
+  jq -r --arg t "$tag" --argjson ui "$uidx" --arg ip "$ip" --arg pbk "$pbk" --arg pcs "$pcs" --arg tsni "$tsni" --slurpfile m "$mf" '
     def br: if test(":") then "[" + . + "]" else . end;
     def e: (. // "") | @uri;
-    def b64: @base64 | gsub("\\+"; "-") | gsub("/"; "_") | sub("=+$"; "");
-    (.[$i] // {}) as $n | ($ip | br) as $h
-    | if $n.type == "socks" then
-        "socks5://\($n.user | e):\($n.pass | e)@\($h):\($n.port)#\($n.tag | e)"
-      elif $n.type == "shadowsocks" then
-        "ss://\(($n.method // "") + ":" + ($n.password // "") | b64)@\($h):\($n.port)#\($n.tag | e)"
-      elif $n.type == "trojan" then
-        "trojan://\($n.password | e)@\($h):\($n.port)?security=tls&sni=\($n.sni | e)&allowInsecure=\($n.insecure // 0)#\($n.tag | e)"
-      elif $n.type == "vless" then
-        ($n.security // "reality") as $sec |
-        ($n.transport // "raw") as $tr |
-        ($n.enc // "none") as $enc |
-        "vless://\($n.uuid | e)@\($h):\($n.port)?encryption=\($enc | e)"
-        + (if $tr != "xhttp" then "&flow=xtls-rprx-vision" else "" end)
-        + "&security=\($sec | e)"
-        + (if $sec == "reality" then
-            "&sni=\($n.sni | e)&fp=chrome&pbk=\($n.pub | e)&sid=\($n.sid | e)"
-          elif $sec == "tls" then
-            "&sni=\($n.sni | e)&fp=chrome&allowInsecure=\($n.insecure // 0)"
-          else "" end)
-        + (if $tr == "xhttp" then
-            "&type=xhttp"
-            + (if ($n.xhost // "") != "" then "&host=\($n.xhost | e)" else "" end)
-            + "&path=\(($n.path // "/") | e)&mode=auto"
-          else
-            "&type=tcp"
-          end)
-        + "#\($n.tag | e)"
-      elif $n.type == "hysteria2" then
-        "hysteria2://\($n.password | e)@\($h):\($n.port)/?sni=\($n.sni | e)&insecure=\($n.insecure // 0)#\($n.tag | e)"
-      elif $n.type == "vmess" then
-        "vmess://" + ({
-          v: "2", ps: ($n.tag // ""), add: $ip, port: ($n.port | tostring),
-          id: ($n.uuid // ""), aid: "0", scy: "auto", net: "ws", type: "none",
-          host: ($n.sni // ""), path: ($n.path // "/"), tls: "tls",
-          sni: ($n.sni // ""), allowInsecure: ($n.insecure // 0)
-        } | tojson | @base64)
-      else "" end
-  ' "$NODES"
+    ([(.inbounds // [])[] | select(.tag == $t)] | .[0] // {}) as $inb |
+    (($m[0].inbounds[$t]) // {}) as $meta |
+    ($ip | br) as $h |
+    (($inb.settings.users // [])[$ui] // {}) as $u |
+    (($u.email // "") | if . != "" then ($t + "-" + .) else $t end) as $remark |
+    if $inb.protocol == "socks" then
+      "socks5://\($u.user | e):\($u.pass | e)@\($h):\($inb.port)#\($t | e)"
+    elif $inb.protocol == "hysteria" then
+      "hysteria2://\($u.auth | e)@\($h):\($inb.port)/?sni=\(($meta.host // $tsni // $inb.streamSettings.tlsSettings.serverName // "") | e)&insecure=\($meta.insecure // 0)#\($remark | e)"
+    elif $inb.protocol == "vless" then
+      ($inb.streamSettings.security // "none") as $sec |
+      ($inb.streamSettings.method // $inb.streamSettings.network // "raw") as $tr |
+      ($meta.enc // "none") as $enc |
+      ($inb.streamSettings.realitySettings.serverNames[0] // "") as $rsni |
+      ($inb.streamSettings.realitySettings.shortIds[0] // "") as $sid |
+      "vless://\($u.id | e)@\($h):\($inb.port)?encryption=\($enc | e)"
+      + (if $tr != "xhttp" then "&flow=xtls-rprx-vision" else "" end)
+      + "&security=\($sec | e)"
+      + (if $sec == "reality" then
+          "&sni=\($rsni | e)&fp=chrome&pbk=\($pbk | e)&sid=\($sid | e)"
+        elif $sec == "tls" then
+          "&sni=\(($meta.host // $tsni // "") | e)&fp=chrome"
+          + (if $pcs != "" then "&pcs=\($pcs | e)" else "" end)
+          + "&allowInsecure=\($meta.insecure // 0)"
+        else "" end)
+      + (if $tr == "xhttp" then
+          "&type=xhttp"
+          + (if ($inb.streamSettings.xhttpSettings.host // "") != "" then "&host=\($inb.streamSettings.xhttpSettings.host | e)" else "" end)
+          + "&path=\(($inb.streamSettings.xhttpSettings.path // "/") | e)&mode=auto"
+        else
+          "&type=tcp"
+        end)
+      + "#\($remark | e)"
+    else "" end
+  ' "$cf"
 }
 
-show_link() {
-  IDX=$1
-  node_load "$IDX"
-  local lmode cert_txt
-  printf "  ${C}▸${N} ${B}%s${N}  ${D}%s · %s/%s${N}\n\n" "$_N_TAG" "$(proto_name "$_N_TYPE")" "$_N_PORT" "$(l4_label "$(proto_l4 "$_N_TYPE")")"
+# 解决连接显示里 SNI：对于 self-signed TLS，meta.host 为空，则从证书 CN 提取 SNI
+_tls_sni_of() { # $1=tag
+  local tag=$1 cf mf host crt
+  cf=$(active_conf); mf=$(active_meta)
+  host=$(jq -r --arg t "$tag" '.inbounds[$t].host // empty' "$mf")
+  if [[ -n $host ]]; then
+    printf '%s' "$host"; return 0
+  fi
+  crt=$(jq -r --arg t "$tag" '[(.inbounds // [])[] | select(.tag == $t) | .streamSettings.tlsSettings.certificates[0].certificateFile // empty] | .[0] // empty' "$cf")
+  if [[ -n $crt && -f $crt ]]; then
+    openssl x509 -noout -subject -in "$crt" 2>/dev/null | sed -n 's/.*CN *= *\([^,/]*\).*/\1/p' | head -n1
+  fi
+}
 
-  case $_N_TYPE in
-    vless)
-      local tr_txt sec_txt
-      [[ $_N_TR == xhttp ]] && tr_txt="XHTTP" || tr_txt="RAW (Vision)"
-      sec_txt=$(_vless_sec_label)
-      ui_kv "传输模式" "$tr_txt · $sec_txt"
-      ui_kv "UUID" "$_N_UUID"
-      if [[ $_N_TR == xhttp ]]; then
-        ui_kv "Path" "${_N_PATH:-/}"
-        [[ -n $_N_XHOST ]] && ui_kv "Host" "$_N_XHOST"
-      fi
-      if _vless_has_enc; then
-        ui_kv "加密套件" "$(_vless_enc_label "$_N_ENC")"
-        if ((${#_N_ENC} <= 200)); then
-          ui_kv "Encryption" "$_N_ENC"
-        else
-          ui_kv "Encryption" "已内置于下方分享链接（ML-KEM-768 参数较长）"
-        fi
-      fi
-      if [[ $_N_SEC == reality ]]; then
-        ui_kv "SNI" "$_N_SNI"
-        ui_kv "PublicKey" "$_N_PUB"
-        ui_kv "ShortID" "$_N_SID"
-      elif [[ $_N_SEC == tls ]]; then
-        cert_txt="自定义证书"
-        [[ $_N_INSEC == 1 ]] && cert_txt="自签证书 (insecure=1)"
-        ui_kv "SNI" "$_N_SNI"
-        ui_kv "证书" "$cert_txt"
-      fi
-      ;;
-    trojan | hysteria2)
-      cert_txt="自定义证书"
-      [[ $_N_INSEC == 1 ]] && cert_txt="自签证书 (insecure=1)"
-      ui_kv "密码" "$_N_PW"
-      ui_kv "SNI" "$_N_SNI"
-      ui_kv "证书" "$cert_txt"
-      ;;
-    vmess)
-      cert_txt="自定义证书"
-      [[ $_N_INSEC == 1 ]] && cert_txt="自签证书 (insecure=1)"
-      ui_kv "UUID" "$_N_UUID"
-      ui_kv "WS 路径" "${_N_PATH:-/}"
-      ui_kv "SNI" "$_N_SNI"
-      ui_kv "证书" "$cert_txt"
-      ;;
-    shadowsocks)
-      ui_kv "加密方式" "$_N_METHOD"
-      ui_kv "密码" "$_N_PW"
-      ;;
-    socks)
-      ui_kv "监听范围" "$([[ $_N_LOCAL == 1 ]] && echo "仅本机 127.0.0.1" || echo "公网监听")"
-      ui_kv "用户名" "$_N_USER"
-      ui_kv "密码" "$_N_PASS"
-      ;;
-  esac
+show_inbound_links() { # $1=tag [$2=only_user_idx]
+  local tag=$1 only_ui=${2:-} cf mf raw
+  cf=$(active_conf); mf=$(active_meta)
+  raw=$(jq -r --arg t "$tag" --slurpfile m "$mf" '
+    ([(.inbounds // [])[] | select(.tag == $t)] | .[0] // {}) as $inb |
+    (($m[0].inbounds[$t]) // {}) as $meta |
+    [
+      ($inb.protocol // ""),
+      ($inb.port // 0 | tostring),
+      ($inb.listen // "::"),
+      ($inb.streamSettings.method // $inb.streamSettings.network // "raw"),
+      ($inb.streamSettings.security // "none"),
+      ($inb.settings.decryption // "none"),
+      ($inb.streamSettings.realitySettings.serverNames[0] // ""),
+      ($inb.streamSettings.realitySettings.privateKey // ""),
+      ($inb.streamSettings.realitySettings.shortIds[0] // ""),
+      ($inb.streamSettings.xhttpSettings.path // ""),
+      ($inb.streamSettings.xhttpSettings.host // ""),
+      ($meta.enc // ""),
+      ($meta.host // ""),
+      ($meta.insecure // 0 | tostring),
+      ($meta.cert_mode // ""),
+      ((($inb.settings.users // []) | length) | tostring)
+    ] | join("\u001f")
+  ' "$cf")
+  local proto port listen tr sec dec rsni priv sid path xhost enc mhost insec cmode ucnt
+  IFS=$'\x1f' read -r proto port listen tr sec dec rsni priv sid path xhost enc mhost insec cmode ucnt <<<"$raw"
+  [[ -n $proto ]] || { err "未找到入站：$tag"; return 1; }
+  local l4; l4=$(proto_l4 "$proto")
+  printf "  ${C}▸${N} ${B}%s${N}  ${D}%s · %s/%s · %s 用户${N}\n\n" "$tag" "$(proto_label "$proto")" "$port" "$(l4_label "$l4")" "$ucnt"
 
-  echo
-  if [[ -n $_N_HOST ]]; then
-    printf "  ${D}连接地址（%s）${N}\n  ${G}%s${N}\n" "$_N_HOST" "$(build_link "$_N_HOST")"
+  local tls_sni="" pbk=""
+  if [[ $proto == vless ]]; then
+    local tr_txt; [[ $tr == xhttp ]] && tr_txt="XHTTP" || tr_txt="RAW (Vision)"
+    ui_kv "传输模式" "$tr_txt · $(vless_sec_label "$sec" "$dec")"
+    if [[ $tr == xhttp ]]; then
+      ui_kv "Path" "${path:-/}"
+      [[ -n $xhost ]] && ui_kv "Host" "$xhost"
+    fi
+    if [[ -n $dec && $dec != none && -n $enc ]]; then
+      ui_kv "加密套件" "$(vless_enc_label "$enc")"
+      ((${#enc} <= 200)) && ui_kv "Encryption" "$enc" || ui_kv "Encryption" "已内置于分享链接（ML-KEM-768）"
+    fi
+    if [[ $sec == reality ]]; then
+      pbk=$(xr_x25519_pub "$priv" 2>/dev/null || echo "?")
+      ui_kv "SNI" "$rsni"
+      ui_kv "PublicKey" "$pbk"
+      ui_kv "ShortID" "$sid"
+    elif [[ $sec == tls ]]; then
+      tls_sni=$(_tls_sni_of "$tag")
+      ui_kv "SNI" "${tls_sni:-?}"
+      ui_kv "证书模式" "$([[ $insec == 1 ]] && echo "自签证书 (insecure=1)" || echo "${cmode:-自定义}/正式证书")"
+    fi
+  elif [[ $proto == hysteria ]]; then
+    tls_sni=$(_tls_sni_of "$tag")
+    ui_kv "SNI" "${tls_sni:-?}"
+    ui_kv "证书模式" "$([[ $insec == 1 ]] && echo "自签证书 (insecure=1)" || echo "${cmode:-自定义}/正式证书")"
+  elif [[ $proto == socks ]]; then
+    ui_kv "监听范围" "$([[ $listen == 127.0.0.1 ]] && echo "仅本机 127.0.0.1" || echo "公网监听")"
+  fi
+
+  local start=0 end=$((ucnt - 1)) ui lnk4 lnk6 lmode
+  if [[ -n $only_ui ]]; then
+    start=$only_ui; end=$only_ui
+  fi
+  if [[ -n $mhost ]]; then
+    for ((ui = start; ui <= end; ui++)); do
+      echo
+      printf "  ${D}用户 #%s 连接地址（%s）${N}\n" "$((ui + 1))" "$mhost"
+      lnk4=$(link_build "$tag" "$ui" "$mhost")
+      printf "  ${G}%s${N}\n" "$lnk4"
+    done
   else
     detect_ips
     lmode=$(_listen_mode)
-    if [[ $lmode != v4 && -n $PUBIP4 && -n $PUBIP6 ]]; then
-      printf "  ${D}IPv4 链接${N}\n  ${G}%s${N}\n\n  ${D}IPv6 链接${N}\n  ${G}%s${N}\n" "$(build_link "$PUBIP4")" "$(build_link "$PUBIP6")"
-    elif [[ -n $PUBIP4 ]]; then
-      printf "  ${D}IPv4 链接${N}\n  ${G}%s${N}\n" "$(build_link "$PUBIP4")"
-    elif [[ $lmode != v4 && -n $PUBIP6 ]]; then
-      printf "  ${D}IPv6 链接${N}\n  ${G}%s${N}\n" "$(build_link "$PUBIP6")"
-    else
-      warn "未检测到可用公网 IP，以下链接中的 YOUR_IP 请手动替换为服务器地址"
-      printf "  ${G}%s${N}\n" "$(build_link "YOUR_IP")"
-    fi
-  fi
-  if [[ $_N_TYPE == vless ]] && _vless_has_enc && ((${#_N_ENC} > 200)); then
-    echo
-    note "ML-KEM-768 分享链接较长，建议直接复制链接导入客户端（部分扫码工具可能超出二维码容量）"
-  elif [[ $_N_TYPE == vmess && $_N_INSEC == 1 ]]; then
-    echo
-    note "部分客户端不识别 VMess 链接中的 allowInsecure，若连接失败请手动开启「跳过证书验证」"
-  fi
-}
-
-show_all_links() {
-  local n=$1 i
-  title "分享链接 · 全部节点"
-  for ((i = 0; i < n; i++)); do
-    show_link "$i"
-    ((i < n - 1)) && printf "\n  %s\n\n" "$RULE"
-  done
-}
-
-menu_links() {
-  title "分享链接"
-  local n
-  n=$(node_count)
-  if ((n == 1)); then
-    show_link 0
-    pause
-    return
-  fi
-  list_nodes || { pause; return; }
-  echo
-  if ((n <= 9)); then
-    printf "  ${D}按编号 [1-%s] 查看  [a/Enter] 全部  [0/q] 返回${N}" "$n"
-    while :; do
-      prompt_key || return
-      case $REPLY in
-        "") continue ;;
-        0 | q | Q | ESC) return ;;
-        a | A | ENTER) show_all_links "$n"; pause; return ;;
-        [1-9])
-          if ((REPLY <= n)); then
-            title "分享链接"
-            show_link "$((REPLY - 1))"
-            pause
-            return
-          fi
-          err "编号无效，请输入 1-$n"
-          ;;
-        *) err "无效按键，请输入 1-$n、a 或 0" ;;
-      esac
+    for ((ui = start; ui <= end; ui++)); do
+      echo
+      if ((ucnt > 1)); then
+        printf "  ${C}── 用户 #%s ──${N}\n" "$((ui + 1))"
+      fi
+      if [[ $lmode != v4 && -n $PUBIP4 && -n $PUBIP6 ]]; then
+        lnk4=$(link_build "$tag" "$ui" "$PUBIP4")
+        lnk6=$(link_build "$tag" "$ui" "$PUBIP6")
+        printf "  ${D}IPv4 链接${N}\n  ${G}%s${N}\n\n  ${D}IPv6 链接${N}\n  ${G}%s${N}\n" "$lnk4" "$lnk6"
+      elif [[ -n $PUBIP4 ]]; then
+        lnk4=$(link_build "$tag" "$ui" "$PUBIP4")
+        printf "  ${D}IPv4 链接${N}\n  ${G}%s${N}\n" "$lnk4"
+      elif [[ $lmode != v4 && -n $PUBIP6 ]]; then
+        lnk6=$(link_build "$tag" "$ui" "$PUBIP6")
+        printf "  ${D}IPv6 链接${N}\n  ${G}%s${N}\n" "$lnk6"
+      else
+        warn "未检测到可用公网 IP，以下链接中的 YOUR_IP 请手动替换"
+        lnk4=$(link_build "$tag" "$ui" "YOUR_IP")
+        printf "  ${G}%s${N}\n" "$lnk4"
+      fi
     done
   fi
+  if [[ $proto == vless && -n $enc && ${#enc} -gt 200 ]]; then
+    echo
+    note "ML-KEM-768 分享链接较长，建议直接复制链接导入客户端"
+  fi
+}
+
+# ── 入站多用户管理 ──
+user_menu() { # $1=tag  (在 tx_begin 上下文内调用 -> dirty_var=$2)
+  local tag=$1 dirty_var=$2 cf c toast_fn="" toast_msg=""
   while :; do
-    ask_c "节点编号（a 全部，0 返回）" "a" || return
-    if [[ $REPLY =~ ^[Aa]$ ]]; then
-      show_all_links "$n"
-      break
+    cf=$(active_conf)
+    title "用户管理 · $tag"
+    local lines=() line idx=1
+    while IFS= read -r line; do
+      [[ -n $line ]] && lines+=("$line")
+    done < <(jq -r --arg t "$tag" '
+      ([(.inbounds // [])[] | select(.tag == $t)] | .[0] // {}) as $inb |
+      ($inb.settings.users // []) | to_entries[] |
+      [
+        (.key + 1 | tostring),
+        (if $inb.protocol == "socks" then (.value.user // "")
+         else (.value.email // ("u" + (.key + 1 | tostring))) end),
+        (if $inb.protocol == "socks" then "密码: " + (.value.pass // "")
+         elif $inb.protocol == "hysteria" then "Auth: " + (.value.auth // "")
+         else (.value.id // "") + (if (.value.flow // "") != "" then " (" + .value.flow + ")" else "" end) end)
+      ] | join("\u001f")
+    ' "$cf")
+    local n=${#lines[@]}
+    for line in "${lines[@]}"; do
+      local ui_n uname uinfo
+      IFS=$'\x1f' read -r ui_n uname uinfo <<<"$line"
+      printf "    "
+      pad_print "[$ui_n]" 5 "$C" "$N"
+      pad_print "$uname" 14 "$B" "$N"
+      printf "${D}%s${N}\n" "$uinfo"
+    done
+    echo
+    printf "  %s\n" "$RULE"
+    printf "  ${D}操作：${N}${C}[1-%s]${N} ${D}链接  ${C}[a]${N} 添加用户  ${C}[r]${N} 重置凭证  ${C}[d]${N} 删除用户  ${D}[0] 返回${N}\n" "$n"
+    show_toast "$toast_fn" "$toast_msg"
+    toast_fn=""; toast_msg=""
+    if ((n <= 9)); then
+      prompt_key || return
+      c=$REPLY
+    else
+      echo
+      ask "选项（1-$n / a / r / d / 0 返回）" "" || return
+      c=$(trim_ws "$REPLY")
     fi
-    if [[ $REPLY =~ ^[0-9]{1,4}$ ]] && ((10#$REPLY >= 1 && 10#$REPLY <= n)); then
-      title "分享链接"
-      show_link "$((10#$REPLY - 1))"
-      break
-    fi
-    err "输入无效，请输入 1-$n、a 或 0"
-  done
-  pause
-}
-
-# ───────── 编辑节点 ─────────
-node_fields() {
-  case $_N_TYPE in
-    socks) FIELDS=("port:监听端口" "user:用户名" "pass:密码") ;;
-    shadowsocks) FIELDS=("port:监听端口" "method:加密方式" "password:密码") ;;
-    trojan | hysteria2) FIELDS=("port:监听端口" "password:连接密码" "sni:域名 / SNI" "_cert:TLS 证书") ;;
-    vless)
-      FIELDS=("port:监听端口" "security:安全模式" "transport:传输方式")
-      [[ $_N_TR == xhttp ]] && FIELDS+=("path:XHTTP 路径" "xhost:XHTTP Host")
-      FIELDS+=("uuid:UUID")
-      _vless_has_enc && FIELDS+=("_vlessenc:VLESS 加密密钥")
-      if [[ $_N_SEC == reality ]]; then
-        FIELDS+=("sni:伪装域名" "sid:ShortID" "_reality:Reality 密钥")
-      elif [[ $_N_SEC == tls ]]; then
-        FIELDS+=("sni:域名 / SNI" "_cert:TLS 证书")
-      fi
-      ;;
-    vmess) FIELDS=("port:监听端口" "uuid:UUID" "path:WebSocket 路径" "sni:域名 / SNI" "_cert:TLS 证书") ;;
-  esac
-}
-
-_field_display() { # 读取 node_load 缓存后的字段展示值
-  case $1 in
-    port) echo "$_N_PORT" ;;
-    user) echo "$_N_USER" ;;
-    pass) echo "$_N_PASS" ;;
-    method) echo "$_N_METHOD" ;;
-    password) echo "$_N_PW" ;;
-    transport) echo "$_N_TR" ;;
-    security) _vless_sec_label ;;
-    sni) echo "$_N_SNI" ;;
-    path) echo "${_N_PATH:-—}" ;;
-    xhost) echo "${_N_XHOST:-不限}" ;;
-    uuid) echo "$_N_UUID" ;;
-    sid) echo "$_N_SID" ;;
-    _cert) [[ $_N_INSEC == 1 ]] && echo "自签 (${_N_SNI})" || echo "自定义 (${_N_SNI})" ;;
-    _reality) echo "重新生成密钥对与 ShortID" ;;
-    _vlessenc) echo "$(_vless_enc_label "$_N_ENC")（重新生成）" ;;
-  esac
-}
-
-edit_field() {
-  local k=$1 np new_val
-  EDIT_NOTICE=""
-  node_load "$IDX"
-  case $k in
-    port)
-      ask_port "$_N_TYPE" "$_N_PORT" || return 1
-      np=$PORT
-      jqw --argjson i "$IDX" --arg cur "$_N_PORT" --argjson p "$np" \
-        '.[$i].tag |= sub("-" + $cur + "$"; "-" + ($p|tostring)) | .[$i].port=$p' || return 1
-      EDIT_NOTICE="端口已更新为 $np"
-      ;;
-    method)
-      pick_ss_method || return 1
-      jqw --argjson i "$IDX" --arg m "$SS_M" --arg p "$SS_P" '.[$i].method=$m | .[$i].password=$p' || return 1
-      EDIT_NOTICE="加密方式已切换为 $SS_M，密码已同步重新生成"
-      ;;
-    password)
-      _PW_SSM=""
-      [[ $_N_TYPE == shadowsocks ]] && _PW_SSM=$_N_METHOD
-      local msg_pw="密码不能为空或包含控制字符"
-      [[ $_PW_SSM == 2022-blake3-* ]] && msg_pw="SS 2022 密码须为对应长度（16 或 32 字节）的标准 Base64"
-      ask_valid "新密码（0 取消）" "$_N_PW" _valid_node_pw "$msg_pw" "reject_same" || return 1
-      setf "$IDX" password "$REPLY" || return 1
-      EDIT_NOTICE="密码已更新"
-      ;;
-    transport)
-      pick_vless_tr "$_N_TR" || return 1
-      [[ $VLESS_TR == "$_N_TR" ]] && return 1
-      if [[ $VLESS_TR == xhttp ]]; then
-        local np_path np_xhost=""
-        ask_path "XHTTP 路径（0 取消）" "${_N_PATH:-/$(rnd 8)}" np_path || return 1
-        ask_valid "XHTTP Host（留空不限，0 取消）" "" valid_sni "Host 格式无效" "empty_ok" || return 1
-        np_xhost=$REPLY
-        jqw --argjson i "$IDX" --arg p "$np_path" --arg h "$np_xhost" \
-          '.[$i].transport="xhttp" | .[$i].path=$p | (if $h != "" then .[$i].xhost=$h else del(.[$i].xhost) end)' || return 1
-        EDIT_NOTICE="传输方式已切换为 XHTTP"
-      else
-        jqw --argjson i "$IDX" '.[$i].transport="raw" | del(.[$i].path, .[$i].xhost)' || return 1
-        EDIT_NOTICE="传输方式已切换为 RAW (Vision)"
-      fi
-      ;;
-    security)
-      local cur_key new_sec use_enc rc=0 new_sni=""
-      cur_key=$(_vless_sec_key)
-      pick_vless_sec "$cur_key" || return 1
-      [[ $VLESS_SEC_KEY == "$cur_key" ]] && return 1
-      new_sec=$VLESS_SEC
-      use_enc=$VLESS_USE_ENC
-      VENC_DEC=$_N_DEC
-      VENC_ENC=$_N_ENC
-      if ((use_enc == 1)) && ! _vless_has_enc; then
+    case $c in
+      "" | ENTER) continue ;;
+      0 | q | Q | ESC) return ;;
+      a | A)
+        local proto tr
+        proto=$(jq -r --arg t "$tag" '[(.inbounds // [])[] | select(.tag == $t) | .protocol] | .[0]' "$cf")
+        tr=$(jq -r --arg t "$tag" '[(.inbounds // [])[] | select(.tag == $t) | (.streamSettings.method // .streamSettings.network // "raw")] | .[0]' "$cf")
         echo
-        pick_vless_enc "$new_sec" || rc=$?
-        ((rc == 0)) || { ((rc != 2)) && pause; return 1; }
-      elif ((use_enc == 1)) && [[ $new_sec == none && $VENC_ENC == *.native.* ]]; then
-        echo
-        warn "当前密钥为 native 外观，无外层 TLS / Reality 保护时建议使用 random 外观"
-        if confirm "是否自动将加密外观切换为 random（客户端链接需同步更新）？"; then
-          [[ $VENC_DEC =~ ^([^.]+)\.native\.(.+)$ ]] && VENC_DEC="${BASH_REMATCH[1]}.random.${BASH_REMATCH[2]}"
-          [[ $VENC_ENC =~ ^([^.]+)\.native\.(.+)$ ]] && VENC_ENC="${BASH_REMATCH[1]}.random.${BASH_REMATCH[2]}"
+        if [[ $proto == vless ]]; then
+          local nu ne="u$((n + 1))"
+          ask_valid "新 UUID（回车或 r 随机，0 取消）" "$(xr_uuid)" valid_uuid "UUID 格式无效" "rand=xr_uuid trim" || continue
+          nu=$REPLY
+          ask_cred "用户备注 (email)" "$ne" ne || continue
+          inb_patch "$tag" --arg id "$nu" --arg em "$ne" --arg tr "$tr" '
+            .settings.users += [(if $tr == "xhttp" then {id: $id, email: $em} else {id: $id, flow: "xtls-rprx-vision", email: $em} end)]
+          ' && { printf -v "$dirty_var" '%s' 1; toast_fn=ok; toast_msg="已添加用户 $ne"; }
+        elif [[ $proto == hysteria ]]; then
+          local npw ne="u$((n + 1))"
+          ask_cred "新连接密码 (auth)" "$(rnd 16)" npw || continue
+          ask_cred "用户备注 (email)" "$ne" ne || continue
+          inb_patch "$tag" --arg pw "$npw" --arg em "$ne" '.settings.users += [{auth: $pw, email: $em}]' \
+            && { printf -v "$dirty_var" '%s' 1; toast_fn=ok; toast_msg="已添加用户 $ne"; }
+        elif [[ $proto == socks ]]; then
+          local nu np
+          ask_cred "新用户名" "u$(rnd 5)" nu || continue
+          ask_cred "新密码" "$(rnd 12)" np || continue
+          inb_patch "$tag" --arg u "$nu" --arg p "$np" '.settings.users += [{user: $u, pass: $p}]' \
+            && { printf -v "$dirty_var" '%s' 1; toast_fn=ok; toast_msg="已添加 SOCKS 用户 $nu"; }
         fi
-      fi
-      RPRIV="" RPUB="" RSID="" CERT="" KEY="" HOST="" INSECURE=0
-      if [[ $new_sec == reality ]] && [[ -z $_N_SNI || -z $_N_PUB ]]; then
-        echo
-        ask_sni "Reality 伪装域名（0 取消）" new_sni "${_N_SNI:-$DEFAULT_SNI}" || return 1
-        check_reality_sni "$new_sni"
-        gen_reality || { pause; return 1; }
-      elif [[ $new_sec == tls && $_N_SEC != tls ]]; then
-        echo
-        ask_cert 1 "${_N_SNI:-$DEFAULT_SNI}" || rc=$?
-        ((rc == 0)) || { ((rc != 2)) && pause; return 1; }
-        new_sni=$SNI
-      fi
-      jqw --argjson i "$IDX" --arg sec "$new_sec" --argjson use_enc "$use_enc" \
-        --arg dec "$VENC_DEC" --arg enc "$VENC_ENC" \
-        --arg sni "$new_sni" --arg priv "$RPRIV" --arg pub "$RPUB" --arg sid "$RSID" \
-        --arg cert "$CERT" --arg key "$KEY" --arg host "$HOST" --argjson insec "$INSECURE" '
-        .[$i].security = $sec
-        | (if $use_enc == 1 then (.[$i].dec = $dec | .[$i].enc = $enc) else del(.[$i].dec, .[$i].enc) end)
-        | (if $sec == "reality" then
-             del(.[$i].cert, .[$i].key, .[$i].host, .[$i].insecure)
-             | (if $sni != "" then (.[$i] += {sni:$sni, priv:$priv, pub:$pub, sid:$sid}) else .[$i] end)
-           elif $sec == "tls" then
-             del(.[$i].priv, .[$i].pub, .[$i].sid)
-             | (if $cert != "" then (.[$i] += {sni:$sni, cert:$cert, key:$key, host:$host, insecure:$insec}) else .[$i] end)
-           else
-             del(.[$i].sni, .[$i].priv, .[$i].pub, .[$i].sid, .[$i].cert, .[$i].key, .[$i].host, .[$i].insecure)
-           end)
-      ' || return 1
-      local dec_flag=none
-      ((use_enc == 1)) && dec_flag=$VENC_DEC
-      EDIT_NOTICE="安全模式已切换为 $(_vless_sec_label "$new_sec" "$dec_flag")"
-      ;;
-    sni)
-      ask_sni "新域名 / SNI（0 取消）" new_val "$_N_SNI" "reject_same" || return 1
-      if [[ $_N_INSEC == 1 ]]; then
-        gen_self_cert "$new_val" || { pause; return 1; }
-        jqw --argjson i "$IDX" --arg s "$new_val" --arg c "$CERT" --arg k "$KEY" '.[$i].sni=$s | .[$i].cert=$c | .[$i].key=$k' || return 1
-        EDIT_NOTICE="SNI 已更新，并已同步生成对应自签证书"
-      elif [[ $_N_INSEC == 0 && -n $_N_HOST ]]; then
-        jqw --argjson i "$IDX" --arg s "$new_val" '.[$i].sni=$s | .[$i].host=$s' || return 1
-        EDIT_NOTICE="SNI 与分享域名已同步更新，请确保证书匹配新域名"
-      else
-        setf "$IDX" sni "$new_val" || return 1
-        [[ $_N_TYPE == vless && $_N_SEC == reality ]] && check_reality_sni "$new_val"
-        EDIT_NOTICE="SNI 已更新为 $new_val"
-      fi
-      ;;
-    path)
-      ask_path "新路径（0 取消）" "$_N_PATH" new_val "reject_same" || return 1
-      setf "$IDX" path "$new_val" || return 1
-      EDIT_NOTICE="路径已更新为 $new_val"
-      ;;
-    xhost)
-      ask_valid "新 XHTTP Host（输入 - 清空，0 取消）" "$_N_XHOST" valid_sni "Host 格式无效" "reject_same clear_dash" || return 1
-      if [[ -z $REPLY ]]; then
-        jqw --argjson i "$IDX" 'del(.[$i].xhost)' || return 1
-        EDIT_NOTICE="已清空 XHTTP Host 限制"
-      else
-        setf "$IDX" xhost "$REPLY" || return 1
-        EDIT_NOTICE="XHTTP Host 已更新为 $REPLY"
-      fi
-      ;;
-    uuid)
-      ask_valid "新 UUID（输入 r 随机生成，0 取消）" "$_N_UUID" valid_uuid "UUID 格式无效" "reject_same rand=gen_uuid" || return 1
-      setf "$IDX" uuid "$REPLY" || return 1
-      EDIT_NOTICE="UUID 已更新"
-      ;;
-    sid)
-      ask_valid "新 ShortID（输入 r 随机，偶数十六进制 2-16 位，0 取消）" "$_N_SID" valid_sid "ShortID 格式无效" "reject_same rand=gen_sid" || return 1
-      setf "$IDX" sid "$REPLY" || return 1
-      EDIT_NOTICE="ShortID 已更新"
-      ;;
-    _cert)
-      local rc=0
-      ask_cert 1 "$_N_SNI" || rc=$?
-      ((rc == 0)) || { ((rc != 2)) && pause; return 1; }
-      jqw --argjson i "$IDX" --arg c "$CERT" --arg k "$KEY" --arg sni "$SNI" --arg h "$HOST" --argjson in "$INSECURE" \
-        '.[$i] += {cert:$c,key:$k,sni:$sni,host:$h,insecure:$in}' || return 1
-      EDIT_NOTICE="证书配置已更新"
-      ;;
-    _reality)
-      gen_reality || { pause; return 1; }
-      jqw --argjson i "$IDX" --arg priv "$RPRIV" --arg pub "$RPUB" --arg sid "$RSID" \
-        '.[$i] += {priv:$priv,pub:$pub,sid:$sid}' || return 1
-      EDIT_NOTICE="已重新生成 Reality 密钥对与 ShortID"
-      ;;
-    _vlessenc)
-      local rc=0
-      pick_vless_enc "$_N_SEC" || rc=$?
-      ((rc == 0)) || { ((rc != 2)) && pause; return 1; }
-      jqw --argjson i "$IDX" --arg dec "$VENC_DEC" --arg enc "$VENC_ENC" \
-        '.[$i] += {dec:$dec,enc:$enc}' || return 1
-      EDIT_NOTICE="已重新生成 VLESS Encryption 密钥（$(_vless_enc_label "$VENC_ENC")）"
-      ;;
-    user)
-      ask_cred "新用户名（0 取消）" "$_N_USER" new_val "reject_same" || return 1
-      setf "$IDX" user "$new_val" || return 1
-      EDIT_NOTICE="用户名已更新"
-      ;;
-    pass)
-      ask_cred "新密码（0 取消）" "$_N_PASS" new_val "reject_same" || return 1
-      setf "$IDX" pass "$new_val" || return 1
-      EDIT_NOTICE="密码已更新"
-      ;;
-  esac
+        ;;
+      r | R)
+        local target_ui=""
+        if ((n == 1)); then
+          target_ui=0
+        else
+          ask_c "输入要重置凭证的用户编号 [1-$n]（0 取消）" "" || continue
+          [[ $REPLY =~ ^[0-9]+$ ]] && ((10#$REPLY >= 1 && 10#$REPLY <= n)) || { toast_fn=err; toast_msg="编号无效"; continue; }
+          target_ui=$((10#$REPLY - 1))
+        fi
+        local proto
+        proto=$(jq -r --arg t "$tag" '[(.inbounds // [])[] | select(.tag == $t) | .protocol] | .[0]' "$cf")
+        if [[ $proto == vless ]]; then
+          inb_patch "$tag" --argjson ui "$target_ui" --arg id "$(xr_uuid)" '.settings.users[$ui].id = $id' \
+            && { printf -v "$dirty_var" '%s' 1; toast_fn=ok; toast_msg="已重置用户 #$((target_ui + 1)) UUID"; }
+        elif [[ $proto == hysteria ]]; then
+          inb_patch "$tag" --argjson ui "$target_ui" --arg pw "$(rnd 16)" '.settings.users[$ui].auth = $pw' \
+            && { printf -v "$dirty_var" '%s' 1; toast_fn=ok; toast_msg="已重置用户 #$((target_ui + 1)) 密码"; }
+        elif [[ $proto == socks ]]; then
+          inb_patch "$tag" --argjson ui "$target_ui" --arg pw "$(rnd 12)" '.settings.users[$ui].pass = $pw' \
+            && { printf -v "$dirty_var" '%s' 1; toast_fn=ok; toast_msg="已重置用户 #$((target_ui + 1)) 密码"; }
+        fi
+        ;;
+      d | D)
+        if ((n <= 1)); then
+          toast_fn=warn; toast_msg="入站至少需保留 1 个用户（如需移除请直接删除入站）"
+          continue
+        fi
+        ask_c "输入要删除的用户编号 [1-$n]（0 取消）" "" || continue
+        [[ $REPLY =~ ^[0-9]+$ ]] && ((10#$REPLY >= 1 && 10#$REPLY <= n)) || { toast_fn=err; toast_msg="编号无效"; continue; }
+        local dui=$((10#$REPLY - 1))
+        inb_patch "$tag" --argjson ui "$dui" 'del(.settings.users[$ui])' \
+          && { printf -v "$dirty_var" '%s' 1; toast_fn=ok; toast_msg="已删除用户 #$((dui + 1))"; }
+        ;;
+      [1-9] | [1-9][0-9])
+        if ((10#$c <= n)); then
+          title "用户分享链接"
+          show_inbound_links "$tag" "$((10#$c - 1))"
+          pause
+        else
+          toast_fn=err; toast_msg="无效编号"
+        fi
+        ;;
+      *) toast_fn=err; toast_msg="无效按键" ;;
+    esac
+  done
 }
 
-menu_edit() {
-  title "编辑节点"
-  list_nodes || { pause; return; }
-  choose_node || return
-  local dirty=0 i f k c toast_fn="" toast_msg="" tag_title
-  snapshot
+# ── 编辑入站 ──
+inb_edit() { # $1=tag
+  local tag=$1 dirty=0 cf mf c toast_fn="" toast_msg=""
+  tx_begin || return 1
   while :; do
-    node_load "$IDX"
-    tag_title="编辑节点 · $_N_TAG"
-    ((dirty)) && tag_title+="  ${Y}[未保存]${N}"
-    title "$tag_title"
-    node_fields
-    i=1
+    cf=$(active_conf); mf=$(active_meta)
+    local raw
+    raw=$(jq -r --arg t "$tag" --slurpfile m "$mf" '
+      ([(.inbounds // [])[] | select(.tag == $t)] | .[0] // {}) as $inb |
+      (($m[0].inbounds[$t]) // {}) as $meta |
+      [
+        ($inb.protocol // ""),
+        ($inb.port // 0 | tostring),
+        ($inb.listen // "::"),
+        ($inb.streamSettings.method // $inb.streamSettings.network // "raw"),
+        ($inb.streamSettings.security // "none"),
+        ($inb.settings.decryption // "none"),
+        ($inb.streamSettings.realitySettings.serverNames[0] // ""),
+        ($inb.streamSettings.realitySettings.shortIds[0] // ""),
+        ($inb.streamSettings.xhttpSettings.path // ""),
+        ($inb.streamSettings.xhttpSettings.host // ""),
+        ($meta.enc // ""),
+        ($meta.host // ""),
+        ($meta.insecure // 0 | tostring),
+        ((($inb.settings.users // []) | length) | tostring)
+      ] | join("\u001f")
+    ' "$cf")
+    local proto port listen tr sec dec rsni sid path xhost enc mhost insec ucnt
+    IFS=$'\x1f' read -r proto port listen tr sec dec rsni sid path xhost enc mhost insec ucnt <<<"$raw"
+
+    local title_txt="编辑入站 · $tag"
+    ((dirty)) && title_txt+="  ${Y}[未保存]${N}"
+    title "$title_txt"
+
+    local FIELDS=()
+    if [[ $proto == vless ]]; then
+      local cur_sec_key="reality"
+      if [[ $dec != none && -n $dec ]]; then
+        case $sec in
+          reality) cur_sec_key=vlessenc_reality ;;
+          tls) cur_sec_key=vlessenc_tls ;;
+          *) cur_sec_key=vlessenc ;;
+        esac
+      elif [[ $sec == tls ]]; then
+        cur_sec_key=tls
+      fi
+      FIELDS=("port:监听端口:$port" "users:用户管理:${ucnt} 个用户" "security:安全模式:$(vless_sec_label "$sec" "$dec")" "transport:传输方式:$tr")
+      [[ $tr == xhttp ]] && FIELDS+=("path:XHTTP 路径:${path:-/}" "xhost:XHTTP Host:${xhost:-不限}")
+      [[ $dec != none && -n $dec ]] && FIELDS+=("vlessenc:VLESS 加密密钥:$(vless_enc_label "${enc:-$dec}")（重置）")
+      if [[ $sec == reality ]]; then
+        FIELDS+=("sni:Reality 伪装域名:$rsni" "sid:ShortID:$sid" "reality:Reality 密钥:重新生成")
+      elif [[ $sec == tls ]]; then
+        local csni; csni=$(_tls_sni_of "$tag")
+        FIELDS+=("cert:TLS 证书:$([[ $insec == 1 ]] && echo "自签 (${csni})" || echo "${csni:-自定义/ACME}")")
+      fi
+    elif [[ $proto == hysteria ]]; then
+      local csni; csni=$(_tls_sni_of "$tag")
+      FIELDS=("port:监听端口:$port" "users:用户管理:${ucnt} 个用户" "cert:TLS 证书:$([[ $insec == 1 ]] && echo "自签 (${csni})" || echo "${csni:-自定义/ACME}")")
+    elif [[ $proto == socks ]]; then
+      FIELDS=("port:监听端口:$port" "users:用户管理:${ucnt} 个用户" "listen:监听范围:$([[ $listen == 127.0.0.1 ]] && echo "仅本机 127.0.0.1" || echo "公网监听")")
+    fi
+
+    local i=1 f k lbl val
     for f in "${FIELDS[@]}"; do
       k=${f%%:*}
+      lbl=${f#*:}; val=${lbl#*:}; lbl=${lbl%%:*}
       printf "    "
       pad_print "[$i]" 5 "$C" "$N"
-      pad_print "${f#*:}" 18
-      printf "${D}%s${N}\n" "$(_field_display "$k")"
+      pad_print "$lbl" 18
+      printf "${D}%s${N}\n" "$val"
       ((i++))
     done
     echo
@@ -1805,90 +1893,785 @@ menu_edit() {
       printf "  ${C}[1-%s]${N} 修改   ${D}[0/q] 返回${N}\n" "${#FIELDS[@]}"
     fi
     show_toast "$toast_fn" "$toast_msg"
-    toast_fn=""
-    toast_msg=""
+    toast_fn=""; toast_msg=""
     if ((${#FIELDS[@]} <= 9)); then
-      prompt_key || {
-        ((dirty)) && rollback "$BAK" "已取消修改" || clear_snapshot
-        return
-      }
+      prompt_key || { tx_rollback "已取消修改"; return; }
       c=$REPLY
     else
       echo
-      ask "选项（1-${#FIELDS[@]}，$( ((dirty)) && echo 's 保存，' )0 返回）" "" || {
-        ((dirty)) && rollback "$BAK" "已取消修改" || clear_snapshot
-        return
-      }
-      c=${REPLY#"${REPLY%%[![:space:]]*}"}
-      c=${c%"${c##*[![:space:]]}"}
+      ask "选项（1-${#FIELDS[@]}，$( ((dirty)) && echo 's 保存，' )0 返回）" "" || { tx_rollback "已取消修改"; return; }
+      c=$(trim_ws "$REPLY")
     fi
     case $c in
       "" | ENTER) continue ;;
       0 | q | Q | ESC)
         if ((dirty)); then
           confirm "当前有未保存的修改，确认放弃？" || continue
-          rollback "$BAK" ""
-        else
-          clear_snapshot
         fi
+        tx_rollback ""
         return
         ;;
       s | S)
         ((dirty)) && break
-        toast_fn=err
-        toast_msg="当前没有未保存的修改"
+        toast_fn=err; toast_msg="当前没有未保存的修改"
         ;;
       [1-9] | [1-9][0-9])
-        if ((10#$c <= ${#FIELDS[@]})); then
-          echo
-          if edit_field "${FIELDS[$((10#$c - 1))]%%:*}"; then
-            dirty=1
-            toast_fn=note
-            toast_msg=$EDIT_NOTICE
-          fi
-        else
-          toast_fn=err
-          toast_msg="无效选项，请按 1-${#FIELDS[@]}"
+        if ((10#$c > ${#FIELDS[@]})); then
+          toast_fn=err; toast_msg="无效选项"
+          continue
         fi
+        k=${FIELDS[$((10#$c - 1))]%%:*}
+        echo
+        case $k in
+          port)
+            local np l4; l4=$(proto_l4 "$proto")
+            ask_port "$l4" np "$port" "$tag" || continue
+            inb_patch "$tag" --argjson p "$np" '.port = $p' && { dirty=1; toast_fn=note; toast_msg="端口已更新为 $np"; }
+            ;;
+          users)
+            user_menu "$tag" dirty
+            ;;
+          listen)
+            printf "    ${C}[1]${N}  公网监听\n    ${C}[2]${N}  仅本机 127.0.0.1\n    ${D}[0]  取消${N}\n"
+            local nloc=""
+            while :; do
+              prompt_key || break
+              case $REPLY in
+                "") continue ;;
+                0 | q | Q | ESC) break ;;
+                1) nloc=0; break ;;
+                2) nloc=1; break ;;
+                *) err "无效选项" ;;
+              esac
+            done
+            [[ -n $nloc ]] || continue
+            local base_obj cur_m
+            base_obj=$(jq -c --arg t "$tag" '[(.inbounds // [])[] | select(.tag == $t)] | .[0] | del(.listen)' "$cf")
+            cur_m=$(jq -c --arg t "$tag" '(.inbounds[$t] // {})' "$mf")
+            if ((nloc == 1)); then
+              cur_m=$(jq -c '.host = "127.0.0.1"' <<<"$cur_m")
+            else
+              cur_m=$(jq -c 'del(.host)' <<<"$cur_m")
+            fi
+            inb_upsert "$base_obj" "$cur_m" "$nloc" && { dirty=1; toast_fn=note; toast_msg="监听范围已更新"; }
+            ;;
+          transport)
+            local ntr=""
+            pick_vless_tr "$tr" ntr || continue
+            [[ $ntr == "$tr" ]] && continue
+            if [[ $ntr == xhttp ]]; then
+              local np nx=""
+              ask_path "XHTTP 路径（0 取消）" "${path:-/$(rnd 8)}" np || continue
+              ask_valid "XHTTP Host（留空不限，0 取消）" "" valid_sni "Host 格式无效" "empty_ok trim" || continue
+              nx=$REPLY
+              inb_patch "$tag" --arg p "$np" --arg h "$nx" '
+                .streamSettings.method = "xhttp"
+                | del(.streamSettings.network)
+                | .streamSettings.xhttpSettings = ({path: $p} + (if $h != "" then {host: $h} else {} end))
+                | .settings.users = [(.settings.users // [])[] | del(.flow)]
+              ' && { dirty=1; toast_fn=note; toast_msg="传输方式已切换为 XHTTP"; }
+            else
+              inb_patch "$tag" '
+                .streamSettings.method = "raw"
+                | del(.streamSettings.network, .streamSettings.xhttpSettings)
+                | .settings.users = [(.settings.users // [])[] | . + {flow: "xtls-rprx-vision"}]
+              ' && { dirty=1; toast_fn=note; toast_msg="传输方式已切换为 RAW (Vision)"; }
+            fi
+            ;;
+          path)
+            local np
+            ask_path "新路径（0 取消）" "${path:-/}" np "reject_same" || continue
+            inb_patch "$tag" --arg p "$np" '.streamSettings.xhttpSettings.path = $p' \
+              && { dirty=1; toast_fn=note; toast_msg="路径已更新为 $np"; }
+            ;;
+          xhost)
+            ask_valid "新 XHTTP Host（输入 - 清空，0 取消）" "$xhost" valid_sni "Host 格式无效" "reject_same clear_dash trim" || continue
+            if [[ -z $REPLY ]]; then
+              inb_patch "$tag" 'del(.streamSettings.xhttpSettings.host)' && { dirty=1; toast_fn=note; toast_msg="已清空 XHTTP Host 限制"; }
+            else
+              inb_patch "$tag" --arg h "$REPLY" '.streamSettings.xhttpSettings.host = $h' && { dirty=1; toast_fn=note; toast_msg="XHTTP Host 已更新"; }
+            fi
+            ;;
+          security)
+            local nsec="" nue=0 nkey="" ndec=$dec nenc=$enc nsni="" npriv="" npub="" nsid="" ncrt="" nkeyf="" nhost="" ninsec=0 ncmode="" rc=0
+            pick_vless_sec "$cur_sec_key" nsec nue nkey || continue
+            [[ $nkey == "$cur_sec_key" ]] && continue
+            if ((nue == 1)) && [[ $ndec == none || -z $ndec ]]; then
+              echo
+              pick_vless_enc "$nsec" ndec nenc || rc=$?
+              ((rc == 0)) || { ((rc != 2)) && pause; continue; }
+            elif ((nue == 1)) && [[ $nsec == none && $nenc == *.native.* ]]; then
+              echo
+              warn "当前密钥为 native 外观，无外层 TLS / Reality 保护时建议使用 random 外观"
+              if confirm "是否自动将加密外观切换为 random（客户端需同步更新）？"; then
+                [[ $ndec =~ ^([^.]+)\.native\.(.+)$ ]] && ndec="${BASH_REMATCH[1]}.random.${BASH_REMATCH[2]}"
+                [[ $nenc =~ ^([^.]+)\.native\.(.+)$ ]] && nenc="${BASH_REMATCH[1]}.random.${BASH_REMATCH[2]}"
+              fi
+            fi
+            if [[ $nsec == reality && $sec != reality ]]; then
+              echo
+              ask_sni "Reality 伪装域名（0 取消）" nsni "${rsni:-$DEFAULT_SNI}" || continue
+              check_reality_sni "$nsni"
+              xr_x25519_gen npriv npub || { pause; continue; }
+              nsid=$(xr_sid)
+            elif [[ $nsec == tls && $sec != tls ]]; then
+              echo
+              cert_pick 1 "${rsni:-$DEFAULT_SNI}" nsni ncrt nkeyf nhost ninsec ncmode || rc=$?
+              ((rc == 0)) || { ((rc != 2)) && pause; continue; }
+            fi
+            inb_patch "$tag" \
+              --arg sec "$nsec" --argjson ue "$nue" --arg dec "$ndec" \
+              --arg nsni "$nsni" --arg priv "$npriv" --arg sid "$nsid" \
+              --arg crt "$ncrt" --arg kf "$nkeyf" '
+              .settings.decryption = (if $ue == 1 then $dec else "none" end)
+              | .streamSettings.security = $sec
+              | (if $sec == "reality" then
+                   del(.streamSettings.tlsSettings)
+                   | (if $nsni != "" then .streamSettings.realitySettings = {show: false, target: ($nsni + ":443"), serverNames: [$nsni], privateKey: $priv, shortIds: [$sid]} else . end)
+                 elif $sec == "tls" then
+                   del(.streamSettings.realitySettings)
+                   | (if $crt != "" then .streamSettings.tlsSettings = {minVersion: "1.2", alpn: ["h2", "http/1.1"], certificates: [{certificateFile: $crt, keyFile: $kf}]} else . end)
+                 else
+                   del(.streamSettings.realitySettings, .streamSettings.tlsSettings)
+                 end)
+            ' || continue
+            meta_mut --arg t "$tag" --arg sec "$nsec" --argjson ue "$nue" --arg enc "$nenc" \
+              --arg host "$nhost" --arg cmode "$ncmode" --argjson insec "$ninsec" '
+              .inbounds[$t] = (
+                ((.inbounds[$t] // {})
+                 | (if $ue == 1 then .enc = $enc else del(.enc) end)
+                 | (if $sec == "tls" then
+                      (if $cmode != "" then . + {cert_mode: $cmode, insecure: $insec} + (if $host != "" then {host: $host} else del(.host) end) else . end)
+                    else del(.cert_mode, .insecure, .host) end))
+              )
+              | if (.inbounds[$t] | length) == 0 then del(.inbounds[$t]) else . end
+            ' && { dirty=1; toast_fn=note; toast_msg="安全模式已切换为 $(vless_sec_label "$nsec" "$( ((nue)) && echo "$ndec" || echo none )")"; }
+            ;;
+          vlessenc)
+            local ndec="" nenc="" rc=0
+            pick_vless_enc "$sec" ndec nenc || rc=$?
+            ((rc == 0)) || { ((rc != 2)) && pause; continue; }
+            inb_patch "$tag" --arg dec "$ndec" '.settings.decryption = $dec' \
+              && meta_mut --arg t "$tag" --arg enc "$nenc" '.inbounds[$t].enc = $enc' \
+              && { dirty=1; toast_fn=note; toast_msg="已重新生成 VLESS Encryption 密钥"; }
+            ;;
+          sni)
+            local nsni=""
+            ask_sni "新 Reality 伪装域名（0 取消）" nsni "$rsni" "reject_same" || continue
+            check_reality_sni "$nsni"
+            inb_patch "$tag" --arg s "$nsni" '.streamSettings.realitySettings.target = ($s + ":443") | .streamSettings.realitySettings.serverNames = [$s]' \
+              && { dirty=1; toast_fn=note; toast_msg="Reality SNI 已更新为 $nsni"; }
+            ;;
+          sid)
+            ask_valid "新 ShortID（输入 r 随机，偶数十六进制 2-16 位，0 取消）" "$sid" valid_sid "ShortID 格式无效" "reject_same rand=xr_sid trim" || continue
+            inb_patch "$tag" --arg s "$REPLY" '.streamSettings.realitySettings.shortIds = [$s]' \
+              && { dirty=1; toast_fn=note; toast_msg="ShortID 已更新"; }
+            ;;
+          reality)
+            local npriv="" npub="" nsid=""
+            xr_x25519_gen npriv npub || { pause; continue; }
+            nsid=$(xr_sid)
+            inb_patch "$tag" --arg p "$npriv" --arg s "$nsid" '.streamSettings.realitySettings.privateKey = $p | .streamSettings.realitySettings.shortIds = [$s]' \
+              && { dirty=1; toast_fn=note; toast_msg="已重新生成 Reality 密钥对与 ShortID"; }
+            ;;
+          cert)
+            local nsni="" ncrt="" nkf="" nhost="" ninsec=0 ncmode="" rc=0
+            cert_pick 1 "$(_tls_sni_of "$tag" || echo "$DEFAULT_SNI")" nsni ncrt nkf nhost ninsec ncmode || rc=$?
+            ((rc == 0)) || { ((rc != 2)) && pause; continue; }
+            inb_patch "$tag" --arg c "$ncrt" --arg k "$nkf" '.streamSettings.tlsSettings.certificates = [{certificateFile: $c, keyFile: $k}]' \
+              && meta_mut --arg t "$tag" --arg host "$nhost" --arg cm "$ncmode" --argjson insec "$ninsec" '
+                .inbounds[$t] = ((.inbounds[$t] // {}) + {cert_mode: $cm, insecure: $insec} | if $host != "" then .host = $host else del(.host) end)
+              ' && { dirty=1; toast_fn=note; toast_msg="TLS 证书已更新"; }
+            ;;
+        esac
         ;;
-      *)
-        toast_fn=err
-        toast_msg="无效按键"
-        ;;
+      *) toast_fn=err; toast_msg="无效按键" ;;
     esac
   done
   echo
-  if apply; then
-    clear_snapshot
+  if tx_commit; then
     echo
-    show_link "$IDX"
+    show_inbound_links "$tag"
   else
-    rollback "$BAK" "配置校验或启动失败，已回滚全部修改"
+    tx_rollback "配置校验或启动失败，已回滚全部修改"
   fi
   pause
 }
 
-# ───────── 删除节点 / 服务管理 / 卸载 ─────────
-menu_del() {
-  title "删除节点"
-  list_nodes || { pause; return; }
-  choose_node || return
-  node_load "$IDX"
+# ── 入站管理菜单 ──
+_pick_managed_inbound() { # $1=prompt $2=tag_var $3=kind_var [$4=include_unmanaged(0|1)]
+  local prompt=$1 inc=${4:-0} lines=() line tags=() kinds=()
+  while IFS= read -r line; do
+    [[ -n $line ]] && lines+=("$line")
+  done < <(inb_list_json)
+  for line in "${lines[@]}"; do
+    local t k
+    IFS=$'\x1f' read -r t k _ <<<"$line"
+    [[ $inc == 0 && $k == unmanaged ]] && continue
+    tags+=("$t"); kinds+=("$k")
+  done
+  local n=${#tags[@]}
+  ((n > 0)) || { err "暂无可操作的入站"; return 1; }
   echo
-  confirm "确认删除节点 ${B}$_N_TAG${N}（$(proto_name "$_N_TYPE") · 端口 $_N_PORT）？" || return
-  snapshot
-  jqw --argjson i "$IDX" 'del(.[$i])' || { rollback "$BAK" "更新节点列表失败"; pause; return; }
-  echo
-  if apply; then
-    clear_snapshot
-    ok "节点 $_N_TAG 已删除"
+  local i
+  for ((i = 0; i < n; i++)); do
+    printf "    ${C}[%s]${N}  %s  ${D}(%s)${N}\n" "$((i + 1))" "${tags[$i]}" "$(proto_label "${kinds[$i]}")"
+  done
+  if ((n <= 9)); then
+    echo
+    printf "  ${D}%s [1-%s]%s  [0/q] 返回${N}" "$prompt" "$n" "$( ((n == 1)) && echo '（回车默认 1）' )"
+    while :; do
+      prompt_key || return 1
+      case $REPLY in
+        "") continue ;;
+        0 | q | Q | ESC) return 1 ;;
+        ENTER) ((n == 1)) && { printf -v "$2" '%s' "${tags[0]}"; printf -v "$3" '%s' "${kinds[0]}"; return 0; } ;;
+        [1-9])
+          if ((REPLY <= n)); then
+            printf -v "$2" '%s' "${tags[$((REPLY - 1))]}"
+            printf -v "$3" '%s' "${kinds[$((REPLY - 1))]}"
+            return 0
+          fi
+          ;;
+      esac
+      err "请输入 1-$n"
+    done
   else
-    rollback "$BAK" "配置应用失败，已撤销删除"
+    echo
+    while :; do
+      ask_c "$prompt（1-$n，0 返回）" "" || return 1
+      if [[ $REPLY =~ ^[0-9]{1,4}$ ]] && ((10#$REPLY >= 1 && 10#$REPLY <= n)); then
+        printf -v "$2" '%s' "${tags[$((10#$REPLY - 1))]}"
+        printf -v "$3" '%s' "${kinds[$((10#$REPLY - 1))]}"
+        return 0
+      fi
+      err "编号无效"
+    done
+  fi
+}
+
+inb_add_menu() {
+  local c toast_msg="" ptype="" tag="" rc=0
+  while :; do
+    title "添加入站"
+    printf "    ${C}[1]${N}  "; pad_print "VLESS" 13; printf "${D}RAW/XHTTP × Reality / TLS / VLESS Encryption（推荐）${N}\n"
+    printf "    ${C}[2]${N}  "; pad_print "Hysteria2" 13; printf "${D}QUIC + TLS（高速抗丢包）${N}\n"
+    printf "    ${C}[3]${N}  "; pad_print "SOCKS5" 13; printf "${D}账号密码认证（支持仅本机落地）${N}\n"
+    echo
+    printf "    ${D}[0]  返回${N}\n"
+    show_toast err "$toast_msg"
+    toast_msg=""
+    prompt_key || return
+    c=$REPLY
+    case $c in
+      "" | ENTER) continue ;;
+      0 | q | Q | ESC) return ;;
+      1) ptype=vless; break ;;
+      2) ptype=hysteria2; break ;;
+      3) ptype=socks; break ;;
+      *) toast_msg="无效选项，请按 1-3" ;;
+    esac
+  done
+
+  title "添加 $(proto_label "$ptype") 入站"
+  info "直接回车采用默认值，输入 0 可随时取消"
+  tx_begin || return
+  case $ptype in
+    vless) wizard_add_vless tag || rc=$? ;;
+    hysteria2) wizard_add_hy2 tag || rc=$? ;;
+    socks) wizard_add_socks tag || rc=$? ;;
+  esac
+  if ((rc == 2)); then
+    tx_rollback ""
+    return
+  elif ((rc != 0)); then
+    tx_rollback ""
+    pause
+    return
+  fi
+  echo
+  if tx_commit; then
+    echo
+    show_inbound_links "$tag"
+  else
+    tx_rollback "配置未生效，已撤销本次添加"
   fi
   pause
 }
 
-menu_service() {
+inb_menu() {
+  local c toast_fn="" toast_msg="" lines line tag kind port l4 ucnt sum
+  while :; do
+    title "入站管理"
+    init_store
+    lines=()
+    while IFS= read -r line; do
+      [[ -n $line ]] && lines+=("$line")
+    done < <(inb_list_json)
+
+    local n=${#lines[@]}
+    if ((n == 0)); then
+      info "暂无入站，按 ${B}a${N} 立即添加"
+    else
+      printf "  "
+      pad_print "#" 4 "$D" "$N"
+      pad_print "Tag" 14 "$D" "$N"
+      pad_print "端口" 14 "$D" "$N"
+      printf "${D}%s${N}\n  %s\n" "摘要" "$RULE"
+      local i=1
+      for line in "${lines[@]}"; do
+        IFS=$'\x1f' read -r tag kind port l4 ucnt sum <<<"$line"
+        printf "  "
+        pad_print "$i" 4 "$C" "$N"
+        pad_print "$tag" 14 "$B" "$N"
+        pad_print "$port/$l4" 14
+        printf "${D}%s${N}\n" "$sum"
+        ((i++))
+      done
+    fi
+
+    echo
+    printf "  %s\n" "$RULE"
+    if ((n > 0 && n <= 9)); then
+      printf "  ${D}操作：${N}${C}[1-%s]${N} ${D}链接  ${C}[a]${N} 添加  ${C}[e]${N} 编辑/用户  ${C}[d]${N} 删除  ${D}[0] 返回${N}\n" "$n"
+    elif ((n > 9)); then
+      printf "  ${D}操作：${N}${C}[l]${N} ${D}链接  ${C}[a]${N} 添加  ${C}[e]${N} 编辑/用户  ${C}[d]${N} 删除  ${D}[0] 返回${N}\n"
+    else
+      printf "  ${D}操作：${N}${C}[a]${N} ${D}添加入站  ${D}[0] 返回主菜单${N}\n"
+    fi
+    show_toast "$toast_fn" "$toast_msg"
+    toast_fn=""; toast_msg=""
+    prompt_key || return
+    c=$REPLY
+    case $c in
+      "" | ENTER) continue ;;
+      0 | q | Q | ESC) return ;;
+      a | A) inb_add_menu ;;
+      e | E)
+        ((n > 0)) || { toast_fn=err; toast_msg="暂无可编辑的入站"; continue; }
+        local etag="" ekind=""
+        _pick_managed_inbound "选择要编辑的入站" etag ekind || continue
+        inb_edit "$etag"
+        ;;
+      d | D)
+        ((n > 0)) || { toast_fn=err; toast_msg="暂无可删除的入站"; continue; }
+        local dtag="" dkind=""
+        _pick_managed_inbound "选择要删除的入站" dtag dkind || continue
+        echo
+        confirm "确认删除入站 ${B}$dtag${N}（含关联分流规则）？" || continue
+        tx_begin || continue
+        inb_delete "$dtag" || { tx_rollback "删除失败"; pause; continue; }
+        echo
+        tx_commit && { toast_fn=ok; toast_msg="入站 $dtag 已删除"; } || { tx_rollback "配置应用失败，已撤销删除"; pause; }
+        ;;
+      l | L)
+        ((n > 0)) || { toast_fn=err; toast_msg="暂无入站"; continue; }
+        local ltag="" lkind=""
+        _pick_managed_inbound "选择要查看链接的入站" ltag lkind 0 || continue
+        title "分享链接 · $ltag"
+        show_inbound_links "$ltag"
+        pause
+        ;;
+      [1-9])
+        if ((n > 0 && n <= 9 && c <= n)); then
+          IFS=$'\x1f' read -r tag kind _ <<<"${lines[$((c - 1))]}"
+          if [[ $kind == unmanaged ]]; then
+            toast_fn=warn; toast_msg="$tag 为只读外部配置，无法生成分享链接"
+          else
+            title "分享链接 · $tag"
+            show_inbound_links "$tag"
+            pause
+          fi
+        else
+          toast_fn=err; toast_msg="编号无效"
+        fi
+        ;;
+      *) toast_fn=err; toast_msg="无效按键" ;;
+    esac
+  done
+}
+
+# ───────── 9. 出站与路由编排 ─────────
+out_menu() {
+  local c toast_fn="" toast_msg="" cf
+  while :; do
+    title "出站管理"
+    cf=$(active_conf)
+    local lines=() line
+    while IFS= read -r line; do
+      [[ -n $line ]] && lines+=("$line")
+    done < <(jq -r '
+      (.outbounds // []) | to_entries[] |
+      .value as $o |
+      [
+        (.key + 1 | tostring),
+        ($o.tag // "(untagged)"),
+        ($o.protocol // "?"),
+        (if $o.protocol == "freedom" then
+           "策略: " + ($o.streamSettings.sockopt.domainStrategy // "AsIs")
+         elif $o.protocol == "blackhole" then "丢弃流量"
+         elif $o.protocol == "socks" then
+           ($o.settings.address // $o.settings.servers[0].address // "?") + ":" + (($o.settings.port // $o.settings.servers[0].port // 0) | tostring)
+         elif $o.protocol == "vless" then
+           ($o.settings.address // "?") + ":" + (($o.settings.port // 0) | tostring) + " · " + ($o.streamSettings.security // "none")
+         elif $o.protocol == "hysteria" then
+           ($o.settings.address // "?") + ":" + (($o.settings.port // 0) | tostring) + " · QUIC"
+         else "自定义出站" end)
+      ] | join("\u001f")
+    ' "$cf")
+    local i t p s
+    for line in "${lines[@]}"; do
+      IFS=$'\x1f' read -r i t p s <<<"$line"
+      printf "  "
+      pad_print "$i" 4 "$C" "$N"
+      pad_print "$t" 15 "$B" "$N"
+      pad_print "$p" 11
+      printf "${D}%s${N}\n" "$s"
+    done
+    echo
+    printf "  %s\n" "$RULE"
+    printf "    ${C}[1]${N}  调整 direct 直连 IP 策略   ${C}[3]${N}  删除自定义出站\n"
+    printf "    ${C}[2]${N}  添加代理落地出站          ${D}[0]  返回${N}\n"
+    show_toast "$toast_fn" "$toast_msg"
+    toast_fn=""; toast_msg=""
+    prompt_key || return
+    c=$REPLY
+    case $c in
+      "" | ENTER) continue ;;
+      0 | q | Q | ESC) return ;;
+      1)
+        echo
+        printf "    ${D}direct (freedom) 出站 IP 解析偏好：${N}\n"
+        printf "    ${C}[1]${N}  AsIs       ${D}默认，交由系统解析${N}\n"
+        printf "    ${C}[2]${N}  UseIPv4v6  ${D}优先 IPv4，回退 IPv6${N}\n"
+        printf "    ${C}[3]${N}  UseIPv6v4  ${D}优先 IPv6，回退 IPv4${N}\n"
+        printf "    ${C}[4]${N}  UseIPv4    ${D}仅解析 IPv4${N}\n"
+        printf "    ${C}[5]${N}  UseIPv6    ${D}仅解析 IPv6${N}\n"
+        printf "    ${D}[0]  取消${N}\n"
+        local ds=""
+        while :; do
+          prompt_key || break
+          case $REPLY in
+            "") continue ;;
+            0 | q | Q | ESC) break ;;
+            1) ds=AsIs; break ;;
+            2) ds=UseIPv4v6; break ;;
+            3) ds=UseIPv6v4; break ;;
+            4) ds=UseIPv4; break ;;
+            5) ds=UseIPv6; break ;;
+            *) err "无效选项" ;;
+          esac
+        done
+        [[ -n $ds ]] || continue
+        tx_begin || continue
+        cfg_mut --arg ds "$ds" '
+          .outbounds = [(.outbounds // [])[] |
+            if .tag == "direct" then
+              if $ds == "AsIs" then
+                del(.streamSettings.sockopt.domainStrategy)
+                | if (.streamSettings.sockopt? | length) == 0 then del(.streamSettings.sockopt) else . end
+                | if (.streamSettings? | length) == 0 then del(.streamSettings) else . end
+              else .streamSettings.sockopt.domainStrategy = $ds end
+            else . end]
+        ' && tx_commit && { toast_fn=ok; toast_msg="direct 策略已更新为 $ds"; } || { tx_rollback "更新失败"; pause; }
+        ;;
+      2)
+        echo
+        printf "    ${D}选择落地代理出站协议：${N}\n"
+        printf "    ${C}[1]${N}  SOCKS5（如本地 WARP / 隧道）\n"
+        printf "    ${C}[2]${N}  VLESS (RAW/XHTTP × Reality/TLS/VEnc)\n"
+        printf "    ${C}[3]${N}  Hysteria2\n"
+        printf "    ${D}[0]  取消${N}\n"
+        local op=""
+        while :; do
+          prompt_key || break
+          case $REPLY in
+            "") continue ;;
+            0 | q | Q | ESC) break ;;
+            1) op=socks; break ;;
+            2) op=vless; break ;;
+            3) op=hysteria2; break ;;
+            *) err "无效选项" ;;
+          esac
+        done
+        [[ -n $op ]] || continue
+        local otag="" oaddr="" oport="" oobj=""
+        ask_valid "出站 Tag（唯一标识，如 warp）" "out-${op}" valid_tag "Tag 须为字母数字及 ._- 组合" "trim" || continue
+        otag=$REPLY
+        if jq -e --arg t "$otag" 'any((.outbounds // [])[]; .tag == $t)' "$cf" >/dev/null 2>&1; then
+          toast_fn=err; toast_msg="Tag $otag 已存在"
+          continue
+        fi
+        ask_valid "服务器地址 (IP 或域名)" "127.0.0.1" valid_host_or_ip "地址格式无效" "trim" || continue
+        oaddr=$REPLY
+        ask_valid "端口" "40000" valid_port "端口无效" "trim" || continue
+        oport=$((10#$REPLY))
+        if [[ $op == socks ]]; then
+          local ou="" opw=""
+          ask_c "用户名（无认证请留空）" "" || continue
+          ou=$(trim_ws "$REPLY")
+          [[ -n $ou ]] && { ask_cred "密码" "" opw || continue; }
+          oobj=$(jq -n --arg t "$otag" --arg a "$oaddr" --argjson p "$oport" --arg u "$ou" --arg pw "$opw" '
+            {protocol: "socks", tag: $t, settings: ({address: $a, port: $p} + (if $u != "" then {user: $u, pass: $pw} else {} end))}
+          ')
+        elif [[ $op == hysteria2 ]]; then
+          local opw="" osni="" opcs=""
+          ask_cred "连接密码 (auth)" "" opw || continue
+          ask_sni "TLS SNI" osni "$oaddr" || continue
+          ask_valid "自签证书 SHA256 指纹（可选，正式证书请留空）" "" valid_sha256 "须为 64 位十六进制 SHA256" "empty_ok trim" || continue
+          opcs=${REPLY,,}
+          oobj=$(jq -n --arg t "$otag" --arg a "$oaddr" --argjson p "$oport" --arg pw "$opw" --arg sni "$osni" --arg pcs "$opcs" '
+            {
+              protocol: "hysteria", tag: $t,
+              settings: {version: 2, address: $a, port: $p},
+              streamSettings: {
+                method: "hysteria", security: "tls",
+                tlsSettings: ({serverName: $sni, alpn: ["h3"]} + (if $pcs != "" then {pinnedPeerCertSha256: $pcs} else {} end)),
+                hysteriaSettings: {version: 2, auth: $pw}
+              }
+            }
+          ')
+        else
+          local oid="" oenc="none" otr="" osec="" osni="" opbk="" osid="" opcs="" opath="" ohost=""
+          ask_valid "用户 UUID" "" valid_uuid "UUID 格式无效" "trim" || continue
+          oid=$REPLY
+          ask_c "VLESS Encryption（非 vlessenc 请直接回车留空）" "" || continue
+          [[ -n $(trim_ws "$REPLY") ]] && oenc=$(trim_ws "$REPLY")
+          pick_vless_tr "raw" otr || continue
+          printf "    ${D}传输安全：${N}\n    ${C}[1]${N}  Reality   ${C}[2]${N}  TLS   ${C}[3]${N}  none (仅限 VLESS Enc)\n"
+          while :; do
+            prompt_key || break
+            case $REPLY in
+              "") continue ;;
+              0 | q | Q | ESC) osec=""; break ;;
+              1) osec=reality; break ;;
+              2) osec=tls; break ;;
+              3) osec=none; break ;;
+            esac
+          done
+          [[ -n $osec ]] || continue
+          if [[ $osec == reality ]]; then
+            ask_sni "SNI" osni "$DEFAULT_SNI" || continue
+            ask_cred "PublicKey (pbk)" "" opbk || continue
+            ask_valid "ShortID (sid，可留空)" "" valid_sid "ShortID 须为偶数十六进制" "empty_ok trim" || continue
+            osid=$REPLY
+          elif [[ $osec == tls ]]; then
+            ask_sni "SNI" osni "$oaddr" || continue
+            ask_valid "自签证书 SHA256 指纹（可选，正式证书请留空）" "" valid_sha256 "须为 64 位十六进制 SHA256" "empty_ok trim" || continue
+            opcs=${REPLY,,}
+          fi
+          if [[ $otr == xhttp ]]; then
+            ask_path "XHTTP 路径" "/" opath || continue
+            ask_valid "XHTTP Host（留空不限）" "" valid_sni "Host 无效" "empty_ok trim" || continue
+            ohost=$REPLY
+          fi
+          oobj=$(jq -n --arg t "$otag" --arg a "$oaddr" --argjson p "$oport" --arg id "$oid" --arg enc "$oenc" \
+            --arg tr "$otr" --arg sec "$osec" --arg sni "$osni" --arg pbk "$opbk" --arg sid "$osid" \
+            --arg pcs "$opcs" --arg path "$opath" --arg host "$ohost" '
+            {
+              protocol: "vless", tag: $t,
+              settings: ({address: $a, port: $p, id: $id, encryption: $enc} + (if $tr != "xhttp" then {flow: "xtls-rprx-vision"} else {} end)),
+              streamSettings: (
+                {method: $tr, security: $sec}
+                + (if $sec == "reality" then {
+                    realitySettings: {serverName: $sni, fingerprint: "chrome", publicKey: $pbk, shortId: $sid}
+                  } elif $sec == "tls" then {
+                    tlsSettings: ({serverName: $sni, fingerprint: "chrome"} + (if $pcs != "" then {pinnedPeerCertSha256: $pcs} else {} end))
+                  } else {} end)
+                + (if $tr == "xhttp" then {
+                    xhttpSettings: ({path: $path, mode: "auto"} + (if $host != "" then {host: $host} else {} end))
+                  } else {} end)
+              )
+            }
+          ')
+        fi
+        tx_begin || continue
+        cfg_mut --argjson o "$oobj" '.outbounds = ((.outbounds // []) + [$o])' \
+          && tx_commit && { toast_fn=ok; toast_msg="已添加出站 $otag"; } || { tx_rollback "添加出站失败"; pause; }
+        ;;
+      3)
+        ask_c "输入要删除的出站序号 [1-${#lines[@]}]（0 取消）" "" || continue
+        [[ $REPLY =~ ^[0-9]+$ ]] && ((10#$REPLY >= 1 && 10#$REPLY <= ${#lines[@]})) || { toast_fn=err; toast_msg="序号无效"; continue; }
+        local dtag
+        IFS=$'\x1f' read -r _ dtag _ <<<"${lines[$((10#$REPLY - 1))]}"
+        if [[ $dtag == direct || $dtag == block ]]; then
+          toast_fn=err; toast_msg="内置出站 $dtag 不可删除"
+          continue
+        fi
+        if jq -e --arg t "$dtag" 'any((.routing.rules // [])[]; .outboundTag == $t)' "$cf" >/dev/null 2>&1; then
+          toast_fn=err; toast_msg="出站 $dtag 仍被路由规则引用，请先删除对应规则"
+          continue
+        fi
+        tx_begin || continue
+        cfg_mut --arg t "$dtag" '.outbounds = [(.outbounds // [])[] | select(.tag != $t)]' \
+          && tx_commit && { toast_fn=ok; toast_msg="已删除出站 $dtag"; } || { tx_rollback "删除失败"; pause; }
+        ;;
+      *) toast_fn=err; toast_msg="无效按键" ;;
+    esac
+  done
+}
+
+route_menu() {
+  local c toast_fn="" toast_msg="" cf
+  while :; do
+    title "路由规则管理"
+    cf=$(active_conf)
+    local rds
+    rds=$(jq -r '.routing.domainStrategy // "AsIs"' "$cf")
+    ui_kv "域名策略" "$rds"
+    echo
+    local lines=() line
+    while IFS= read -r line; do
+      [[ -n $line ]] && lines+=("$line")
+    done < <(jq -r '
+      (.routing.rules // []) | to_entries[] |
+      .value as $r |
+      (if (($r.domain // []) == ["domain:localhost"]) or ((($r.ip // []) | index("127.0.0.0/8")) != null) then "[系统] " else "" end) as $sys |
+      [
+        (.key + 1 | tostring),
+        ($r.outboundTag // "?"),
+        ($sys + (
+          [
+            (if ($r.inboundTag // []) | length > 0 then "入站:" + (($r.inboundTag) | join(",")) else empty end),
+            (if ($r.domain // []) | length > 0 then "域名:" + (($r.domain) | join(",")) else empty end),
+            (if ($r.ip // []) | length > 0 then "IP:" + ((($r.ip) | length | tostring) + " 条") else empty end)
+          ] | join(" · ")
+        ))
+      ] | join("\u001f")
+    ' "$cf")
+    local idx ot desc
+    for line in "${lines[@]}"; do
+      IFS=$'\x1f' read -r idx ot desc <<<"$line"
+      printf "  "
+      pad_print "$idx" 4 "$C" "$N"
+      pad_print "-> $ot" 16 "$B" "$N"
+      printf "${D}%s${N}\n" "$desc"
+    done
+    echo
+    printf "  %s\n" "$RULE"
+    printf "    ${C}[1]${N}  切换路由 domainStrategy   ${C}[3]${N}  删除自定义规则\n"
+    printf "    ${C}[2]${N}  新增分流规则              ${D}[0]  返回${N}\n"
+    show_toast "$toast_fn" "$toast_msg"
+    toast_fn=""; toast_msg=""
+    prompt_key || return
+    c=$REPLY
+    case $c in
+      "" | ENTER) continue ;;
+      0 | q | Q | ESC) return ;;
+      1)
+        echo
+        printf "    ${C}[1]${N}  IPIfNonMatch  ${D}推荐，域名未命中时再解析 IP 匹配${N}\n"
+        printf "    ${C}[2]${N}  AsIs          ${D}仅按原始目标匹配${N}\n"
+        printf "    ${C}[3]${N}  IPOnDemand    ${D}遇到 IP 规则立即解析域名${N}\n"
+        printf "    ${D}[0]  取消${N}\n"
+        local nds=""
+        while :; do
+          prompt_key || break
+          case $REPLY in
+            "") continue ;;
+            0 | q | Q | ESC) break ;;
+            1) nds=IPIfNonMatch; break ;;
+            2) nds=AsIs; break ;;
+            3) nds=IPOnDemand; break ;;
+          esac
+        done
+        [[ -n $nds ]] || continue
+        tx_begin || continue
+        cfg_mut --arg ds "$nds" '.routing.domainStrategy = $ds' \
+          && tx_commit && { toast_fn=ok; toast_msg="路由策略已切换为 $nds"; } || { tx_rollback "更新失败"; pause; }
+        ;;
+      2)
+        local otags=() ot=""
+        mapfile -t otags < <(jq -r '(.outbounds // [])[] | .tag // empty' "$cf")
+        echo
+        printf "    ${D}目标出站 Tag：${N}\n"
+        local oi
+        for ((oi = 0; oi < ${#otags[@]}; oi++)); do
+          printf "    ${C}[%s]${N}  %s\n" "$((oi + 1))" "${otags[$oi]}"
+        done
+        ask_c "选择目标出站编号 [1-${#otags[@]}]（0 取消）" "1" || continue
+        [[ $REPLY =~ ^[0-9]+$ ]] && ((10#$REPLY >= 1 && 10#$REPLY <= ${#otags[@]})) || { toast_fn=err; toast_msg="编号无效"; continue; }
+        ot=${otags[$((10#$REPLY - 1))]}
+
+        echo
+        printf "    ${D}匹配条件类型：${N}\n"
+        printf "    ${C}[1]${N}  按入站 Tag 分流（如将某端口整体转发到落地出站）\n"
+        printf "    ${C}[2]${N}  按域名匹配（逗号分隔，如 domain:google.com,full:ip.sb）\n"
+        printf "    ${C}[3]${N}  按 IP / CIDR 匹配（逗号分隔，如 1.1.1.1,8.8.8.0/24）\n"
+        printf "    ${D}[0]  取消${N}\n"
+        local rtype="" robj=""
+        while :; do
+          prompt_key || break
+          case $REPLY in
+            "") continue ;;
+            0 | q | Q | ESC) break ;;
+            1) rtype=inb; break ;;
+            2) rtype=dom; break ;;
+            3) rtype=ip; break ;;
+          esac
+        done
+        [[ -n $rtype ]] || continue
+        if [[ $rtype == inb ]]; then
+          local itag="" ikind=""
+          _pick_managed_inbound "选择要绑定该出口的入站" itag ikind 1 || continue
+          # 若存在 -v6 配对入站，一并绑定
+          local has_v6=0
+          jq -e --arg t "${itag}-v6" 'any((.inbounds // [])[]; .tag == $t)' "$cf" >/dev/null 2>&1 && has_v6=1
+          robj=$(jq -n --arg ot "$ot" --arg it "$itag" --argjson v6 "$has_v6" '
+            {type: "field", inboundTag: (if $v6 == 1 then [$it, ($it + "-v6")] else [$it] end), outboundTag: $ot}
+          ')
+        elif [[ $rtype == dom ]]; then
+          ask_valid "域名列表（逗号分隔）" "" valid_domain_rule "域名规则不能为空或含空白" "trim" || continue
+          robj=$(jq -n --arg ot "$ot" --arg csv "$REPLY" '{type: "field", domain: ($csv | split(",") | map(select(length > 0))), outboundTag: $ot}')
+        else
+          ask_valid "IP/CIDR 列表（逗号分隔）" "" valid_ip_rule "IP 规则不能为空或含空白" "trim" || continue
+          robj=$(jq -n --arg ot "$ot" --arg csv "$REPLY" '{type: "field", ip: ($csv | split(",") | map(select(length > 0))), outboundTag: $ot}')
+        fi
+        tx_begin || continue
+        cfg_mut --argjson r "$robj" '.routing.rules = ((.routing.rules // []) + [$r])' \
+          && tx_commit && { toast_fn=ok; toast_msg="已新增路由规则 -> $ot"; } || { tx_rollback "添加规则失败"; pause; }
+        ;;
+      3)
+        ask_c "输入要删除的规则编号 [1-${#lines[@]}]（0 取消）" "" || continue
+        [[ $REPLY =~ ^[0-9]+$ ]] && ((10#$REPLY >= 1 && 10#$REPLY <= ${#lines[@]})) || { toast_fn=err; toast_msg="编号无效"; continue; }
+        local ridx=$((10#$REPLY - 1)) rdesc
+        IFS=$'\x1f' read -r _ _ rdesc <<<"${lines[$ridx]}"
+        if [[ $rdesc == "[系统] "* ]]; then
+          confirm "该规则为系统防环回/防内网安全规则，确认仍要删除？" || continue
+        fi
+        tx_begin || continue
+        cfg_mut --argjson i "$ridx" 'del(.routing.rules[$i])' \
+          && tx_commit && { toast_fn=ok; toast_msg="已删除规则 #$((ridx + 1))"; } || { tx_rollback "删除规则失败"; pause; }
+        ;;
+      *) toast_fn=err; toast_msg="无效按键" ;;
+    esac
+  done
+}
+
+outbound_routing_menu() {
+  local c toast_msg=""
+  while :; do
+    title "出站与路由"
+    printf "    ${C}[1]${N}  出站管理   ${D}direct 优先栈、添加 SOCKS5 / VLESS / Hy2 落地代理${N}\n"
+    printf "    ${C}[2]${N}  路由管理   ${D}按入站 Tag / 域名 / IP 分流与策略切换${N}\n"
+    echo
+    printf "    ${D}[0]  返回主菜单${N}\n"
+    show_toast err "$toast_msg"
+    toast_msg=""
+    prompt_key || return
+    c=$REPLY
+    case $c in
+      "" | ENTER) continue ;;
+      0 | q | Q | ESC) return ;;
+      1) out_menu ;;
+      2) route_menu ;;
+      *) toast_msg="无效按键" ;;
+    esac
+  done
+}
+
+# ───────── 10. 服务管理、卸载与主界面 ─────────
+service_menu() {
   local c st auto toast_fn="" toast_msg=""
   while :; do
     title "服务管理"
@@ -1900,15 +2683,14 @@ menu_service() {
     ui_kv "运行状态" "$st"
     ui_kv "开机自启" "$auto"
     ui_kv "监听模式" "$(_listen_label)"
-    ui_kv "节点配置" "$NODES（$(node_count) 个节点）"
+    ui_kv "主配置源" "$CONF（$(inb_total_count) 个入站）"
     echo
-    printf "    ${C}[1]${N}  "; pad_print "启动 / 重启服务" 20; printf "${C}[3]${N}  切换开机自启\n"
+    printf "    ${C}[1]${N}  "; pad_print "启动 / 重载配置" 20; printf "${C}[3]${N}  切换开机自启\n"
     printf "    ${C}[2]${N}  "; pad_print "停止服务" 20; printf "${C}[4]${N}  查看运行日志\n"
     echo
     printf "    ${D}[0]  返回主菜单${N}\n"
     show_toast "$toast_fn" "$toast_msg"
-    toast_fn=""
-    toast_msg=""
+    toast_fn=""; toast_msg=""
     prompt_key || return
     c=$REPLY
     case $c in
@@ -1916,36 +2698,25 @@ menu_service() {
       0 | q | Q | ESC) return ;;
       1)
         echo
-        if apply; then
-          if (($(node_count) == 0)); then
-            toast_fn=note
-            toast_msg="当前无可用节点，服务保持停止"
-          else
-            toast_fn=ok
-            toast_msg="服务已重新加载并运行正常"
-          fi
+        if apply_live; then
+          (($(inb_total_count) == 0)) && { toast_fn=note; toast_msg="暂无活跃入站，服务保持停止"; } \
+            || { toast_fn=ok; toast_msg="服务已重新加载并运行正常"; }
         else
           pause
         fi
         ;;
       2)
-        if svc_ctl stop; then
-          toast_fn=ok
-          toast_msg="服务已停止"
-        else
-          toast_fn=err
-          toast_msg="停止服务失败，请查看运行日志"
-        fi
+        svc_ctl stop && { toast_fn=ok; toast_msg="服务已停止"; } || { toast_fn=err; toast_msg="停止服务失败"; }
         ;;
       3)
         if svc_ctl is-enabled; then
-          svc_ctl disable && { toast_fn=ok; toast_msg="已关闭开机自启"; } || { toast_fn=err; toast_msg="关闭开机自启失败"; }
+          svc_ctl disable && { toast_fn=ok; toast_msg="已关闭开机自启"; } || { toast_fn=err; toast_msg="操作失败"; }
         else
-          svc_ctl enable && { toast_fn=ok; toast_msg="已开启开机自启"; } || { toast_fn=err; toast_msg="开启开机自启失败"; }
+          svc_ctl enable && { toast_fn=ok; toast_msg="已开启开机自启"; } || { toast_fn=err; toast_msg="操作失败"; }
         fi
         ;;
       4) title "运行日志"; svc_logs; pause ;;
-      *) toast_fn=err; toast_msg="无效选项，请按 1-4" ;;
+      *) toast_fn=err; toast_msg="无效选项" ;;
     esac
   done
 }
@@ -1953,14 +2724,14 @@ menu_service() {
 uninstall() {
   title "${R}彻底卸载${N}"
   local n svc_file="/etc/init.d/xray"
-  n=$(node_count)
+  n=$(inb_total_count "$CONF")
   [[ $OS == debian ]] && svc_file="/etc/systemd/system/xray.service"
   warn "此操作将彻底清除 Xray-core 及其全部数据，且不可恢复"
-  ((n > 0)) && warn "当前仍有 $n 个节点配置，卸载后将一并删除"
+  ((n > 0)) && warn "当前仍有 $n 个入站配置，卸载后将一并删除"
   echo
   ui_kv "内核文件" "$XR_BIN"
   ui_kv "快捷命令" "/usr/local/bin/xr"
-  ui_kv "配置目录" "$XR_DIR（含节点与证书）"
+  ui_kv "配置目录" "$XR_DIR（含 config.json / meta.json / 证书）"
   ui_kv "服务文件" "$svc_file"
   [[ $OS == alpine ]] && ui_kv "运行日志" "$XR_LOG"
   echo
@@ -1980,29 +2751,28 @@ uninstall() {
   exit 0
 }
 
-# ───────── 主界面 ─────────
 header() {
   ui_refresh
   clr
   local fill
   if xr_installed; then
-    local st="${D}○ 已停止${N}" v auto="关闭" lmode="双栈"
+    local st="${D}○ 已停止${N}" v auto="关闭" lmode="双栈" inb_n=0
     svc_ctl is-active && st="${G}● 运行中${N}"
     svc_ctl is-enabled && auto="开启"
     case $(_listen_mode) in
       v4) lmode="仅 IPv4" ;;
       dual_split) lmode="分栈" ;;
     esac
-    v=$(xr_version)
-    v=${v:-?}
+    v=$(xr_version); v=${v:-?}
+    [[ -f $CONF ]] && inb_n=$(jq '[(.inbounds // [])[] | select((.tag // "") | endswith("-v6") | not)] | length' "$CONF" 2>/dev/null || echo 0)
     fill=$((UI_W - 26 - ${#v}))
     ((fill < 2)) && fill=2
     printf "${C}╭─${N} ${B}Xray-core${N}  %s  ${D}v%s${N} ${C}%s${N}\n" "$st" "$v" "$(_repeat_ch '─' "$fill")"
-    printf "${C}│${N}  ${D}节点 %s 个 · 自启 %s · %s · %s${N}\n" "$(node_count)" "$auto" "$lmode" "$(os_label)"
+    printf "${C}│${N}  ${D}入站 %s · 自启 %s · %s · %s${N}\n" "$inb_n" "$auto" "$lmode" "$(os_label)"
     printf "${C}╰%s${N}\n" "$(_repeat_ch '─' $((UI_W - 1)))"
     if [[ $v =~ ^([0-9]+) ]] && ((BASH_REMATCH[1] < 26)); then
       echo
-      warn "当前内核 v$v 低于 v26，请按 [8] 更新内核以兼容最新配置"
+      warn "当前内核 v$v 低于 v26，请按 [5] 更新内核"
     fi
   else
     fill=$((UI_W - 21))
@@ -2014,58 +2784,57 @@ header() {
   echo
 }
 
+title() {
+  header
+  printf "  ${C}▸${N} ${B}%s${N}\n\n" "$1"
+}
+
 main_menu() {
   local c toast_msg="" urc xr_bak=""
   while :; do
     header
     printf "  "
-    pad_print "节点管理" 26 "$D" "$N"
+    pad_print "核心编排" 26 "$D" "$N"
     printf "${D}%s${N}\n" "系统维护"
-    printf "    ${C}[1]${N}  "; pad_print "查看节点" 21; printf "${C}[6]${N}  服务管理\n"
-    printf "    ${C}[2]${N}  "; pad_print "添加节点" 21; printf "${C}[7]${N}  运行日志\n"
-    printf "    ${C}[3]${N}  "; pad_print "编辑节点" 21; printf "${C}[8]${N}  更新内核\n"
-    printf "    ${C}[4]${N}  "; pad_print "删除节点" 21; printf "${R}[9]${N}  彻底卸载\n"
-    printf "    ${C}[5]${N}  "; pad_print "分享链接" 21; printf "${D}[0]  退出面板${N}\n"
+    printf "    ${C}[1]${N}  "; pad_print "入站管理" 21; printf "${C}[4]${N}  服务管理\n"
+    printf "    ${C}[2]${N}  "; pad_print "出站与路由" 21; printf "${C}[5]${N}  更新内核\n"
+    printf "    ${C}[3]${N}  "; pad_print "证书中心" 21; printf "${R}[6]${N}  彻底卸载\n"
+    echo
+    printf "    ${D}[0]  退出面板${N}\n"
     echo
     printf "  %s\n" "$RULE"
-    printf "  ${D}单键直达 · 按 [0/q/Esc] 退出${N}\n"
+    printf "  ${D}单键直达 · SSOT: config.json · 按 [0/q/Esc] 退出${N}\n"
     show_toast err "$toast_msg"
     toast_msg=""
     prompt_key || exit 0
     c=$REPLY
     case $c in
       "" | ENTER) continue ;;
-      1) menu_nodes ;;
-      2) menu_add ;;
-      3) menu_edit ;;
-      4) menu_del ;;
-      5) menu_links ;;
-      6) menu_service ;;
-      7) title "运行日志"; svc_logs; pause ;;
-      8)
+      1) inb_menu ;;
+      2) outbound_routing_menu ;;
+      3) cert_menu ;;
+      4) service_menu ;;
+      5)
         title "更新内核"
-        urc=0
-        xr_bak=""
+        urc=0; xr_bak=""
         xr_installed && { xr_bak="$RUN_TMP/xray.bak"; cp -a "$XR_BIN" "$xr_bak" 2>/dev/null || xr_bak=""; }
         install_xray || urc=$?
         if ((urc == 0)); then
           echo
-          if ! apply && [[ -n $xr_bak && -f $xr_bak ]]; then
+          if ! apply_live && [[ -n $xr_bak && -f $xr_bak ]]; then
             warn "新内核应用配置失败，正在回滚至旧版本内核…"
-            install -m755 "$xr_bak" "$XR_BIN" 2>/dev/null && apply || err "回滚旧内核失败，请手动检查"
+            install -m755 "$xr_bak" "$XR_BIN" 2>/dev/null && apply_live || err "回滚旧内核失败"
           fi
-          rm -f "$xr_bak"
-          pause
+          rm -f "$xr_bak"; pause
         elif ((urc == 1)); then
-          rm -f "$xr_bak"
-          pause
+          rm -f "$xr_bak"; pause
         else
           rm -f "$xr_bak"
         fi
         ;;
-      9) uninstall ;;
+      6) uninstall ;;
       0 | q | Q | ESC) clr; exit 0 ;;
-      *) toast_msg="无效按键，请按 0-9" ;;
+      *) toast_msg="无效按键，请按 0-6" ;;
     esac
   done
 }
@@ -2082,7 +2851,7 @@ if ! xr_installed; then
   install_xray || exit 1
   sleep_frac 0.6
 fi
-init_dirs
+init_store
 if [[ $0 != bash && $0 != -bash && -f $0 && $(readlink -f "$0") != /usr/local/bin/xr ]] \
   && head -n 1 "$0" 2>/dev/null | grep -q '^#!'; then
   if [[ ! -x /usr/local/bin/xr ]] || ! cmp -s "$0" /usr/local/bin/xr 2>/dev/null; then
