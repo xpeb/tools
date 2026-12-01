@@ -716,14 +716,14 @@ install_xray() {
 declare -A _PUB_CACHE=()
 
 xr_x25519_gen() { # $1=priv_var $2=pub_var
-  local out priv pub
-  out=$("$XR_BIN" x25519 2>/dev/null) || { err "生成 Reality 密钥失败"; return 1; }
-  priv=$(awk -F': *' '/^Private([[:space:]]*[Kk]ey)?:[[:space:]]*/{print $2; exit}' <<<"$out" | tr -d '[:space:]')
-  pub=$(awk -F': *' '/^(Public ?[Kk]ey|Password([[:space:]]*\(PublicKey\))?):[[:space:]]*/{print $2; exit}' <<<"$out" | tr -d '[:space:]')
-  [[ -n $priv && -n $pub ]] || { err "解析 xray x25519 输出失败"; return 1; }
-  _PUB_CACHE["$priv"]=$pub
-  printf -v "$1" '%s' "$priv"
-  printf -v "$2" '%s' "$pub"
+  local _xx_out _xx_priv _xx_pub
+  _xx_out=$("$XR_BIN" x25519 2>/dev/null) || { err "生成 Reality 密钥失败"; return 1; }
+  _xx_priv=$(awk -F': *' '/^Private([[:space:]]*[Kk]ey)?:[[:space:]]*/{print $2; exit}' <<<"$_xx_out" | tr -d '[:space:]')
+  _xx_pub=$(awk -F': *' '/^(Public ?[Kk]ey|Password([[:space:]]*\(PublicKey\))?):[[:space:]]*/{print $2; exit}' <<<"$_xx_out" | tr -d '[:space:]')
+  [[ -n $_xx_priv && -n $_xx_pub ]] || { err "解析 xray x25519 输出失败"; return 1; }
+  _PUB_CACHE["$_xx_priv"]=$_xx_pub
+  printf -v "$1" '%s' "$_xx_priv"
+  printf -v "$2" '%s' "$_xx_pub"
 }
 
 xr_x25519_pub() { # $1=priv -> stdout publicKey（利用 xray x25519 -i 实时派生，零漂移）
@@ -741,12 +741,12 @@ xr_x25519_pub() { # $1=priv -> stdout publicKey（利用 xray x25519 -i 实时�
 }
 
 xr_vlessenc_gen() { # $1=pq|x25519 $2=native|xorpub|random $3=dec_var $4=enc_var
-  local auth=$1 mode=$2 out parsed dec enc
-  out=$("$XR_BIN" vlessenc 2>/dev/null) || {
+  local _xve_auth=$1 _xve_mode=$2 _xve_out _xve_parsed _xve_dec _xve_enc
+  _xve_out=$("$XR_BIN" vlessenc 2>/dev/null) || {
     err "生成 VLESS Encryption 密钥失败，请确认当前内核版本支持 vlessenc"
     return 1
   }
-  parsed=$(awk -F'"' -v target="$auth" '
+  _xve_parsed=$(awk -F'"' -v target="$_xve_auth" '
     /^Authentication:/ {
       if ($0 ~ /ML-KEM-768/ || ($0 ~ /Post-Quantum/ && $0 !~ /not Post-Quantum/)) sec="pq"
       else if ($0 ~ /X25519/) sec="x25519"
@@ -756,16 +756,16 @@ xr_vlessenc_gen() { # $1=pq|x25519 $2=native|xorpub|random $3=dec_var $4=enc_var
     sec == target && $2 == "decryption" { dec=$4 }
     sec == target && $2 == "encryption" { enc=$4 }
     END { print dec "\t" enc }
-  ' <<<"$out")
-  IFS=$'\t' read -r dec enc <<<"$parsed"
-  if [[ -z $dec || -z $enc ]]; then
+  ' <<<"$_xve_out")
+  IFS=$'\t' read -r _xve_dec _xve_enc <<<"$_xve_parsed"
+  if [[ -z $_xve_dec || -z $_xve_enc ]]; then
     err "解析 xray vlessenc 输出失败"
     return 1
   fi
-  [[ $dec =~ ^([^.]+)\.(native|xorpub|random)\.(.+)$ ]] && dec="${BASH_REMATCH[1]}.$mode.${BASH_REMATCH[3]}"
-  [[ $enc =~ ^([^.]+)\.(native|xorpub|random)\.(.+)$ ]] && enc="${BASH_REMATCH[1]}.$mode.${BASH_REMATCH[3]}"
-  printf -v "$3" '%s' "$dec"
-  printf -v "$4" '%s' "$enc"
+  [[ $_xve_dec =~ ^([^.]+)\.(native|xorpub|random)\.(.+)$ ]] && _xve_dec="${BASH_REMATCH[1]}.$_xve_mode.${BASH_REMATCH[3]}"
+  [[ $_xve_enc =~ ^([^.]+)\.(native|xorpub|random)\.(.+)$ ]] && _xve_enc="${BASH_REMATCH[1]}.$_xve_mode.${BASH_REMATCH[3]}"
+  printf -v "$3" '%s' "$_xve_dec"
+  printf -v "$4" '%s' "$_xve_enc"
 }
 
 proto_label() {
@@ -847,41 +847,41 @@ port_free() { # $1=port $2=tcp|udp|both [$3=ignore_tag]
 }
 
 ask_port() { # $1=l4(tcp|udp|both) $2=out_var [$3=cur_port [$4=ignore_tag]]
-  local l4=$1 var=$2 def=${3:-} ign=${4:-} l4_txt p
-  l4_txt=$(l4_label "$l4")
-  if [[ -z $def ]]; then
+  local _ap_l4=$1 _ap_var=$2 _ap_def=${3:-} _ap_ign=${4:-} _ap_txt _ap_p
+  _ap_txt=$(l4_label "$_ap_l4")
+  if [[ -z $_ap_def ]]; then
     while :; do
-      def=$((20000 + RANDOM % 30000))
-      port_free "$def" "$l4" && break
+      _ap_def=$((20000 + RANDOM % 30000))
+      port_free "$_ap_def" "$_ap_l4" && break
     done
   fi
   while :; do
-    ask_valid "监听端口（$l4_txt）" "$def" valid_port "端口无效，请输入 1-65535 整数" "${3:+reject_same }"trim || return $?
-    p=$((10#$REPLY))
-    if port_free "$p" "$l4" "$ign"; then
-      printf -v "$var" '%s' "$p"
+    ask_valid "监听端口（$_ap_txt）" "$_ap_def" valid_port "端口无效，请输入 1-65535 整数" "${3:+reject_same }"trim || return $?
+    _ap_p=$((10#$REPLY))
+    if port_free "$_ap_p" "$_ap_l4" "$_ap_ign"; then
+      printf -v "$_ap_var" '%s' "$_ap_p"
       return 0
     fi
-    err "端口 $p（$l4_txt）已被占用，请更换其他端口"
+    err "端口 $_ap_p（$_ap_txt）已被占用，请更换其他端口"
   done
 }
 
 ask_sni() { # $1=prompt $2=out_var [$3=default [$4=opts]]
-  local var=$2 def=${3:-$DEFAULT_SNI}
-  ask_valid "$1" "$def" valid_sni "域名 / SNI 格式无效（如 example.com）" "${4:-} trim" || return $?
-  printf -v "$var" '%s' "$REPLY"
+  local _as_var=$2 _as_def=${3:-$DEFAULT_SNI}
+  ask_valid "$1" "$_as_def" valid_sni "域名 / SNI 格式无效（如 example.com）" "${4:-} trim" || return $?
+  printf -v "$_as_var" '%s' "$REPLY"
 }
 
 ask_path() { # $1=prompt $2=default $3=out_var [$4=opts]
-  local var=$3
+  local _ath_var=$3
   ask_valid "$1" "$2" valid_path "路径须以 / 开头且不能包含空白字符" "${4:-} trim" || return $?
-  printf -v "$var" '%s' "$REPLY"
+  printf -v "$_ath_var" '%s' "$REPLY"
 }
 
 ask_cred() { # $1=prompt $2=default $3=out_var [$4=opts]
-  local var=$3
+  local _ac_var=$3
   ask_valid "$1" "$2" valid_cred "输入不能为空、纯空白或包含控制字符" "${4:-}" || return $?
-  printf -v "$var" '%s' "$REPLY"
+  printf -v "$_ac_var" '%s' "$REPLY"
 }
 
 check_reality_sni() {
@@ -898,26 +898,26 @@ cert_sha256() { # $1=crt_file -> stdout 64-hex
 }
 
 cert_self_issue() { # $1=sni $2=crt_var $3=key_var
-  local sni=$1 crt="$CERT_DIR/$1.crt" key="$CERT_DIR/$1.key" pub_c="" pub_k=""
-  if [[ -f $crt && -f $key ]]; then
-    pub_c=$(openssl x509 -noout -pubkey -in "$crt" 2>/dev/null || true)
-    pub_k=$(openssl pkey -pubout -in "$key" 2>/dev/null || true)
-    if [[ -n $pub_c && $pub_c == "$pub_k" ]] && openssl x509 -noout -checkend 86400 -in "$crt" >/dev/null 2>&1; then
-      printf -v "$2" '%s' "$crt"
-      printf -v "$3" '%s' "$key"
+  local _csi_sni=$1 _csi_crt="$CERT_DIR/$1.crt" _csi_key="$CERT_DIR/$1.key" _csi_pubc="" _csi_pubk=""
+  if [[ -f $_csi_crt && -f $_csi_key ]]; then
+    _csi_pubc=$(openssl x509 -noout -pubkey -in "$_csi_crt" 2>/dev/null || true)
+    _csi_pubk=$(openssl pkey -pubout -in "$_csi_key" 2>/dev/null || true)
+    if [[ -n $_csi_pubc && $_csi_pubc == "$_csi_pubk" ]] && openssl x509 -noout -checkend 86400 -in "$_csi_crt" >/dev/null 2>&1; then
+      printf -v "$2" '%s' "$_csi_crt"
+      printf -v "$3" '%s' "$_csi_key"
       return 0
     fi
-    rm -f "$crt" "$key"
+    rm -f "$_csi_crt" "$_csi_key"
   fi
-  local ossl=(req -x509 -nodes -newkey ec -pkeyopt ec_paramgen_curve:prime256v1
-    -keyout "$key" -out "$crt" -days 3650 -subj "/CN=$sni")
-  openssl "${ossl[@]}" -addext "subjectAltName=DNS:$sni" >/dev/null 2>&1 \
-    || openssl "${ossl[@]}" >/dev/null 2>&1 \
-    || { err "自签证书生成失败"; rm -f "$crt" "$key"; return 1; }
-  chmod 600 "$key"
-  chmod 644 "$crt"
-  printf -v "$2" '%s' "$crt"
-  printf -v "$3" '%s' "$key"
+  local _csi_ossl=(req -x509 -nodes -newkey ec -pkeyopt ec_paramgen_curve:prime256v1
+    -keyout "$_csi_key" -out "$_csi_crt" -days 3650 -subj "/CN=$_csi_sni")
+  openssl "${_csi_ossl[@]}" -addext "subjectAltName=DNS:$_csi_sni" >/dev/null 2>&1 \
+    || openssl "${_csi_ossl[@]}" >/dev/null 2>&1 \
+    || { err "自签证书生成失败"; rm -f "$_csi_crt" "$_csi_key"; return 1; }
+  chmod 600 "$_csi_key"
+  chmod 644 "$_csi_crt"
+  printf -v "$2" '%s' "$_csi_crt"
+  printf -v "$3" '%s' "$_csi_key"
 }
 
 cert_validate_pem() { # $1=crt $2=key
@@ -958,11 +958,11 @@ cert_acme_ensure() {
 }
 
 cert_acme_issue() { # $1=domain $2=crt_var $3=key_var -> returns 0|1|2
-  local domain=$1 crt="$CERT_DIR/$1.crt" key="$CERT_DIR/$1.key" rc=0 mode="" reload_cmd dns_type=""
+  local _cai_dom=$1 _cai_crt="$CERT_DIR/$1.crt" _cai_key="$CERT_DIR/$1.key" _cai_rc=0 _cai_mode="" _cai_rcmd _cai_dt=""
   cert_acme_ensure || return $?
-  reload_cmd=$(svc_reload_cmd)
+  _cai_rcmd=$(svc_reload_cmd)
   echo
-  printf "    ${D}ACME 域名验证方式（%s）：${N}\n" "$domain"
+  printf "    ${D}ACME 域名验证方式（%s）：${N}\n" "$_cai_dom"
   printf "    ${C}[1]${N}  HTTP-01 Standalone  ${D}临时监听 80 端口（无需 Web 服务）· 回车默认${N}\n"
   printf "    ${C}[2]${N}  HTTP-01 Webroot     ${D}使用已有网站根目录验证${N}\n"
   printf "    ${C}[3]${N}  DNS-01 API          ${D}通过 DNS API 验证（无需开放 80 端口）${N}\n"
@@ -972,29 +972,29 @@ cert_acme_issue() { # $1=domain $2=crt_var $3=key_var -> returns 0|1|2
     case $REPLY in
       "") continue ;;
       0 | q | Q | ESC) return 2 ;;
-      1 | ENTER) mode=standalone; break ;;
-      2) mode=webroot; break ;;
-      3) mode=dns; break ;;
+      1 | ENTER) _cai_mode=standalone; break ;;
+      2) _cai_mode=webroot; break ;;
+      3) _cai_mode=dns; break ;;
       *) err "无效选项，请按 1-3" ;;
     esac
   done
 
-  if [[ $mode == standalone ]]; then
+  if [[ $_cai_mode == standalone ]]; then
     if ss -lnt 2>/dev/null | awk 'NR>1{print $(NF-1)}' | grep -qE ':80$'; then
       err "80 端口当前已被占用，请释放 80 端口或改用 Webroot / DNS-01 模式"
       return 1
     fi
     command -v socat >/dev/null || install_pkg socat || return 1
-    info "正在通过 HTTP-01 Standalone 为 $domain 申请证书…"
-    "$ACME_BIN" --issue -d "$domain" --standalone --keylength ec-256 || rc=$?
-  elif [[ $mode == webroot ]]; then
-    local wroot=""
-    ask_path "网站根目录路径（0 取消）" "/var/www/html" wroot || return 2
-    [[ -d $wroot ]] || { err "目录不存在：$wroot"; return 1; }
-    info "正在通过 HTTP-01 Webroot 为 $domain 申请证书…"
-    "$ACME_BIN" --issue -d "$domain" -w "$wroot" --keylength ec-256 || rc=$?
+    info "正在通过 HTTP-01 Standalone 为 $_cai_dom 申请证书…"
+    "$ACME_BIN" --issue -d "$_cai_dom" --standalone --keylength ec-256 || _cai_rc=$?
+  elif [[ $_cai_mode == webroot ]]; then
+    local _cai_wr=""
+    ask_path "网站根目录路径（0 取消）" "/var/www/html" _cai_wr || return 2
+    [[ -d $_cai_wr ]] || { err "目录不存在：$_cai_wr"; return 1; }
+    info "正在通过 HTTP-01 Webroot 为 $_cai_dom 申请证书…"
+    "$ACME_BIN" --issue -d "$_cai_dom" -w "$_cai_wr" --keylength ec-256 || _cai_rc=$?
   else
-    local k1 v1 k2 v2
+    local _cai_k1 _cai_v1 _cai_k2 _cai_v2
     echo
     printf "    ${D}DNS API 提供商：${N}\n"
     printf "    ${C}[1]${N}  Cloudflare (dns_cf)  ${D}回车默认${N}\n"
@@ -1005,59 +1005,59 @@ cert_acme_issue() { # $1=domain $2=crt_var $3=key_var -> returns 0|1|2
       case $REPLY in
         "") continue ;;
         0 | q | Q | ESC) return 2 ;;
-        1 | ENTER) dns_type=dns_cf; break ;;
+        1 | ENTER) _cai_dt=dns_cf; break ;;
         2)
           ask_valid "输入 acme.sh DNS 插件名（如 dns_ali）" "" valid_cred "插件名无效" "trim" || return 2
-          dns_type=$REPLY
+          _cai_dt=$REPLY
           break
           ;;
         *) err "无效选项，请按 1 或 2" ;;
       esac
     done
-    if [[ $dns_type == dns_cf ]]; then
-      ask_cred "Cloudflare API Token (CF_Token)" "" v1 || return 2
+    if [[ $_cai_dt == dns_cf ]]; then
+      ask_cred "Cloudflare API Token (CF_Token)" "" _cai_v1 || return 2
       ask_c "Cloudflare Account ID（CF_Account_ID，可留空）" "" || return 2
-      v2=$(trim_ws "$REPLY")
-      export CF_Token="$v1"
-      [[ -n $v2 ]] && export CF_Account_ID="$v2"
+      _cai_v2=$(trim_ws "$REPLY")
+      export CF_Token="$_cai_v1"
+      [[ -n $_cai_v2 ]] && export CF_Account_ID="$_cai_v2"
     else
-      ask_cred "环境变量 1 名称（如 Ali_Key）" "" k1 || return 2
-      ask_cred "环境变量 1 值" "" v1 || return 2
+      ask_cred "环境变量 1 名称（如 Ali_Key）" "" _cai_k1 || return 2
+      ask_cred "环境变量 1 值" "" _cai_v1 || return 2
       ask_c "环境变量 2 名称（如 Ali_Secret，可留空）" "" || return 2
-      k2=$(trim_ws "$REPLY")
-      [[ -n $k2 ]] && { ask_cred "环境变量 2 值" "" v2 || return 2; }
-      export "$k1=$v1"
-      [[ -n $k2 ]] && export "$k2=$v2"
+      _cai_k2=$(trim_ws "$REPLY")
+      [[ -n $_cai_k2 ]] && { ask_cred "环境变量 2 值" "" _cai_v2 || return 2; }
+      export "$_cai_k1=$_cai_v1"
+      [[ -n $_cai_k2 ]] && export "$_cai_k2=$_cai_v2"
     fi
-    info "正在通过 DNS-01 ($dns_type) 为 $domain 申请证书…"
-    "$ACME_BIN" --issue --dns "$dns_type" -d "$domain" --keylength ec-256 || rc=$?
+    info "正在通过 DNS-01 ($_cai_dt) 为 $_cai_dom 申请证书…"
+    "$ACME_BIN" --issue --dns "$_cai_dt" -d "$_cai_dom" --keylength ec-256 || _cai_rc=$?
   fi
 
   # acme.sh 返回 2 表示证书已在有效期且未到期（--force 可重签），此处视作已有证书继续安装
-  if ((rc != 0 && rc != 2)); then
-    err "ACME 证书申请失败（退出码: $rc），请确认域名解析与验证参数"
+  if ((_cai_rc != 0 && _cai_rc != 2)); then
+    err "ACME 证书申请失败（退出码: $_cai_rc），请确认域名解析与验证参数"
     return 1
   fi
   info "正在安装证书至 $CERT_DIR 并绑定自动续期重载…"
-  if ! "$ACME_BIN" --install-cert -d "$domain" --ecc \
-    --key-file "$key" --fullchain-file "$crt" \
-    --reloadcmd "$reload_cmd"; then
+  if ! "$ACME_BIN" --install-cert -d "$_cai_dom" --ecc \
+    --key-file "$_cai_key" --fullchain-file "$_cai_crt" \
+    --reloadcmd "$_cai_rcmd"; then
     err "安装 ACME 证书失败"
     return 1
   fi
-  chmod 600 "$key"
-  chmod 644 "$crt"
-  meta_mut --arg d "$dns_type" 'if $d != "" then .acme.dns_provider = $d else . end' 2>/dev/null || true
-  ok "ACME 证书已签发并绑定自动续期：$domain"
-  printf -v "$2" '%s' "$crt"
-  printf -v "$3" '%s' "$key"
+  chmod 600 "$_cai_key"
+  chmod 644 "$_cai_crt"
+  meta_mut --arg d "$_cai_dt" 'if $d != "" then .acme.dns_provider = $d else . end' 2>/dev/null || true
+  ok "ACME 证书已签发并绑定自动续期：$_cai_dom"
+  printf -v "$2" '%s' "$_cai_crt"
+  printf -v "$3" '%s' "$_cai_key"
 }
 
 # 统一证书向导：$1=allow_cancel(0|1) $2=default_sni $3=sni_var $4=crt_var $5=key_var $6=host_var $7=insec_var $8=mode_var
 cert_pick() {
-  local can_cancel=${1:-1} def_sni=${2:-$DEFAULT_SNI} sfx="" sni="" crt="" key="" host="" insec=0 cmode=""
-  ((can_cancel)) && sfx="（0 取消）"
-  ask_sni "域名 / SNI$sfx" sni "$def_sni" || return 2
+  local _cp_cc=${1:-1} _cp_def=${2:-$DEFAULT_SNI} _cp_sfx="" _cp_sni="" _cp_crt="" _cp_key="" _cp_host="" _cp_insec=0 _cp_cm="" _cp_rc=0
+  ((_cp_cc)) && _cp_sfx="（0 取消）"
+  ask_sni "域名 / SNI$_cp_sfx" _cp_sni "$_cp_def" || return 2
   echo
   printf "    ${D}TLS 证书获取方式：${N}\n"
   printf "    ${C}[1]${N}  自动自签证书             ${D}无需域名解析，客户端需跳过验证/指纹锁定 · 回车默认${N}\n"
@@ -1070,38 +1070,38 @@ cert_pick() {
       "") continue ;;
       0 | q | Q | ESC) return 2 ;;
       1 | ENTER)
-        cert_self_issue "$sni" crt key || return 1
-        insec=1; host=""; cmode="self"
-        info "已使用自签证书（$sni）"
+        cert_self_issue "$_cp_sni" _cp_crt _cp_key || return 1
+        _cp_insec=1; _cp_host=""; _cp_cm="self"
+        info "已使用自签证书（$_cp_sni）"
         break
         ;;
       2)
-        local rc=0
-        cert_acme_issue "$sni" crt key || rc=$?
-        ((rc == 0)) || return "$rc"
-        insec=0; host=$sni; cmode="acme"
+        _cp_rc=0
+        cert_acme_issue "$_cp_sni" _cp_crt _cp_key || _cp_rc=$?
+        ((_cp_rc == 0)) || return "$_cp_rc"
+        _cp_insec=0; _cp_host=$_cp_sni; _cp_cm="acme"
         break
         ;;
       3)
         while :; do
-          ask_c "证书路径$sfx" "" || return 2
-          crt=$(trim_ws "$REPLY")
-          ask_c "私钥路径$sfx" "" || return 2
-          key=$(trim_ws "$REPLY")
-          cert_validate_pem "$crt" "$key" && break
+          ask_c "证书路径$_cp_sfx" "" || return 2
+          _cp_crt=$(trim_ws "$REPLY")
+          ask_c "私钥路径$_cp_sfx" "" || return 2
+          _cp_key=$(trim_ws "$REPLY")
+          cert_validate_pem "$_cp_crt" "$_cp_key" && break
         done
-        insec=0; host=$sni; cmode="custom"
+        _cp_insec=0; _cp_host=$_cp_sni; _cp_cm="custom"
         break
         ;;
       *) err "无效选项，请按 1-3" ;;
     esac
   done
-  printf -v "$3" '%s' "$sni"
-  printf -v "$4" '%s' "$crt"
-  printf -v "$5" '%s' "$key"
-  printf -v "$6" '%s' "$host"
-  printf -v "$7" '%s' "$insec"
-  printf -v "$8" '%s' "$cmode"
+  printf -v "$3" '%s' "$_cp_sni"
+  printf -v "$4" '%s' "$_cp_crt"
+  printf -v "$5" '%s' "$_cp_key"
+  printf -v "$6" '%s' "$_cp_host"
+  printf -v "$7" '%s' "$_cp_insec"
+  printf -v "$8" '%s' "$_cp_cm"
 }
 
 cert_gc() {
@@ -1286,44 +1286,60 @@ inb_delete() { # $1=tag
   meta_mut --arg t "$tag" 'del(.inbounds[$t])'
 }
 
-# ── 交互式选择器：VLESS 安全模式 / 加密参数 / 传输方式 ──
-pick_vless_sec() { # $1=default_key $2=sec_var $3=use_enc_var $4=key_var
-  local def=${1:-reality} def_n=1 sec="" ue=0 key=""
-  case $def in
-    tls) def_n=2 ;;
-    vlessenc) def_n=3 ;;
-    vlessenc_reality) def_n=4 ;;
-    vlessenc_tls) def_n=5 ;;
+# ── 交互式选择器：传输方式 / 传输安全 / VLESS 加密 ──
+pick_vless_sec() { # $1=default_sec(reality|tls|none) $2=sec_var
+  local _pvs_def=${1:-reality} _pvs_dn=1 _pvs_sec=""
+  case $_pvs_def in
+    tls) _pvs_dn=2 ;;
+    none) _pvs_dn=3 ;;
   esac
-  printf "    ${C}[1]${N}  Reality                      ${D}免证书伪装${N}\n"
-  printf "    ${C}[2]${N}  TLS                          ${D}标准 TLS（支持 ACME / 自签 / 手动证书）${N}\n"
-  printf "    ${C}[3]${N}  VLESS Encryption             ${D}协议层加密（无需 TLS / Reality）${N}\n"
-  printf "    ${C}[4]${N}  VLESS Encryption + Reality   ${D}协议层加密 + Reality 伪装${N}\n"
-  printf "    ${C}[5]${N}  VLESS Encryption + TLS       ${D}协议层加密 + TLS 证书${N}\n"
-  printf "    ${D}[0]  取消  ·  回车默认 [%s]${N}\n" "$def_n"
+  printf "    ${C}[1]${N}  Reality          ${D}免证书伪装 · 推荐${N}\n"
+  printf "    ${C}[2]${N}  TLS              ${D}标准 TLS（支持 ACME / 自签 / 手动证书）${N}\n"
+  printf "    ${C}[3]${N}  无外层加密 (none) ${D}明文传输（建议开启 VLESS Encryption）${N}\n"
+  printf "    ${D}[0]  取消  ·  回车默认 [%s]${N}\n" "$_pvs_dn"
   while :; do
     prompt_key || return 2
     case $REPLY in
       "") continue ;;
       0 | q | Q | ESC) return 2 ;;
-      ENTER) REPLY=$def_n ;;
+      ENTER) REPLY=$_pvs_dn ;;
     esac
     case $REPLY in
-      1) sec=reality; ue=0; key=reality; break ;;
-      2) sec=tls; ue=0; key=tls; break ;;
-      3) sec=none; ue=1; key=vlessenc; break ;;
-      4) sec=reality; ue=1; key=vlessenc_reality; break ;;
-      5) sec=tls; ue=1; key=vlessenc_tls; break ;;
-      *) err "无效选项，请按 1-5" ;;
+      1) _pvs_sec=reality; break ;;
+      2) _pvs_sec=tls; break ;;
+      3) _pvs_sec=none; break ;;
+      *) err "无效选项，请按 1-3" ;;
     esac
   done
-  printf -v "$2" '%s' "$sec"
-  printf -v "$3" '%s' "$ue"
-  printf -v "$4" '%s' "$key"
+  printf -v "$2" '%s' "$_pvs_sec"
+}
+
+pick_vless_enc_toggle() { # $1=outer_sec(reality|tls|none) $2=use_enc_var(0|1)
+  local _pvet_sec=$1 _pvet_ue=0
+  if [[ $_pvet_sec == none ]]; then
+    warn "当前传输安全为 none（无外层 TLS/Reality 保护），建议启用 VLESS 协议加密"
+    printf "    ${C}[1]${N}  启用 VLESS Encryption  ${D}推荐 · 回车默认${N}\n"
+    printf "    ${C}[2]${N}  不启用 (none)           ${D}保持明文${N}\n"
+  else
+    printf "    ${C}[1]${N}  不启用 (none)           ${D}外层已有 ${_pvet_sec^^} · 回车默认${N}\n"
+    printf "    ${C}[2]${N}  叠加启用 VLESS Encryption\n"
+  fi
+  printf "    ${D}[0]  取消${N}\n"
+  while :; do
+    prompt_key || return 2
+    case $REPLY in
+      "") continue ;;
+      0 | q | Q | ESC) return 2 ;;
+      1 | ENTER) [[ $_pvet_sec == none ]] && _pvet_ue=1 || _pvet_ue=0; break ;;
+      2) [[ $_pvet_sec == none ]] && _pvet_ue=0 || _pvet_ue=1; break ;;
+      *) err "无效选项，请按 1 或 2" ;;
+    esac
+  done
+  printf -v "$2" '%s' "$_pvet_ue"
 }
 
 pick_vless_enc() { # $1=outer_sec(none|reality|tls) $2=dec_var $3=enc_var
-  local sec=$1 auth="" mode=""
+  local _pve_sec=$1 _pve_auth="" _pve_mode=""
   printf "    ${D}密钥算法：${N}\n"
   printf "    ${C}[1]${N}  ML-KEM-768 + X25519  ${D}抗量子 · 回车默认${N}\n"
   printf "    ${C}[2]${N}  X25519               ${D}轻量，分享链接较短${N}\n"
@@ -1333,14 +1349,14 @@ pick_vless_enc() { # $1=outer_sec(none|reality|tls) $2=dec_var $3=enc_var
     case $REPLY in
       "") continue ;;
       0 | q | Q | ESC) return 2 ;;
-      1 | ENTER) auth=pq; break ;;
-      2) auth=x25519; break ;;
+      1 | ENTER) _pve_auth=pq; break ;;
+      2) _pve_auth=x25519; break ;;
       *) err "无效选项，请按 1 或 2" ;;
     esac
   done
   echo
   printf "    ${D}握手与流量外观：${N}\n"
-  if [[ $sec == none ]]; then
+  if [[ $_pve_sec == none ]]; then
     printf "    ${C}[1]${N}  random   ${D}全随机字节流（无 TLS 推荐）· 回车默认${N}\n"
     printf "    ${C}[2]${N}  xorpub   ${D}混淆握手公钥${N}\n"
     printf "    ${C}[3]${N}  native   ${D}原生格式（TLS 1.3 样式帧头）${N}\n"
@@ -1355,13 +1371,13 @@ pick_vless_enc() { # $1=outer_sec(none|reality|tls) $2=dec_var $3=enc_var
     case $REPLY in
       "") continue ;;
       0 | q | Q | ESC) return 2 ;;
-      1 | ENTER) [[ $sec == none ]] && mode=random || mode=native; break ;;
-      2) mode=xorpub; break ;;
-      3) [[ $sec == none ]] && mode=native || mode=random; break ;;
+      1 | ENTER) [[ $_pve_sec == none ]] && _pve_mode=random || _pve_mode=native; break ;;
+      2) _pve_mode=xorpub; break ;;
+      3) [[ $_pve_sec == none ]] && _pve_mode=native || _pve_mode=random; break ;;
       *) err "无效选项，请按 1-3" ;;
     esac
   done
-  xr_vlessenc_gen "$auth" "$mode" "$2" "$3" || return 1
+  xr_vlessenc_gen "$_pve_auth" "$_pve_mode" "$2" "$3" || return 1
 }
 
 pick_vless_tr() { # $1=default $2=out_var
@@ -1383,48 +1399,53 @@ pick_vless_tr() { # $1=default $2=out_var
 
 # ── 添加各现代协议入站 ──
 wizard_add_vless() { # $1=out_tag_var
-  local port sec use_enc sec_key tr dec="none" enc="" sni="" priv="" pub="" sid="" crt="" key="" host="" insec=0 cmode="" path="" xhost="" uuid="" email=""
+  local _wav_port _wav_tr _wav_sec _wav_ue=0 _wav_dec="none" _wav_enc="" _wav_sni="" _wav_priv="" _wav_pub="" _wav_sid="" _wav_crt="" _wav_key="" _wav_host="" _wav_insec=0 _wav_cm="" _wav_path="" _wav_xhost="" _wav_uuid="" _wav_email=""
   ui_step 1 4 "监听端口"
-  ask_port tcp port || return 2
-  ui_step 2 4 "安全模式"
-  pick_vless_sec "reality" sec use_enc sec_key || return 2
-  local total=$((3 + use_enc)) step=3
-  [[ $sec == reality || $sec == tls ]] && ((total++))
-  ui_step "$step" "$total" "传输方式"
-  pick_vless_tr "raw" tr || return 2
-  [[ $tr == xhttp ]] && ((total++))
-  if ((use_enc == 1)); then
-    ((step++))
-    ui_step "$step" "$total" "VLESS Encryption 密钥"
-    pick_vless_enc "$sec" dec enc || return $?
-  fi
-  if [[ $sec == reality ]]; then
-    ((step++))
-    ui_step "$step" "$total" "Reality 伪装域名"
-    ask_sni "Reality 伪装域名" sni || return 2
-    check_reality_sni "$sni"
-    xr_x25519_gen priv pub || return 1
-    sid=$(xr_sid)
-  elif [[ $sec == tls ]]; then
-    ((step++))
-    ui_step "$step" "$total" "域名与 TLS 证书"
-    cert_pick 1 "$DEFAULT_SNI" sni crt key host insec cmode || return $?
-  fi
-  if [[ $tr == xhttp ]]; then
-    ((step++))
-    ui_step "$step" "$total" "XHTTP 路径与 Host"
-    ask_path "XHTTP 路径" "/$(rnd 8)" path || return 2
+  ask_port tcp _wav_port || return 2
+  ui_step 2 4 "传输方式"
+  pick_vless_tr "raw" _wav_tr || return 2
+  local _wav_total=4 _wav_step=3
+  [[ $_wav_tr == xhttp ]] && ((++_wav_total))
+  ui_step "$_wav_step" "$_wav_total" "传输安全"
+  pick_vless_sec "reality" _wav_sec || return 2
+  [[ $_wav_sec == reality || $_wav_sec == tls ]] && ((++_wav_total))
+  ((++_wav_step))
+  ui_step "$_wav_step" "$_wav_total" "VLESS 协议加密 (VLESS Encryption)"
+  pick_vless_enc_toggle "$_wav_sec" _wav_ue || return 2
+  ((_wav_ue == 1)) && ((++_wav_total))
+
+  if [[ $_wav_tr == xhttp ]]; then
+    ((++_wav_step))
+    ui_step "$_wav_step" "$_wav_total" "XHTTP 路径与 Host"
+    ask_path "XHTTP 路径" "/$(rnd 8)" _wav_path || return 2
     ask_valid "XHTTP Host（留空不限）" "" valid_sni "Host 格式无效" "empty_ok trim" || return 2
-    xhost=$REPLY
+    _wav_xhost=$REPLY
   fi
-  uuid=$(xr_uuid)
-  email="u1"
-  local tag="vless-$port" inb_json meta_json
-  inb_json=$(jq -n \
-    --arg tag "$tag" --argjson port "$port" --arg tr "$tr" --arg sec "$sec" \
-    --arg dec "$dec" --arg uuid "$uuid" --arg email "$email" \
-    --arg sni "$sni" --arg priv "$priv" --arg sid "$sid" \
-    --arg crt "$crt" --arg key "$key" --arg path "$path" --arg xhost "$xhost" '
+  if [[ $_wav_sec == reality ]]; then
+    ((++_wav_step))
+    ui_step "$_wav_step" "$_wav_total" "Reality 伪装域名"
+    ask_sni "Reality 伪装域名" _wav_sni || return 2
+    check_reality_sni "$_wav_sni"
+    xr_x25519_gen _wav_priv _wav_pub || return 1
+    _wav_sid=$(xr_sid)
+  elif [[ $_wav_sec == tls ]]; then
+    ((++_wav_step))
+    ui_step "$_wav_step" "$_wav_total" "域名与 TLS 证书"
+    cert_pick 1 "$DEFAULT_SNI" _wav_sni _wav_crt _wav_key _wav_host _wav_insec _wav_cm || return $?
+  fi
+  if ((_wav_ue == 1)); then
+    ((++_wav_step))
+    ui_step "$_wav_step" "$_wav_total" "VLESS Encryption 密钥"
+    pick_vless_enc "$_wav_sec" _wav_dec _wav_enc || return $?
+  fi
+  _wav_uuid=$(xr_uuid)
+  _wav_email="u1"
+  local _wav_tag="vless-$_wav_port" _wav_inb _wav_meta
+  _wav_inb=$(jq -n \
+    --arg tag "$_wav_tag" --argjson port "$_wav_port" --arg tr "$_wav_tr" --arg sec "$_wav_sec" \
+    --arg dec "$_wav_dec" --arg uuid "$_wav_uuid" --arg email "$_wav_email" \
+    --arg sni "$_wav_sni" --arg priv "$_wav_priv" --arg sid "$_wav_sid" \
+    --arg crt "$_wav_crt" --arg key "$_wav_key" --arg path "$_wav_path" --arg xhost "$_wav_xhost" '
     {
       tag: $tag, port: $port, protocol: "vless",
       settings: {
@@ -1445,26 +1466,26 @@ wizard_add_vless() { # $1=out_tag_var
       sniffing: {enabled: true, destOverride: ["http", "tls", "quic"], routeOnly: true}
     }
   ')
-  meta_json=$(jq -n --arg enc "$enc" --arg host "$host" --arg cmode "$cmode" --argjson insec "$insec" '
+  _wav_meta=$(jq -n --arg enc "$_wav_enc" --arg host "$_wav_host" --arg cmode "$_wav_cm" --argjson insec "$_wav_insec" '
     (if $enc != "" then {enc: $enc} else {} end)
     + (if $cmode != "" then {cert_mode: $cmode, insecure: $insec} else {} end)
     + (if $host != "" then {host: $host} else {} end)
   ')
-  inb_upsert "$inb_json" "$meta_json" 0 || return 1
-  printf -v "$1" '%s' "$tag"
+  inb_upsert "$_wav_inb" "$_wav_meta" 0 || return 1
+  printf -v "$1" '%s' "$_wav_tag"
 }
 
 wizard_add_hy2() { # $1=out_tag_var
-  local port sni="" crt="" key="" host="" insec=0 cmode="" pw=""
+  local _wah_port _wah_sni="" _wah_crt="" _wah_key="" _wah_host="" _wah_insec=0 _wah_cm="" _wah_pw=""
   ui_step 1 3 "监听端口"
-  ask_port udp port || return 2
+  ask_port udp _wah_port || return 2
   ui_step 2 3 "域名与 TLS 证书"
-  cert_pick 1 "$DEFAULT_SNI" sni crt key host insec cmode || return $?
+  cert_pick 1 "$DEFAULT_SNI" _wah_sni _wah_crt _wah_key _wah_host _wah_insec _wah_cm || return $?
   ui_step 3 3 "连接密码"
-  ask_cred "连接密码" "$(rnd 16)" pw || return 2
-  local tag="hy2-$port" inb_json meta_json
-  inb_json=$(jq -n \
-    --arg tag "$tag" --argjson port "$port" --arg pw "$pw" --arg crt "$crt" --arg key "$key" '
+  ask_cred "连接密码" "$(rnd 16)" _wah_pw || return 2
+  local _wah_tag="hy2-$_wah_port" _wah_inb _wah_meta
+  _wah_inb=$(jq -n \
+    --arg tag "$_wah_tag" --argjson port "$_wah_port" --arg pw "$_wah_pw" --arg crt "$_wah_crt" --arg key "$_wah_key" '
     {
       tag: $tag, port: $port, protocol: "hysteria",
       settings: {version: 2, users: [{auth: $pw, email: "u1"}]},
@@ -1477,46 +1498,46 @@ wizard_add_hy2() { # $1=out_tag_var
       sniffing: {enabled: true, destOverride: ["http", "tls", "quic"], routeOnly: true}
     }
   ')
-  meta_json=$(jq -n --arg host "$host" --arg cmode "$cmode" --argjson insec "$insec" '
+  _wah_meta=$(jq -n --arg host "$_wah_host" --arg cmode "$_wah_cm" --argjson insec "$_wah_insec" '
     {cert_mode: $cmode, insecure: $insec} + (if $host != "" then {host: $host} else {} end)
   ')
-  inb_upsert "$inb_json" "$meta_json" 0 || return 1
-  printf -v "$1" '%s' "$tag"
+  inb_upsert "$_wah_inb" "$_wah_meta" 0 || return 1
+  printf -v "$1" '%s' "$_wah_tag"
 }
 
 wizard_add_socks() { # $1=out_tag_var
   warn "SOCKS5 为明文协议，直接暴露公网存在窃听风险，建议仅用于本机或隧道落地"
   ui_step 1 3 "监听端口"
-  ask_port both port || return 2
+  local _was_port _was_loc=0 _was_host="" _was_u="" _was_p=""
+  ask_port both _was_port || return 2
   ui_step 2 3 "监听范围"
   printf "    ${C}[1]${N}  公网监听  ${D}回车默认${N}\n"
   printf "    ${C}[2]${N}  仅本机监听 127.0.0.1  ${D}推荐${N}\n"
   printf "    ${D}[0]  取消${N}\n"
-  local loc=0 host="" u="" p=""
   while :; do
     prompt_key || return 2
     case $REPLY in
       "") continue ;;
       0 | q | Q | ESC) return 2 ;;
-      1 | ENTER) loc=0; break ;;
-      2) loc=1; host="127.0.0.1"; break ;;
+      1 | ENTER) _was_loc=0; break ;;
+      2) _was_loc=1; _was_host="127.0.0.1"; break ;;
       *) err "无效选项，请按 1 或 2" ;;
     esac
   done
   ui_step 3 3 "认证凭据"
-  ask_cred "用户名" "u$(rnd 5)" u || return 2
-  ask_cred "密码" "$(rnd 12)" p || return 2
-  local tag="socks-$port" inb_json meta_json
-  inb_json=$(jq -n --arg tag "$tag" --argjson port "$port" --arg u "$u" --arg p "$p" '
+  ask_cred "用户名" "u$(rnd 5)" _was_u || return 2
+  ask_cred "密码" "$(rnd 12)" _was_p || return 2
+  local _was_tag="socks-$_was_port" _was_inb _was_meta
+  _was_inb=$(jq -n --arg tag "$_was_tag" --argjson port "$_was_port" --arg u "$_was_u" --arg p "$_was_p" '
     {
       tag: $tag, port: $port, protocol: "socks",
       settings: {auth: "password", users: [{user: $u, pass: $p}], udp: true},
       sniffing: {enabled: true, destOverride: ["http", "tls", "quic"], routeOnly: true}
     }
   ')
-  meta_json=$(jq -n --arg host "$host" 'if $host != "" then {host: $host} else {} end')
-  inb_upsert "$inb_json" "$meta_json" "$loc" || return 1
-  printf -v "$1" '%s' "$tag"
+  _was_meta=$(jq -n --arg host "$_was_host" 'if $host != "" then {host: $host} else {} end')
+  inb_upsert "$_was_inb" "$_was_meta" "$_was_loc" || return 1
+  printf -v "$1" '%s' "$_was_tag"
 }
 
 # ── 分享链接生成与详情展示 ──
@@ -1849,19 +1870,16 @@ inb_edit() { # $1=tag
 
     local FIELDS=()
     if [[ $proto == vless ]]; then
-      local cur_sec_key="reality"
-      if [[ $dec != none && -n $dec ]]; then
-        case $sec in
-          reality) cur_sec_key=vlessenc_reality ;;
-          tls) cur_sec_key=vlessenc_tls ;;
-          *) cur_sec_key=vlessenc ;;
-        esac
-      elif [[ $sec == tls ]]; then
-        cur_sec_key=tls
-      fi
-      FIELDS=("port:监听端口:$port" "users:用户管理:${ucnt} 个用户" "security:安全模式:$(vless_sec_label "$sec" "$dec")" "transport:传输方式:$tr")
+      local tr_disp sec_disp venc_disp
+      [[ $tr == xhttp ]] && tr_disp="XHTTP" || tr_disp="RAW (Vision)"
+      case $sec in
+        reality) sec_disp="Reality" ;;
+        tls) sec_disp="TLS" ;;
+        *) sec_disp="无外层加密 (none)" ;;
+      esac
+      [[ -n $dec && $dec != none ]] && venc_disp=$(vless_enc_label "${enc:-$dec}") || venc_disp="已关闭"
+      FIELDS=("port:监听端口:$port" "users:用户管理:${ucnt} 个用户" "transport:传输方式:$tr_disp" "security:传输安全:$sec_disp" "vlessenc:VLESS 加密:$venc_disp")
       [[ $tr == xhttp ]] && FIELDS+=("path:XHTTP 路径:${path:-/}" "xhost:XHTTP Host:${xhost:-不限}")
-      [[ $dec != none && -n $dec ]] && FIELDS+=("vlessenc:VLESS 加密密钥:$(vless_enc_label "${enc:-$dec}")（重置）")
       if [[ $sec == reality ]]; then
         FIELDS+=("sni:Reality 伪装域名:$rsni" "sid:ShortID:$sid" "reality:Reality 密钥:重新生成")
       elif [[ $sec == tls ]]; then
@@ -1993,14 +2011,17 @@ inb_edit() { # $1=tag
             fi
             ;;
           security)
-            local nsec="" nue=0 nkey="" ndec=$dec nenc=$enc nsni="" npriv="" npub="" nsid="" ncrt="" nkeyf="" nhost="" ninsec=0 ncmode="" rc=0
-            pick_vless_sec "$cur_sec_key" nsec nue nkey || continue
-            [[ $nkey == "$cur_sec_key" ]] && continue
-            if ((nue == 1)) && [[ $ndec == none || -z $ndec ]]; then
+            local nsec="" ndec=$dec nenc=$enc nsni="" npriv="" npub="" nsid="" ncrt="" nkeyf="" nhost="" ninsec=0 ncmode="" rc=0
+            pick_vless_sec "$sec" nsec || continue
+            [[ $nsec == "$sec" ]] && continue
+            if [[ $nsec == none && ($ndec == none || -z $ndec) ]]; then
               echo
-              pick_vless_enc "$nsec" ndec nenc || rc=$?
-              ((rc == 0)) || { ((rc != 2)) && pause; continue; }
-            elif ((nue == 1)) && [[ $nsec == none && $nenc == *.native.* ]]; then
+              warn "将传输安全设为 none 且未开启 VLESS Encryption，连接将为明文"
+              if confirm "是否同时启用 VLESS Encryption 以保障传输安全？"; then
+                pick_vless_enc "$nsec" ndec nenc || rc=$?
+                ((rc == 0)) || { ((rc != 2)) && pause; continue; }
+              fi
+            elif [[ $nsec == none && -n $ndec && $ndec != none && $nenc == *.native.* ]]; then
               echo
               warn "当前密钥为 native 外观，无外层 TLS / Reality 保护时建议使用 random 外观"
               if confirm "是否自动将加密外观切换为 random（客户端需同步更新）？"; then
@@ -2020,10 +2041,10 @@ inb_edit() { # $1=tag
               ((rc == 0)) || { ((rc != 2)) && pause; continue; }
             fi
             inb_patch "$tag" \
-              --arg sec "$nsec" --argjson ue "$nue" --arg dec "$ndec" \
+              --arg sec "$nsec" --arg dec "$ndec" \
               --arg nsni "$nsni" --arg priv "$npriv" --arg sid "$nsid" \
               --arg crt "$ncrt" --arg kf "$nkeyf" '
-              .settings.decryption = (if $ue == 1 then $dec else "none" end)
+              .settings.decryption = $dec
               | .streamSettings.security = $sec
               | (if $sec == "reality" then
                    del(.streamSettings.tlsSettings)
@@ -2035,25 +2056,48 @@ inb_edit() { # $1=tag
                    del(.streamSettings.realitySettings, .streamSettings.tlsSettings)
                  end)
             ' || continue
-            meta_mut --arg t "$tag" --arg sec "$nsec" --argjson ue "$nue" --arg enc "$nenc" \
+            meta_mut --arg t "$tag" --arg sec "$nsec" --arg dec "$ndec" --arg enc "$nenc" \
               --arg host "$nhost" --arg cmode "$ncmode" --argjson insec "$ninsec" '
               .inbounds[$t] = (
                 ((.inbounds[$t] // {})
-                 | (if $ue == 1 then .enc = $enc else del(.enc) end)
+                 | (if ($dec != "none" and $dec != "") then .enc = $enc else del(.enc) end)
                  | (if $sec == "tls" then
                       (if $cmode != "" then . + {cert_mode: $cmode, insecure: $insec} + (if $host != "" then {host: $host} else del(.host) end) else . end)
                     else del(.cert_mode, .insecure, .host) end))
               )
               | if (.inbounds[$t] | length) == 0 then del(.inbounds[$t]) else . end
-            ' && { dirty=1; toast_fn=note; toast_msg="安全模式已切换为 $(vless_sec_label "$nsec" "$( ((nue)) && echo "$ndec" || echo none )")"; }
+            ' && { dirty=1; toast_fn=note; toast_msg="传输安全已切换为 $nsec"; }
             ;;
           vlessenc)
-            local ndec="" nenc="" rc=0
-            pick_vless_enc "$sec" ndec nenc || rc=$?
-            ((rc == 0)) || { ((rc != 2)) && pause; continue; }
-            inb_patch "$tag" --arg dec "$ndec" '.settings.decryption = $dec' \
-              && meta_mut --arg t "$tag" --arg enc "$nenc" '.inbounds[$t].enc = $enc' \
-              && { dirty=1; toast_fn=note; toast_msg="已重新生成 VLESS Encryption 密钥"; }
+            local ndec="" nenc="" rc=0 act=regen
+            if [[ -n $dec && $dec != none ]]; then
+              printf "    ${C}[1]${N}  重新生成 VLESS Encryption 密钥  ${D}回车默认${N}\n"
+              printf "    ${C}[2]${N}  关闭 VLESS Encryption (none)\n"
+              printf "    ${D}[0]  取消${N}\n"
+              act=""
+              while :; do
+                prompt_key || break
+                case $REPLY in
+                  "") continue ;;
+                  0 | q | Q | ESC) break ;;
+                  1 | ENTER) act=regen; break ;;
+                  2) act=disable; break ;;
+                  *) err "无效选项" ;;
+                esac
+              done
+              [[ -n $act ]] || continue
+            fi
+            if [[ $act == disable ]]; then
+              inb_patch "$tag" '.settings.decryption = "none"' \
+                && meta_mut --arg t "$tag" 'if .inbounds[$t] then .inbounds[$t] |= del(.enc) | if (.inbounds[$t] | length) == 0 then del(.inbounds[$t]) else . end else . end' \
+                && { dirty=1; toast_fn=note; toast_msg="已关闭 VLESS Encryption"; }
+            else
+              pick_vless_enc "$sec" ndec nenc || rc=$?
+              ((rc == 0)) || { ((rc != 2)) && pause; continue; }
+              inb_patch "$tag" --arg dec "$ndec" '.settings.decryption = $dec' \
+                && meta_mut --arg t "$tag" --arg enc "$nenc" '.inbounds[$t].enc = $enc' \
+                && { dirty=1; toast_fn=note; toast_msg="已启用/更新 VLESS Encryption 密钥"; }
+            fi
             ;;
           sni)
             local nsni=""
@@ -2100,49 +2144,49 @@ inb_edit() { # $1=tag
 
 # ── 入站管理菜单 ──
 _pick_managed_inbound() { # $1=prompt $2=tag_var $3=kind_var [$4=include_unmanaged(0|1)]
-  local prompt=$1 inc=${4:-0} lines=() line tags=() kinds=()
-  while IFS= read -r line; do
-    [[ -n $line ]] && lines+=("$line")
+  local _pmi_prompt=$1 _pmi_inc=${4:-0} _pmi_lines=() _pmi_line _pmi_tags=() _pmi_kinds=()
+  while IFS= read -r _pmi_line; do
+    [[ -n $_pmi_line ]] && _pmi_lines+=("$_pmi_line")
   done < <(inb_list_json)
-  for line in "${lines[@]}"; do
-    local t k
-    IFS=$'\x1f' read -r t k _ <<<"$line"
-    [[ $inc == 0 && $k == unmanaged ]] && continue
-    tags+=("$t"); kinds+=("$k")
+  for _pmi_line in "${_pmi_lines[@]}"; do
+    local _pmi_t _pmi_k
+    IFS=$'\x1f' read -r _pmi_t _pmi_k _ <<<"$_pmi_line"
+    [[ $_pmi_inc == 0 && $_pmi_k == unmanaged ]] && continue
+    _pmi_tags+=("$_pmi_t"); _pmi_kinds+=("$_pmi_k")
   done
-  local n=${#tags[@]}
-  ((n > 0)) || { err "暂无可操作的入站"; return 1; }
+  local _pmi_n=${#_pmi_tags[@]}
+  ((_pmi_n > 0)) || { err "暂无可操作的入站"; return 1; }
   echo
-  local i
-  for ((i = 0; i < n; i++)); do
-    printf "    ${C}[%s]${N}  %s  ${D}(%s)${N}\n" "$((i + 1))" "${tags[$i]}" "$(proto_label "${kinds[$i]}")"
+  local _pmi_i
+  for ((_pmi_i = 0; _pmi_i < _pmi_n; _pmi_i++)); do
+    printf "    ${C}[%s]${N}  %s  ${D}(%s)${N}\n" "$((_pmi_i + 1))" "${_pmi_tags[$_pmi_i]}" "$(proto_label "${_pmi_kinds[$_pmi_i]}")"
   done
-  if ((n <= 9)); then
+  if ((_pmi_n <= 9)); then
     echo
-    printf "  ${D}%s [1-%s]%s  [0/q] 返回${N}" "$prompt" "$n" "$( ((n == 1)) && echo '（回车默认 1）' )"
+    printf "  ${D}%s [1-%s]%s  [0/q] 返回${N}" "$_pmi_prompt" "$_pmi_n" "$( ((_pmi_n == 1)) && echo '（回车默认 1）' )"
     while :; do
       prompt_key || return 1
       case $REPLY in
         "") continue ;;
         0 | q | Q | ESC) return 1 ;;
-        ENTER) ((n == 1)) && { printf -v "$2" '%s' "${tags[0]}"; printf -v "$3" '%s' "${kinds[0]}"; return 0; } ;;
+        ENTER) ((_pmi_n == 1)) && { printf -v "$2" '%s' "${_pmi_tags[0]}"; printf -v "$3" '%s' "${_pmi_kinds[0]}"; return 0; } ;;
         [1-9])
-          if ((REPLY <= n)); then
-            printf -v "$2" '%s' "${tags[$((REPLY - 1))]}"
-            printf -v "$3" '%s' "${kinds[$((REPLY - 1))]}"
+          if ((REPLY <= _pmi_n)); then
+            printf -v "$2" '%s' "${_pmi_tags[$((REPLY - 1))]}"
+            printf -v "$3" '%s' "${_pmi_kinds[$((REPLY - 1))]}"
             return 0
           fi
           ;;
       esac
-      err "请输入 1-$n"
+      err "请输入 1-$_pmi_n"
     done
   else
     echo
     while :; do
-      ask_c "$prompt（1-$n，0 返回）" "" || return 1
-      if [[ $REPLY =~ ^[0-9]{1,4}$ ]] && ((10#$REPLY >= 1 && 10#$REPLY <= n)); then
-        printf -v "$2" '%s' "${tags[$((10#$REPLY - 1))]}"
-        printf -v "$3" '%s' "${kinds[$((10#$REPLY - 1))]}"
+      ask_c "$_pmi_prompt（1-$_pmi_n，0 返回）" "" || return 1
+      if [[ $REPLY =~ ^[0-9]{1,4}$ ]] && ((10#$REPLY >= 1 && 10#$REPLY <= _pmi_n)); then
+        printf -v "$2" '%s' "${_pmi_tags[$((10#$REPLY - 1))]}"
+        printf -v "$3" '%s' "${_pmi_kinds[$((10#$REPLY - 1))]}"
         return 0
       fi
       err "编号无效"
@@ -2154,7 +2198,7 @@ inb_add_menu() {
   local c toast_msg="" ptype="" tag="" rc=0
   while :; do
     title "添加入站"
-    printf "    ${C}[1]${N}  "; pad_print "VLESS" 13; printf "${D}RAW/XHTTP × Reality / TLS / VLESS Encryption（推荐）${N}\n"
+    printf "    ${C}[1]${N}  "; pad_print "VLESS" 13; printf "${D}RAW / XHTTP · Reality / TLS / none · 可选 VLESS Encryption${N}\n"
     printf "    ${C}[2]${N}  "; pad_print "Hysteria2" 13; printf "${D}QUIC + TLS（高速抗丢包）${N}\n"
     printf "    ${C}[3]${N}  "; pad_print "SOCKS5" 13; printf "${D}账号密码认证（支持仅本机落地）${N}\n"
     echo
@@ -2378,9 +2422,9 @@ out_menu() {
       2)
         echo
         printf "    ${D}选择落地代理出站协议：${N}\n"
-        printf "    ${C}[1]${N}  SOCKS5（如本地 WARP / 隧道）\n"
-        printf "    ${C}[2]${N}  VLESS (RAW/XHTTP × Reality/TLS/VEnc)\n"
-        printf "    ${C}[3]${N}  Hysteria2\n"
+        printf "    ${C}[1]${N}  VLESS (RAW / XHTTP · Reality / TLS / none)\n"
+        printf "    ${C}[2]${N}  Hysteria2\n"
+        printf "    ${C}[3]${N}  SOCKS5（如本地 WARP / 隧道）\n"
         printf "    ${D}[0]  取消${N}\n"
         local op=""
         while :; do
@@ -2388,9 +2432,9 @@ out_menu() {
           case $REPLY in
             "") continue ;;
             0 | q | Q | ESC) break ;;
-            1) op=socks; break ;;
-            2) op=vless; break ;;
-            3) op=hysteria2; break ;;
+            1) op=vless; break ;;
+            2) op=hysteria2; break ;;
+            3) op=socks; break ;;
             *) err "无效选项" ;;
           esac
         done
@@ -2417,7 +2461,7 @@ out_menu() {
         elif [[ $op == hysteria2 ]]; then
           local opw="" osni="" opcs=""
           ask_cred "连接密码 (auth)" "" opw || continue
-          ask_sni "TLS SNI" osni "$oaddr" || continue
+          ask_sni "TLS SNI" osni "$(valid_sni "$oaddr" && echo "$oaddr" || echo "$DEFAULT_SNI")" || continue
           ask_valid "自签证书 SHA256 指纹（可选，正式证书请留空）" "" valid_sha256 "须为 64 位十六进制 SHA256" "empty_ok trim" || continue
           opcs=${REPLY,,}
           oobj=$(jq -n --arg t "$otag" --arg a "$oaddr" --argjson p "$oport" --arg pw "$opw" --arg sni "$osni" --arg pcs "$opcs" '
@@ -2435,28 +2479,22 @@ out_menu() {
           local oid="" oenc="none" otr="" osec="" osni="" opbk="" osid="" opcs="" opath="" ohost=""
           ask_valid "用户 UUID" "" valid_uuid "UUID 格式无效" "trim" || continue
           oid=$REPLY
-          ask_c "VLESS Encryption（非 vlessenc 请直接回车留空）" "" || continue
-          [[ -n $(trim_ws "$REPLY") ]] && oenc=$(trim_ws "$REPLY")
+          echo
+          printf "    ${D}传输方式：${N}\n"
           pick_vless_tr "raw" otr || continue
-          printf "    ${D}传输安全：${N}\n    ${C}[1]${N}  Reality   ${C}[2]${N}  TLS   ${C}[3]${N}  none (仅限 VLESS Enc)\n"
-          while :; do
-            prompt_key || break
-            case $REPLY in
-              "") continue ;;
-              0 | q | Q | ESC) osec=""; break ;;
-              1) osec=reality; break ;;
-              2) osec=tls; break ;;
-              3) osec=none; break ;;
-            esac
-          done
-          [[ -n $osec ]] || continue
+          echo
+          printf "    ${D}传输安全：${N}\n"
+          pick_vless_sec "reality" osec || continue
+          echo
+          ask_c "VLESS Encryption 密钥（不开启请直接回车留空）" "" || continue
+          [[ -n $(trim_ws "$REPLY") ]] && oenc=$(trim_ws "$REPLY")
           if [[ $osec == reality ]]; then
             ask_sni "SNI" osni "$DEFAULT_SNI" || continue
             ask_cred "PublicKey (pbk)" "" opbk || continue
             ask_valid "ShortID (sid，可留空)" "" valid_sid "ShortID 须为偶数十六进制" "empty_ok trim" || continue
             osid=$REPLY
           elif [[ $osec == tls ]]; then
-            ask_sni "SNI" osni "$oaddr" || continue
+            ask_sni "SNI" osni "$(valid_sni "$oaddr" && echo "$oaddr" || echo "$DEFAULT_SNI")" || continue
             ask_valid "自签证书 SHA256 指纹（可选，正式证书请留空）" "" valid_sha256 "须为 64 位十六进制 SHA256" "empty_ok trim" || continue
             opcs=${REPLY,,}
           fi
@@ -2652,7 +2690,7 @@ outbound_routing_menu() {
   local c toast_msg=""
   while :; do
     title "出站与路由"
-    printf "    ${C}[1]${N}  出站管理   ${D}direct 优先栈、添加 SOCKS5 / VLESS / Hy2 落地代理${N}\n"
+    printf "    ${C}[1]${N}  出站管理   ${D}direct 优先栈、添加 VLESS / Hysteria2 / SOCKS5 落地代理${N}\n"
     printf "    ${C}[2]${N}  路由管理   ${D}按入站 Tag / 域名 / IP 分流与策略切换${N}\n"
     echo
     printf "    ${D}[0]  返回主菜单${N}\n"
