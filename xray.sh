@@ -34,6 +34,11 @@ _UTF8_CHAR="中"
 UI_W=60
 RULE=""
 
+# 让 read -e (Readline) 支持单键 Esc 取消，同时保留方向键序列
+set -o emacs 2>/dev/null || true
+bind "set keyseq-timeout 80" 2>/dev/null || true
+bind '"\e": "\C-a\C-k0\n"' 2>/dev/null || true
+
 info() { printf "  ${D}·${N} %s\n" "$*"; }
 note() { printf "  ${C}i${N} %s\n" "$*"; }
 warn() { printf "  ${Y}!${N} %s\n" "$*"; }
@@ -104,7 +109,11 @@ read_key() { # -> REPLY (ESC|ENTER|char); EOF returns 1
   local k seq ch
   IFS= read -rsn1 k || return 1
   if [[ $k == $'\e' ]]; then
-    if IFS= read -rsn1 -t 0.05 seq 2>/dev/null; then
+    if IFS= read -rsn1 -t 0.08 seq 2>/dev/null; then
+      if [[ -z $seq ]]; then
+        REPLY="ESC"
+        return 0
+      fi
       if [[ $seq == "[" || $seq == "O" ]]; then
         while IFS= read -rsn1 -t 0.02 ch 2>/dev/null; do
           [[ $ch =~ [A-Za-z~] ]] && break
@@ -146,14 +155,22 @@ ask() { # $1=prompt $2=default -> REPLY
   fi
 }
 
-ask_c() { ask "$@" && [[ $REPLY != 0 ]] || return 2; }
+ask_c() {
+  ask "$1" "$2" || return 2
+  if [[ ${3:-} == keep_q ]]; then
+    [[ $REPLY != 0 ]] || return 2
+  else
+    [[ $REPLY != 0 && $REPLY != q && $REPLY != Q ]] || return 2
+  fi
+}
 
-# $1=prompt $2=default $3=validator $4=errmsg [$5=flags: empty_ok|reject_same|clear_dash|trim|rand=<fn>]
+# $1=prompt $2=default $3=validator $4=errmsg [$5=flags: empty_ok|reject_same|clear_dash|trim|keep_q|rand=<fn>]
 ask_valid() {
-  local prompt=$1 def=$2 check=$3 errmsg=$4 opts=${5:-} rand_fn=""
+  local prompt=$1 def=$2 check=$3 errmsg=$4 opts=${5:-} rand_fn="" qmode=""
   [[ $opts =~ rand=([^[:space:]]+) ]] && rand_fn=${BASH_REMATCH[1]}
+  [[ $opts == *keep_q* ]] && qmode="keep_q"
   while :; do
-    ask_c "$prompt" "$def" || return 2
+    ask_c "$prompt" "$def" "$qmode" || return 2
     [[ $opts == *trim* ]] && REPLY=$(trim_ws "$REPLY")
     if [[ $opts == *reject_same* && $REPLY == "$def" ]]; then
       return 1
@@ -364,20 +381,20 @@ tx_rollback() {
 
 tx_commit() {
   ((TX_ACTIVE)) || return 1
-  info "正在校验并应用配置…"
+  info "正在校验配置…"
   _meta_prune "$TX_CONF" "$TX_META"
   local out v i ok_cnt=0 n_inb
   if ! out=$("$XR_BIN" run -test -c "$TX_CONF" 2>&1); then
-    err "配置校验未通过："
+    err "配置校验失败："
     printf '%s\n' "$out"
     v=$(xr_version)
     if [[ $v =~ ^([0-9]+) ]] && ((BASH_REMATCH[1] < 26)); then
-      warn "当前内核 v$v 低于 v26，请返回主菜单执行「更新内核」"
+      warn "内核 v$v 低于 v26，请先更新内核"
     fi
     return 1
   fi
   if ! { chmod 600 "$TX_CONF" && chmod 600 "$TX_META" && mv "$TX_CONF" "$CONF" && mv "$TX_META" "$META"; }; then
-    err "写入配置文件失败"
+    err "保存配置失败"
     return 1
   fi
   TX_CONF_WRITTEN=1
@@ -386,11 +403,11 @@ tx_commit() {
     svc_ctl stop || true
     tx_clear
     cert_gc 2>/dev/null || true
-    ok "当前无活跃入站，已自动停止服务"
+    ok "无活跃入站，服务已停止"
     return 0
   fi
   if ! svc_ctl restart; then
-    err "服务重启命令执行失败，请前往「运行日志」排查"
+    err "服务重启失败，请查看运行日志"
     return 1
   fi
   for i in 1 2 3 4 5 6; do
@@ -398,38 +415,38 @@ tx_commit() {
     if svc_ctl is-active; then
       ((++ok_cnt))
       if ((ok_cnt >= 2)); then
-        svc_ctl enable || warn "开启开机自启失败，请手动检查服务状态"
+        svc_ctl enable || warn "开启自启失败，请手动检查"
         tx_clear
         cert_gc 2>/dev/null || true
-        ok "配置已生效，服务运行正常"
+        ok "配置已应用"
         return 0
       fi
     else
       ok_cnt=0
     fi
   done
-  err "服务未能稳定运行，请前往「运行日志」排查"
+  err "服务启动异常，请查看运行日志"
   return 1
 }
 
 # 直接对正式配置执行校验并重启（用于服务管理 / 更新内核）
 apply_live() {
   init_store
-  info "正在校验并应用配置…"
+  info "正在校验配置…"
   local out v i ok_cnt=0 n_inb
   if ! out=$("$XR_BIN" run -test -c "$CONF" 2>&1); then
-    err "配置校验未通过："
+    err "配置校验失败："
     printf '%s\n' "$out"
     v=$(xr_version)
     if [[ $v =~ ^([0-9]+) ]] && ((BASH_REMATCH[1] < 26)); then
-      warn "当前内核 v$v 低于 v26，请先更新内核"
+      warn "内核 v$v 低于 v26，请先更新内核"
     fi
     return 1
   fi
   n_inb=$(inb_total_count "$CONF")
   if ((n_inb == 0)); then
     svc_ctl stop || true
-    ok "当前无活跃入站，服务保持停止"
+    ok "无活跃入站，服务已停止"
     return 0
   fi
   svc_ctl restart || { err "服务重启失败"; return 1; }
@@ -438,7 +455,7 @@ apply_live() {
     if svc_ctl is-active; then
       ((++ok_cnt))
       if ((ok_cnt >= 2)); then
-        svc_ctl enable || warn "开启开机自启失败"
+        svc_ctl enable || warn "开启自启失败"
         ok "服务运行正常"
         return 0
       fi
@@ -446,7 +463,7 @@ apply_live() {
       ok_cnt=0
     fi
   done
-  err "服务未能稳定运行，请查看运行日志"
+  err "服务启动异常，请查看运行日志"
   return 1
 }
 
@@ -880,7 +897,7 @@ ask_path() { # $1=prompt $2=default $3=out_var [$4=opts]
 
 ask_cred() { # $1=prompt $2=default $3=out_var [$4=opts]
   local _ac_var=$3
-  ask_valid "$1" "$2" valid_cred "输入不能为空、纯空白或包含控制字符" "${4:-}" || return $?
+  ask_valid "$1" "$2" valid_cred "不能为空或纯空白" "${4:-} keep_q" || return $?
   printf -v "$_ac_var" '%s' "$REPLY"
 }
 
@@ -944,9 +961,9 @@ cert_acme_installed() { [[ -x $ACME_BIN ]]; }
 cert_acme_ensure() {
   cert_acme_installed && return 0
   local email=""
-  ask_valid "ACME 账户邮箱（用于证书到期提醒，0 取消）" "" valid_email "邮箱格式无效" "trim" || return $?
+  ask_valid "ACME 邮箱（0/q 取消）" "" valid_email "邮箱格式无效" "trim" || return $?
   email=$REPLY
-  info "正在安装 acme.sh 并配置 Let's Encrypt 默认 CA…"
+  info "正在安装 acme.sh…"
   if ! curl -fsSL --connect-timeout 15 --max-time 60 https://get.acme.sh | sh -s "email=$email" >/dev/null 2>&1; then
     err "acme.sh 安装失败，请检查网络连接"
     return 1
@@ -962,10 +979,10 @@ cert_acme_issue() { # $1=domain $2=crt_var $3=key_var -> returns 0|1|2
   cert_acme_ensure || return $?
   _cai_rcmd=$(svc_reload_cmd)
   echo
-  printf "    ${D}ACME 域名验证方式（%s）：${N}\n" "$_cai_dom"
-  printf "    ${C}[1]${N}  HTTP-01 Standalone  ${D}临时监听 80 端口（无需 Web 服务）· 回车默认${N}\n"
-  printf "    ${C}[2]${N}  HTTP-01 Webroot     ${D}使用已有网站根目录验证${N}\n"
-  printf "    ${C}[3]${N}  DNS-01 API          ${D}通过 DNS API 验证（无需开放 80 端口）${N}\n"
+  printf "    ${D}ACME 验证方式（%s）：${N}\n" "$_cai_dom"
+  printf "    ${C}[1]${N}  HTTP-01 Standalone  ${D}临时监听 80（默认）${N}\n"
+  printf "    ${C}[2]${N}  HTTP-01 Webroot     ${D}已有网站目录${N}\n"
+  printf "    ${C}[3]${N}  DNS-01 API          ${D}DNS 验证（免 80 端口）${N}\n"
   printf "    ${D}[0]  取消${N}\n"
   while :; do
     prompt_key || return 2
@@ -985,13 +1002,13 @@ cert_acme_issue() { # $1=domain $2=crt_var $3=key_var -> returns 0|1|2
       return 1
     fi
     command -v socat >/dev/null || install_pkg socat || return 1
-    info "正在通过 HTTP-01 Standalone 为 $_cai_dom 申请证书…"
+    info "HTTP-01 Standalone 签发中：$_cai_dom…"
     "$ACME_BIN" --issue -d "$_cai_dom" --standalone --keylength ec-256 || _cai_rc=$?
   elif [[ $_cai_mode == webroot ]]; then
     local _cai_wr=""
-    ask_path "网站根目录路径（0 取消）" "/var/www/html" _cai_wr || return 2
+    ask_path "网站根目录（0/q 取消）" "/var/www/html" _cai_wr || return 2
     [[ -d $_cai_wr ]] || { err "目录不存在：$_cai_wr"; return 1; }
-    info "正在通过 HTTP-01 Webroot 为 $_cai_dom 申请证书…"
+    info "HTTP-01 Webroot 签发中：$_cai_dom…"
     "$ACME_BIN" --issue -d "$_cai_dom" -w "$_cai_wr" --keylength ec-256 || _cai_rc=$?
   else
     local _cai_k1 _cai_v1 _cai_k2 _cai_v2
@@ -1029,16 +1046,16 @@ cert_acme_issue() { # $1=domain $2=crt_var $3=key_var -> returns 0|1|2
       export "$_cai_k1=$_cai_v1"
       [[ -n $_cai_k2 ]] && export "$_cai_k2=$_cai_v2"
     fi
-    info "正在通过 DNS-01 ($_cai_dt) 为 $_cai_dom 申请证书…"
+    info "DNS-01 ($_cai_dt) 签发中：$_cai_dom…"
     "$ACME_BIN" --issue --dns "$_cai_dt" -d "$_cai_dom" --keylength ec-256 || _cai_rc=$?
   fi
 
   # acme.sh 返回 2 表示证书已在有效期且未到期（--force 可重签），此处视作已有证书继续安装
   if ((_cai_rc != 0 && _cai_rc != 2)); then
-    err "ACME 证书申请失败（退出码: $_cai_rc），请确认域名解析与验证参数"
+    err "ACME 签发失败（退出码: $_cai_rc）"
     return 1
   fi
-  info "正在安装证书至 $CERT_DIR 并绑定自动续期重载…"
+  info "正在安装证书至 $CERT_DIR…"
   if ! "$ACME_BIN" --install-cert -d "$_cai_dom" --ecc \
     --key-file "$_cai_key" --fullchain-file "$_cai_crt" \
     --reloadcmd "$_cai_rcmd"; then
@@ -1048,7 +1065,7 @@ cert_acme_issue() { # $1=domain $2=crt_var $3=key_var -> returns 0|1|2
   chmod 600 "$_cai_key"
   chmod 644 "$_cai_crt"
   meta_mut --arg d "$_cai_dt" 'if $d != "" then .acme.dns_provider = $d else . end' 2>/dev/null || true
-  ok "ACME 证书已签发并绑定自动续期：$_cai_dom"
+  ok "ACME 证书已签发：$_cai_dom"
   printf -v "$2" '%s' "$_cai_crt"
   printf -v "$3" '%s' "$_cai_key"
 }
@@ -1059,10 +1076,10 @@ cert_pick() {
   ((_cp_cc)) && _cp_sfx="（0 取消）"
   ask_sni "域名 / SNI$_cp_sfx" _cp_sni "$_cp_def" || return 2
   echo
-  printf "    ${D}TLS 证书获取方式：${N}\n"
-  printf "    ${C}[1]${N}  自动自签证书             ${D}无需域名解析，客户端需跳过验证/指纹锁定 · 回车默认${N}\n"
-  printf "    ${C}[2]${N}  ACME 自动申请与续签      ${D}Let's Encrypt 正式证书（HTTP-01 / DNS-01）${N}\n"
-  printf "    ${C}[3]${N}  手动指定 PEM 证书路径    ${D}使用服务器上已有证书${N}\n"
+  printf "    ${D}TLS 证书方式：${N}\n"
+  printf "    ${C}[1]${N}  自动自签      ${D}免解析（默认）${N}\n"
+  printf "    ${C}[2]${N}  ACME 签发     ${D}Let's Encrypt${N}\n"
+  printf "    ${C}[3]${N}  手动指定 PEM  ${D}已有证书文件${N}\n"
   printf "    ${D}[0]  取消${N}\n"
   while :; do
     prompt_key || return 2
@@ -1148,12 +1165,12 @@ cert_menu() {
       pad_print "${exp:-?}" 18 "$D" "$N"
       printf "${D}%s 个入站${N}\n" "$cnt"
     done
-    ((any == 0)) && info "证书目录 $CERT_DIR 暂无托管证书"
+    ((any == 0)) && info "暂无托管证书"
 
     echo
     printf "  %s\n" "$RULE"
-    printf "    ${C}[1]${N}  "; pad_print "ACME 申请新证书" 22; printf "${C}[3]${N}  清理未引用证书\n"
-    printf "    ${C}[2]${N}  "; pad_print "立即触发 ACME 续签" 22; printf "${D}[0]  返回主菜单${N}\n"
+    printf "    ${C}[1]${N}  "; pad_print "ACME 申请证书" 18; printf "${C}[3]${N}  清理未用证书\n"
+    printf "    ${C}[2]${N}  "; pad_print "立即续签 ACME" 18; printf "${D}[0]  返回${N}\n"
     show_toast "$toast_fn" "$toast_msg"
     toast_fn=""; toast_msg=""
     prompt_key || return
@@ -1164,9 +1181,13 @@ cert_menu() {
       1)
         echo
         local dom_in crt_out key_out rc=0
-        ask_sni "申请证书域名（0 取消）" dom_in "" || continue
+        ask_sni "域名（0/q 取消）" dom_in "" || continue
         cert_acme_issue "$dom_in" crt_out key_out || rc=$?
-        ((rc == 0)) && { toast_fn=ok; toast_msg="证书已写入 $crt_out"; } || ((rc != 2)) && pause
+        if ((rc == 0)); then
+          toast_fn=ok; toast_msg="证书已写入 $crt_out"
+        elif ((rc != 2)); then
+          pause
+        fi
         ;;
       2)
         if ! cert_acme_installed; then
@@ -1179,7 +1200,7 @@ cert_menu() {
         ;;
       3)
         cert_gc
-        toast_fn=ok; toast_msg="已清理未被入站引用的多余证书"
+        toast_fn=ok; toast_msg="已清理未用证书"
         ;;
       *) toast_fn=err; toast_msg="无效按键" ;;
     esac
@@ -1293,10 +1314,10 @@ pick_vless_sec() { # $1=default_sec(reality|tls|none) $2=sec_var
     tls) _pvs_dn=2 ;;
     none) _pvs_dn=3 ;;
   esac
-  printf "    ${C}[1]${N}  Reality          ${D}免证书伪装 · 推荐${N}\n"
-  printf "    ${C}[2]${N}  TLS              ${D}标准 TLS（支持 ACME / 自签 / 手动证书）${N}\n"
-  printf "    ${C}[3]${N}  无外层加密 (none) ${D}明文传输（建议开启 VLESS Encryption）${N}\n"
-  printf "    ${D}[0]  取消  ·  回车默认 [%s]${N}\n" "$_pvs_dn"
+  printf "    ${C}[1]${N}  Reality      ${D}免证书（推荐）${N}\n"
+  printf "    ${C}[2]${N}  TLS          ${D}标准证书 / 自签${N}\n"
+  printf "    ${C}[3]${N}  none         ${D}无外层加密${N}\n"
+  printf "    ${D}[0]  取消 · 默认 [%s]${N}\n" "$_pvs_dn"
   while :; do
     prompt_key || return 2
     case $REPLY in
@@ -1317,12 +1338,12 @@ pick_vless_sec() { # $1=default_sec(reality|tls|none) $2=sec_var
 pick_vless_enc_toggle() { # $1=outer_sec(reality|tls|none) $2=use_enc_var(0|1)
   local _pvet_sec=$1 _pvet_ue=0
   if [[ $_pvet_sec == none ]]; then
-    warn "当前传输安全为 none（无外层 TLS/Reality 保护），建议启用 VLESS 协议加密"
-    printf "    ${C}[1]${N}  启用 VLESS Encryption  ${D}推荐 · 回车默认${N}\n"
-    printf "    ${C}[2]${N}  不启用 (none)           ${D}保持明文${N}\n"
+    warn "无外层 TLS/Reality，建议开启协议加密"
+    printf "    ${C}[1]${N}  开启 VLESS Encryption  ${D}推荐 · 默认${N}\n"
+    printf "    ${C}[2]${N}  不开启 (none)          ${D}保持明文${N}\n"
   else
-    printf "    ${C}[1]${N}  不启用 (none)           ${D}外层已有 ${_pvet_sec^^} · 回车默认${N}\n"
-    printf "    ${C}[2]${N}  叠加启用 VLESS Encryption\n"
+    printf "    ${C}[1]${N}  不开启 (none)          ${D}默认${N}\n"
+    printf "    ${C}[2]${N}  开启 VLESS Encryption  ${D}叠加协议加密${N}\n"
   fi
   printf "    ${D}[0]  取消${N}\n"
   while :; do
@@ -1340,9 +1361,9 @@ pick_vless_enc_toggle() { # $1=outer_sec(reality|tls|none) $2=use_enc_var(0|1)
 
 pick_vless_enc() { # $1=outer_sec(none|reality|tls) $2=dec_var $3=enc_var
   local _pve_sec=$1 _pve_auth="" _pve_mode=""
-  printf "    ${D}密钥算法：${N}\n"
-  printf "    ${C}[1]${N}  ML-KEM-768 + X25519  ${D}抗量子 · 回车默认${N}\n"
-  printf "    ${C}[2]${N}  X25519               ${D}轻量，分享链接较短${N}\n"
+  printf "    ${D}密钥套件：${N}\n"
+  printf "    ${C}[1]${N}  ML-KEM-768 + X25519  ${D}抗量子 · 默认${N}\n"
+  printf "    ${C}[2]${N}  X25519               ${D}轻量短链${N}\n"
   printf "    ${D}[0]  取消${N}\n"
   while :; do
     prompt_key || return 2
@@ -1355,15 +1376,15 @@ pick_vless_enc() { # $1=outer_sec(none|reality|tls) $2=dec_var $3=enc_var
     esac
   done
   echo
-  printf "    ${D}握手与流量外观：${N}\n"
+  printf "    ${D}流量外观：${N}\n"
   if [[ $_pve_sec == none ]]; then
-    printf "    ${C}[1]${N}  random   ${D}全随机字节流（无 TLS 推荐）· 回车默认${N}\n"
-    printf "    ${C}[2]${N}  xorpub   ${D}混淆握手公钥${N}\n"
-    printf "    ${C}[3]${N}  native   ${D}原生格式（TLS 1.3 样式帧头）${N}\n"
+    printf "    ${C}[1]${N}  random   ${D}全随机 · 默认${N}\n"
+    printf "    ${C}[2]${N}  xorpub   ${D}混淆公钥${N}\n"
+    printf "    ${C}[3]${N}  native   ${D}TLS 帧头${N}\n"
   else
-    printf "    ${C}[1]${N}  native   ${D}原生格式（外层已有 TLS / Reality）· 回车默认${N}\n"
-    printf "    ${C}[2]${N}  xorpub   ${D}混淆握手公钥${N}\n"
-    printf "    ${C}[3]${N}  random   ${D}全随机字节流${N}\n"
+    printf "    ${C}[1]${N}  native   ${D}原生帧头 · 默认${N}\n"
+    printf "    ${C}[2]${N}  xorpub   ${D}混淆公钥${N}\n"
+    printf "    ${C}[3]${N}  random   ${D}全随机${N}\n"
   fi
   printf "    ${D}[0]  取消${N}\n"
   while :; do
@@ -1383,7 +1404,7 @@ pick_vless_enc() { # $1=outer_sec(none|reality|tls) $2=dec_var $3=enc_var
 pick_vless_tr() { # $1=default $2=out_var
   printf "    ${C}[1]${N}  RAW (Vision)  ${D}推荐${N}\n"
   printf "    ${C}[2]${N}  XHTTP\n"
-  printf "    ${D}[0]  取消  ·  回车默认 [%s]${N}\n" "$1"
+  printf "    ${D}[0]  取消 · 默认 [%s]${N}\n" "$1"
   while :; do
     prompt_key || return 2
     case $REPLY in
@@ -1410,27 +1431,27 @@ wizard_add_vless() { # $1=out_tag_var
   pick_vless_sec "reality" _wav_sec || return 2
   [[ $_wav_sec == reality || $_wav_sec == tls ]] && ((++_wav_total))
   ((++_wav_step))
-  ui_step "$_wav_step" "$_wav_total" "VLESS 协议加密 (VLESS Encryption)"
+  ui_step "$_wav_step" "$_wav_total" "VLESS Encryption"
   pick_vless_enc_toggle "$_wav_sec" _wav_ue || return 2
   ((_wav_ue == 1)) && ((++_wav_total))
 
   if [[ $_wav_tr == xhttp ]]; then
     ((++_wav_step))
-    ui_step "$_wav_step" "$_wav_total" "XHTTP 路径与 Host"
+    ui_step "$_wav_step" "$_wav_total" "XHTTP 配置"
     ask_path "XHTTP 路径" "/$(rnd 8)" _wav_path || return 2
     ask_valid "XHTTP Host（留空不限）" "" valid_sni "Host 格式无效" "empty_ok trim" || return 2
     _wav_xhost=$REPLY
   fi
   if [[ $_wav_sec == reality ]]; then
     ((++_wav_step))
-    ui_step "$_wav_step" "$_wav_total" "Reality 伪装域名"
-    ask_sni "Reality 伪装域名" _wav_sni || return 2
+    ui_step "$_wav_step" "$_wav_total" "Reality 域名"
+    ask_sni "Reality 域名" _wav_sni || return 2
     check_reality_sni "$_wav_sni"
     xr_x25519_gen _wav_priv _wav_pub || return 1
     _wav_sid=$(xr_sid)
   elif [[ $_wav_sec == tls ]]; then
     ((++_wav_step))
-    ui_step "$_wav_step" "$_wav_total" "域名与 TLS 证书"
+    ui_step "$_wav_step" "$_wav_total" "TLS 证书"
     cert_pick 1 "$DEFAULT_SNI" _wav_sni _wav_crt _wav_key _wav_host _wav_insec _wav_cm || return $?
   fi
   if ((_wav_ue == 1)); then
@@ -1506,13 +1527,13 @@ wizard_add_hy2() { # $1=out_tag_var
 }
 
 wizard_add_socks() { # $1=out_tag_var
-  warn "SOCKS5 为明文协议，直接暴露公网存在窃听风险，建议仅用于本机或隧道落地"
+  warn "SOCKS5 为明文协议，建议仅本机监听"
   ui_step 1 3 "监听端口"
   local _was_port _was_loc=0 _was_host="" _was_u="" _was_p=""
   ask_port both _was_port || return 2
   ui_step 2 3 "监听范围"
-  printf "    ${C}[1]${N}  公网监听  ${D}回车默认${N}\n"
-  printf "    ${C}[2]${N}  仅本机监听 127.0.0.1  ${D}推荐${N}\n"
+  printf "    ${C}[1]${N}  公网监听  ${D}默认${N}\n"
+  printf "    ${C}[2]${N}  仅本机 127.0.0.1  ${D}推荐${N}\n"
   printf "    ${D}[0]  取消${N}\n"
   while :; do
     prompt_key || return 2
@@ -1746,7 +1767,7 @@ user_menu() { # $1=tag  (在 tx_begin 上下文内调用 -> dirty_var=$2)
     done
     echo
     printf "  %s\n" "$RULE"
-    printf "  ${D}操作：${N}${C}[1-%s]${N} ${D}链接  ${C}[a]${N} 添加用户  ${C}[r]${N} 重置凭证  ${C}[d]${N} 删除用户  ${D}[0] 返回${N}\n" "$n"
+    printf "  ${D}操作：${N}${C}[1-%s]${N} ${D}链接  ${C}[a]${N} 添加  ${C}[r]${N} 重置  ${C}[d]${N} 删除  ${D}[0/q] 返回${N}\n" "$n"
     show_toast "$toast_fn" "$toast_msg"
     toast_fn=""; toast_msg=""
     if ((n <= 9)); then
@@ -1754,7 +1775,7 @@ user_menu() { # $1=tag  (在 tx_begin 上下文内调用 -> dirty_var=$2)
       c=$REPLY
     else
       echo
-      ask "选项（1-$n / a / r / d / 0 返回）" "" || return
+      ask "选项（1-$n / a / r / d / 0/q 返回）" "" || return
       c=$(trim_ws "$REPLY")
     fi
     case $c in
@@ -1767,9 +1788,9 @@ user_menu() { # $1=tag  (在 tx_begin 上下文内调用 -> dirty_var=$2)
         echo
         if [[ $proto == vless ]]; then
           local nu ne="u$((n + 1))"
-          ask_valid "新 UUID（回车或 r 随机，0 取消）" "$(xr_uuid)" valid_uuid "UUID 格式无效" "rand=xr_uuid trim" || continue
+          ask_valid "新 UUID（r 随机，0/q 取消）" "$(xr_uuid)" valid_uuid "UUID 格式无效" "rand=xr_uuid trim" || continue
           nu=$REPLY
-          ask_cred "用户备注 (email)" "$ne" ne || continue
+          ask_cred "备注" "$ne" ne || continue
           inb_patch "$tag" --arg id "$nu" --arg em "$ne" --arg tr "$tr" '
             .settings.users += [(if $tr == "xhttp" then {id: $id, email: $em} else {id: $id, flow: "xtls-rprx-vision", email: $em} end)]
           ' && { printf -v "$dirty_var" '%s' 1; toast_fn=ok; toast_msg="已添加用户 $ne"; }
@@ -1792,7 +1813,7 @@ user_menu() { # $1=tag  (在 tx_begin 上下文内调用 -> dirty_var=$2)
         if ((n == 1)); then
           target_ui=0
         else
-          ask_c "输入要重置凭证的用户编号 [1-$n]（0 取消）" "" || continue
+          ask_c "重置用户编号 [1-$n]（0/q 取消）" "" || continue
           [[ $REPLY =~ ^[0-9]+$ ]] && ((10#$REPLY >= 1 && 10#$REPLY <= n)) || { toast_fn=err; toast_msg="编号无效"; continue; }
           target_ui=$((10#$REPLY - 1))
         fi
@@ -1811,10 +1832,10 @@ user_menu() { # $1=tag  (在 tx_begin 上下文内调用 -> dirty_var=$2)
         ;;
       d | D)
         if ((n <= 1)); then
-          toast_fn=warn; toast_msg="入站至少需保留 1 个用户（如需移除请直接删除入站）"
+          toast_fn=warn; toast_msg="至少保留 1 个用户"
           continue
         fi
-        ask_c "输入要删除的用户编号 [1-$n]（0 取消）" "" || continue
+        ask_c "删除用户编号 [1-$n]（0/q 取消）" "" || continue
         [[ $REPLY =~ ^[0-9]+$ ]] && ((10#$REPLY >= 1 && 10#$REPLY <= n)) || { toast_fn=err; toast_msg="编号无效"; continue; }
         local dui=$((10#$REPLY - 1))
         inb_patch "$tag" --argjson ui "$dui" 'del(.settings.users[$ui])' \
@@ -1906,9 +1927,9 @@ inb_edit() { # $1=tag
     echo
     printf "  %s\n" "$RULE"
     if ((dirty)); then
-      printf "  ${C}[1-%s]${N} 修改   ${G}[s]${N} 保存并应用   ${D}[0/q] 放弃返回${N}\n" "${#FIELDS[@]}"
+      printf "  ${C}[1-%s]${N} 修改  ${G}[s]${N} 保存  ${D}[0/q] 放弃${N}\n" "${#FIELDS[@]}"
     else
-      printf "  ${C}[1-%s]${N} 修改   ${D}[0/q] 返回${N}\n" "${#FIELDS[@]}"
+      printf "  ${C}[1-%s]${N} 修改  ${D}[0/q] 返回${N}\n" "${#FIELDS[@]}"
     fi
     show_toast "$toast_fn" "$toast_msg"
     toast_fn=""; toast_msg=""
@@ -1917,7 +1938,7 @@ inb_edit() { # $1=tag
       c=$REPLY
     else
       echo
-      ask "选项（1-${#FIELDS[@]}，$( ((dirty)) && echo 's 保存，' )0 返回）" "" || { tx_rollback "已取消修改"; return; }
+      ask "选项（1-${#FIELDS[@]}，$( ((dirty)) && echo 's 保存，' )0/q 返回）" "" || { tx_rollback "已取消修改"; return; }
       c=$(trim_ws "$REPLY")
     fi
     case $c in
@@ -2183,7 +2204,7 @@ _pick_managed_inbound() { # $1=prompt $2=tag_var $3=kind_var [$4=include_unmanag
   else
     echo
     while :; do
-      ask_c "$_pmi_prompt（1-$_pmi_n，0 返回）" "" || return 1
+      ask_c "$_pmi_prompt（1-$_pmi_n，0/q 返回）" "" || return 1
       if [[ $REPLY =~ ^[0-9]{1,4}$ ]] && ((10#$REPLY >= 1 && 10#$REPLY <= _pmi_n)); then
         printf -v "$2" '%s' "${_pmi_tags[$((10#$REPLY - 1))]}"
         printf -v "$3" '%s' "${_pmi_kinds[$((10#$REPLY - 1))]}"
@@ -2198,9 +2219,9 @@ inb_add_menu() {
   local c toast_msg="" ptype="" tag="" rc=0
   while :; do
     title "添加入站"
-    printf "    ${C}[1]${N}  "; pad_print "VLESS" 13; printf "${D}RAW / XHTTP · Reality / TLS / none · 可选 VLESS Encryption${N}\n"
-    printf "    ${C}[2]${N}  "; pad_print "Hysteria2" 13; printf "${D}QUIC + TLS（高速抗丢包）${N}\n"
-    printf "    ${C}[3]${N}  "; pad_print "SOCKS5" 13; printf "${D}账号密码认证（支持仅本机落地）${N}\n"
+    printf "    ${C}[1]${N}  "; pad_print "VLESS" 13; printf "${D}RAW/XHTTP · Reality/TLS · 可选加密${N}\n"
+    printf "    ${C}[2]${N}  "; pad_print "Hysteria2" 13; printf "${D}QUIC + TLS${N}\n"
+    printf "    ${C}[3]${N}  "; pad_print "SOCKS5" 13; printf "${D}账号密码 · 支持仅本机${N}\n"
     echo
     printf "    ${D}[0]  返回${N}\n"
     show_toast err "$toast_msg"
@@ -2218,7 +2239,7 @@ inb_add_menu() {
   done
 
   title "添加 $(proto_label "$ptype") 入站"
-  info "直接回车采用默认值，输入 0 可随时取消"
+  info "回车采用默认值，0/q/Esc 取消"
   tx_begin || return
   case $ptype in
     vless) wizard_add_vless tag || rc=$? ;;
@@ -2255,7 +2276,7 @@ inb_menu() {
 
     local n=${#lines[@]}
     if ((n == 0)); then
-      info "暂无入站，按 ${B}a${N} 立即添加"
+      info "暂无入站，按 ${B}a${N} 添加"
     else
       printf "  "
       pad_print "#" 4 "$D" "$N"
@@ -2277,11 +2298,11 @@ inb_menu() {
     echo
     printf "  %s\n" "$RULE"
     if ((n > 0 && n <= 9)); then
-      printf "  ${D}操作：${N}${C}[1-%s]${N} ${D}链接  ${C}[a]${N} 添加  ${C}[e]${N} 编辑/用户  ${C}[d]${N} 删除  ${D}[0] 返回${N}\n" "$n"
+      printf "  ${D}操作：${N}${C}[1-%s]${N} ${D}链接  ${C}[a]${N} 添加  ${C}[e]${N} 编辑  ${C}[d]${N} 删除  ${D}[0/q] 返回${N}\n" "$n"
     elif ((n > 9)); then
-      printf "  ${D}操作：${N}${C}[l]${N} ${D}链接  ${C}[a]${N} 添加  ${C}[e]${N} 编辑/用户  ${C}[d]${N} 删除  ${D}[0] 返回${N}\n"
+      printf "  ${D}操作：${N}${C}[l]${N} ${D}链接  ${C}[a]${N} 添加  ${C}[e]${N} 编辑  ${C}[d]${N} 删除  ${D}[0/q] 返回${N}\n"
     else
-      printf "  ${D}操作：${N}${C}[a]${N} ${D}添加入站  ${D}[0] 返回主菜单${N}\n"
+      printf "  ${D}操作：${N}${C}[a]${N} ${D}添加  ${D}[0/q] 返回${N}\n"
     fi
     show_toast "$toast_fn" "$toast_msg"
     toast_fn=""; toast_msg=""
@@ -2374,8 +2395,8 @@ out_menu() {
     done
     echo
     printf "  %s\n" "$RULE"
-    printf "    ${C}[1]${N}  调整 direct 直连 IP 策略   ${C}[3]${N}  删除自定义出站\n"
-    printf "    ${C}[2]${N}  添加代理落地出站          ${D}[0]  返回${N}\n"
+    printf "    ${C}[1]${N}  调整 direct IP 策略   ${C}[3]${N}  删除出站\n"
+    printf "    ${C}[2]${N}  新增代理出站          ${D}[0]  返回${N}\n"
     show_toast "$toast_fn" "$toast_msg"
     toast_fn=""; toast_msg=""
     prompt_key || return
@@ -2385,12 +2406,12 @@ out_menu() {
       0 | q | Q | ESC) return ;;
       1)
         echo
-        printf "    ${D}direct (freedom) 出站 IP 解析偏好：${N}\n"
-        printf "    ${C}[1]${N}  AsIs       ${D}默认，交由系统解析${N}\n"
-        printf "    ${C}[2]${N}  UseIPv4v6  ${D}优先 IPv4，回退 IPv6${N}\n"
-        printf "    ${C}[3]${N}  UseIPv6v4  ${D}优先 IPv6，回退 IPv4${N}\n"
-        printf "    ${C}[4]${N}  UseIPv4    ${D}仅解析 IPv4${N}\n"
-        printf "    ${C}[5]${N}  UseIPv6    ${D}仅解析 IPv6${N}\n"
+        printf "    ${D}direct IP 解析偏好：${N}\n"
+        printf "    ${C}[1]${N}  AsIs       ${D}系统默认${N}\n"
+        printf "    ${C}[2]${N}  UseIPv4v6  ${D}优先 IPv4${N}\n"
+        printf "    ${C}[3]${N}  UseIPv6v4  ${D}优先 IPv6${N}\n"
+        printf "    ${C}[4]${N}  UseIPv4    ${D}仅 IPv4${N}\n"
+        printf "    ${C}[5]${N}  UseIPv6    ${D}仅 IPv6${N}\n"
         printf "    ${D}[0]  取消${N}\n"
         local ds=""
         while :; do
@@ -2421,10 +2442,10 @@ out_menu() {
         ;;
       2)
         echo
-        printf "    ${D}选择落地代理出站协议：${N}\n"
-        printf "    ${C}[1]${N}  VLESS (RAW / XHTTP · Reality / TLS / none)\n"
-        printf "    ${C}[2]${N}  Hysteria2\n"
-        printf "    ${C}[3]${N}  SOCKS5（如本地 WARP / 隧道）\n"
+        printf "    ${D}出站协议：${N}\n"
+        printf "    ${C}[1]${N}  VLESS      ${D}RAW/XHTTP · Reality/TLS/none${N}\n"
+        printf "    ${C}[2]${N}  Hysteria2  ${D}QUIC + TLS${N}\n"
+        printf "    ${C}[3]${N}  SOCKS5     ${D}本地 WARP / 隧道${N}\n"
         printf "    ${D}[0]  取消${N}\n"
         local op=""
         while :; do
@@ -2528,7 +2549,7 @@ out_menu() {
           && tx_commit && { toast_fn=ok; toast_msg="已添加出站 $otag"; } || { tx_rollback "添加出站失败"; pause; }
         ;;
       3)
-        ask_c "输入要删除的出站序号 [1-${#lines[@]}]（0 取消）" "" || continue
+        ask_c "删除出站序号 [1-${#lines[@]}]（0/q 取消）" "" || continue
         [[ $REPLY =~ ^[0-9]+$ ]] && ((10#$REPLY >= 1 && 10#$REPLY <= ${#lines[@]})) || { toast_fn=err; toast_msg="序号无效"; continue; }
         local dtag
         IFS=$'\x1f' read -r _ dtag _ <<<"${lines[$((10#$REPLY - 1))]}"
@@ -2587,8 +2608,8 @@ route_menu() {
     done
     echo
     printf "  %s\n" "$RULE"
-    printf "    ${C}[1]${N}  切换路由 domainStrategy   ${C}[3]${N}  删除自定义规则\n"
-    printf "    ${C}[2]${N}  新增分流规则              ${D}[0]  返回${N}\n"
+    printf "    ${C}[1]${N}  切换域名策略   ${C}[3]${N}  删除规则\n"
+    printf "    ${C}[2]${N}  新增规则       ${D}[0]  返回${N}\n"
     show_toast "$toast_fn" "$toast_msg"
     toast_fn=""; toast_msg=""
     prompt_key || return
@@ -2627,7 +2648,7 @@ route_menu() {
         for ((oi = 0; oi < ${#otags[@]}; oi++)); do
           printf "    ${C}[%s]${N}  %s\n" "$((oi + 1))" "${otags[$oi]}"
         done
-        ask_c "选择目标出站编号 [1-${#otags[@]}]（0 取消）" "1" || continue
+        ask_c "选择出站编号 [1-${#otags[@]}]（0/q 取消）" "1" || continue
         [[ $REPLY =~ ^[0-9]+$ ]] && ((10#$REPLY >= 1 && 10#$REPLY <= ${#otags[@]})) || { toast_fn=err; toast_msg="编号无效"; continue; }
         ot=${otags[$((10#$REPLY - 1))]}
 
@@ -2670,7 +2691,7 @@ route_menu() {
           && tx_commit && { toast_fn=ok; toast_msg="已新增路由规则 -> $ot"; } || { tx_rollback "添加规则失败"; pause; }
         ;;
       3)
-        ask_c "输入要删除的规则编号 [1-${#lines[@]}]（0 取消）" "" || continue
+        ask_c "删除规则编号 [1-${#lines[@]}]（0/q 取消）" "" || continue
         [[ $REPLY =~ ^[0-9]+$ ]] && ((10#$REPLY >= 1 && 10#$REPLY <= ${#lines[@]})) || { toast_fn=err; toast_msg="编号无效"; continue; }
         local ridx=$((10#$REPLY - 1)) rdesc
         IFS=$'\x1f' read -r _ _ rdesc <<<"${lines[$ridx]}"
@@ -2690,10 +2711,10 @@ outbound_routing_menu() {
   local c toast_msg=""
   while :; do
     title "出站与路由"
-    printf "    ${C}[1]${N}  出站管理   ${D}direct 优先栈、添加 VLESS / Hysteria2 / SOCKS5 落地代理${N}\n"
-    printf "    ${C}[2]${N}  路由管理   ${D}按入站 Tag / 域名 / IP 分流与策略切换${N}\n"
+    printf "    ${C}[1]${N}  出站管理   ${D}direct 策略 · 代理出站${N}\n"
+    printf "    ${C}[2]${N}  路由规则   ${D}入站 / 域名 / IP 分流${N}\n"
     echo
-    printf "    ${D}[0]  返回主菜单${N}\n"
+    printf "    ${D}[0]  返回${N}\n"
     show_toast err "$toast_msg"
     toast_msg=""
     prompt_key || return
@@ -2723,10 +2744,10 @@ service_menu() {
     ui_kv "监听模式" "$(_listen_label)"
     ui_kv "主配置源" "$CONF（$(inb_total_count) 个入站）"
     echo
-    printf "    ${C}[1]${N}  "; pad_print "启动 / 重载配置" 20; printf "${C}[3]${N}  切换开机自启\n"
-    printf "    ${C}[2]${N}  "; pad_print "停止服务" 20; printf "${C}[4]${N}  查看运行日志\n"
+    printf "    ${C}[1]${N}  "; pad_print "重载配置" 18; printf "${C}[3]${N}  切换自启\n"
+    printf "    ${C}[2]${N}  "; pad_print "停止服务" 18; printf "${C}[4]${N}  运行日志\n"
     echo
-    printf "    ${D}[0]  返回主菜单${N}\n"
+    printf "    ${D}[0]  返回${N}\n"
     show_toast "$toast_fn" "$toast_msg"
     toast_fn=""; toast_msg=""
     prompt_key || return
@@ -2764,7 +2785,7 @@ uninstall() {
   local n svc_file="/etc/init.d/xray"
   n=$(inb_total_count "$CONF")
   [[ $OS == debian ]] && svc_file="/etc/systemd/system/xray.service"
-  warn "此操作将彻底清除 Xray-core 及其全部数据，且不可恢复"
+  warn "卸载将清除 Xray-core 及其全部配置与证书（不可恢复）"
   ((n > 0)) && warn "当前仍有 $n 个入站配置，卸载后将一并删除"
   echo
   ui_kv "内核文件" "$XR_BIN"
@@ -2816,7 +2837,7 @@ header() {
     fill=$((UI_W - 21))
     ((fill < 2)) && fill=2
     printf "${C}╭─${N} ${B}Xray-core${N}  ${D}未安装${N} ${C}%s${N}\n" "$(_repeat_ch '─' "$fill")"
-    printf "${C}│${N}  ${D}系统环境：%s · 尚未安装内核${N}\n" "$(os_label)"
+    printf "${C}│${N}  ${D}%s · 未安装${N}\n" "$(os_label)"
     printf "${C}╰%s${N}\n" "$(_repeat_ch '─' $((UI_W - 1)))"
   fi
   echo
@@ -2841,7 +2862,7 @@ main_menu() {
     printf "    ${D}[0]  退出面板${N}\n"
     echo
     printf "  %s\n" "$RULE"
-    printf "  ${D}单键直达 · SSOT: config.json · 按 [0/q/Esc] 退出${N}\n"
+    printf "  ${D}按 [0/q/Esc] 退出${N}\n"
     show_toast err "$toast_msg"
     toast_msg=""
     prompt_key || exit 0
