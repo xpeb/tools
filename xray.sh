@@ -229,7 +229,12 @@ ask() {
 }
 
 ask_c() {
-  ask "$@" && [[ $REPLY != "0" && -n $REPLY ]] || return 1
+  while true; do
+    ask "$@" || return 1
+    [[ $REPLY == "0" ]] && return 1
+    [[ -n $REPLY ]] && return 0
+    c_warn "输入不能为空（输入 0 返回）。"
+  done
 }
 
 confirm() {
@@ -1223,50 +1228,52 @@ pick_or_create_cert() {
     [[ -d $d && -f ${d}/fullchain.pem && -f ${d}/privkey.pem ]] && certs+=("$d")
   done
 
-  echo
-  c_important "TLS / XHTTP(TLS) / Hysteria2 必须绑定有效证书与私钥。"
-  local i
-  for ((i = 0; i < ${#certs[@]}; i++)); do
-    local bn tag_s="CA/导入"
-    bn=$(basename "${certs[$i]}")
-    is_self_signed_cert "${certs[$i]}/fullchain.pem" && tag_s="自签"
-    printf '  %s[%d]%s 复用已有证书: %s %s[%s]%s\n' "$C" $((i + 1)) "$N" "$bn" "$D" "$tag_s" "$N"
-  done
-  printf '  %s[A]%s acme.sh HTTP-01 自动申请 (Let'\''s Encrypt)\n' "$C" "$N"
-  printf '  %s[M]%s 导入已有证书与私钥 (OpenSSL 严格校验)\n' "$C" "$N"
-  printf '  %s[S]%s 一键生成自签名证书 (含 SAN 扩展)\n' "$C" "$N"
-  printf '  %s[0]%s 取消\n' "$D" "$N"
-  ask_c "选择证书来源" || return 1
+  while true; do
+    echo
+    c_important "TLS / XHTTP(TLS) / Hysteria2 必须绑定有效证书与私钥。"
+    local i n_reuse=${#certs[@]}
+    for ((i = 0; i < n_reuse; i++)); do
+      local bn tag_s="CA/导入"
+      bn=$(basename "${certs[$i]}")
+      is_self_signed_cert "${certs[$i]}/fullchain.pem" && tag_s="自签"
+      printf '  %s[%d]%s 复用已有证书: %s %s[%s]%s\n' "$C" $((i + 1)) "$N" "$bn" "$D" "$tag_s" "$N"
+    done
+    local opt_acme=$((n_reuse + 1)) opt_imp=$((n_reuse + 2)) opt_self=$((n_reuse + 3))
+    printf '  %s[%d]%s acme.sh HTTP-01 自动申请 (Let'\''s Encrypt)\n' "$C" "$opt_acme" "$N"
+    printf '  %s[%d]%s 导入已有证书与私钥 (OpenSSL 严格校验)\n' "$C" "$opt_imp" "$N"
+    printf '  %s[%d]%s 一键生成自签名证书 (含 SAN 扩展)\n' "$C" "$opt_self" "$N"
+    printf '  %s[0]%s 返回\n' "$D" "$N"
+    ask_c "请选择 [0-${opt_self}]" || return 1
 
-  case "$REPLY" in
-    [Aa]) issue_acme_cert ;;
-    [Mm]) import_manual_cert ;;
-    [Ss]) issue_self_signed_cert ;;
-    *)
-      if [[ $REPLY =~ ^[0-9]+$ ]] && ((REPLY >= 1 && REPLY <= ${#certs[@]})); then
-        d="${certs[$((REPLY - 1))]}"
-        SELECTED_CERT="${d}/fullchain.pem"
-        SELECTED_KEY="${d}/privkey.pem"
-        verify_cert_pair "$SELECTED_CERT" "$SELECTED_KEY" || return 1
-        local bname
-        bname=$(basename "$d")
-        if is_self_signed_cert "$SELECTED_CERT"; then
-          SELECTED_CERT_MODE="self"
-          SELECTED_SNI="${bname#self-}"
-        elif [[ -d "/root/.acme.sh/${bname}_ecc" || -d "/root/.acme.sh/${bname}" ]]; then
-          SELECTED_CERT_MODE="acme"
-          SELECTED_SNI="$bname"
-        else
-          SELECTED_CERT_MODE="import"
-          SELECTED_SNI="$bname"
-        fi
-        set_cert_perms "$d"
+    if [[ $REPLY =~ ^[0-9]+$ ]] && ((REPLY >= 1 && REPLY <= n_reuse)); then
+      d="${certs[$((REPLY - 1))]}"
+      SELECTED_CERT="${d}/fullchain.pem"
+      SELECTED_KEY="${d}/privkey.pem"
+      verify_cert_pair "$SELECTED_CERT" "$SELECTED_KEY" || return 1
+      local bname
+      bname=$(basename "$d")
+      if is_self_signed_cert "$SELECTED_CERT"; then
+        SELECTED_CERT_MODE="self"
+        SELECTED_SNI="${bname#self-}"
+      elif [[ -d "/root/.acme.sh/${bname}_ecc" || -d "/root/.acme.sh/${bname}" ]]; then
+        SELECTED_CERT_MODE="acme"
+        SELECTED_SNI="$bname"
       else
-        c_warn "无效选择。"
-        return 1
+        SELECTED_CERT_MODE="import"
+        SELECTED_SNI="$bname"
       fi
-      ;;
-  esac
+      set_cert_perms "$d"
+      return 0
+    elif [[ $REPLY == "$opt_acme" ]]; then
+      issue_acme_cert && return 0 || return 1
+    elif [[ $REPLY == "$opt_imp" ]]; then
+      import_manual_cert && return 0 || return 1
+    elif [[ $REPLY == "$opt_self" ]]; then
+      issue_self_signed_cert && return 0 || return 1
+    else
+      c_warn "无效选项，请输入 0-${opt_self}。"
+    fi
+  done
 }
 
 # ───────── [Sec 9] 网络探测、L4 共存检测、协议构造与纯文本交付 ─────────
@@ -1814,19 +1821,26 @@ wizard_add_node() {
   }
   ensure_base_files
 
-  title "新建节点向导"
-  printf '  %s[1]%s VLESS + RAW + REALITY + Vision    %s(主力直连，免证书)%s\n' "$C" "$N" "$D" "$N"
-  printf '  %s[2]%s VLESS + RAW + VLESS-ENC + Vision  %s(抗量子，免域名)%s\n' "$C" "$N" "$D" "$N"
-  printf '  %s[3]%s VLESS + RAW + TLS + Vision        %s(经典直连，需证书)%s\n' "$C" "$N" "$D" "$N"
-  printf '  %s[4]%s VLESS + XHTTP + TLS (H2 / H3)     %s(CDN 或 HTTP/3)%s\n' "$C" "$N" "$D" "$N"
-  printf '  %s[5]%s VLESS + XHTTP + REALITY           %s(无域名拟态 HTTP/2)%s\n' "$C" "$N" "$D" "$N"
-  printf '  %s[6]%s VLESS + XHTTP + VLESS-ENC         %s(纯 ENC HTTP 传输)%s\n' "$C" "$N" "$D" "$N"
-  printf '  %s[7]%s Hysteria 2 (QUIC/TLS)             %s(高丢包 UDP 加速)%s\n' "$C" "$N" "$D" "$N"
-  printf '  %s[8]%s Socks5 (本地或密码公网)           %s(基础隧道)%s\n' "$C" "$N" "$D" "$N"
-  printf '  %s[0]%s 返回主菜单\n' "$D" "$N"
-  prompt_key || return 0
-  local preset="$REPLY"
-  [[ $preset == "0" || $preset == "q" || $preset == "Q" || $preset == "ESC" ]] && return 0
+  local preset=""
+  while true; do
+    title "新建节点向导"
+    printf '  %s[1]%s VLESS + RAW + REALITY + Vision    %s(主力直连，免证书)%s\n' "$C" "$N" "$D" "$N"
+    printf '  %s[2]%s VLESS + RAW + VLESS-ENC + Vision  %s(抗量子，免域名)%s\n' "$C" "$N" "$D" "$N"
+    printf '  %s[3]%s VLESS + RAW + TLS + Vision        %s(经典直连，需证书)%s\n' "$C" "$N" "$D" "$N"
+    printf '  %s[4]%s VLESS + XHTTP + TLS (H2 / H3)     %s(CDN 或 HTTP/3)%s\n' "$C" "$N" "$D" "$N"
+    printf '  %s[5]%s VLESS + XHTTP + REALITY           %s(无域名拟态 HTTP/2)%s\n' "$C" "$N" "$D" "$N"
+    printf '  %s[6]%s VLESS + XHTTP + VLESS-ENC         %s(纯 ENC HTTP 传输)%s\n' "$C" "$N" "$D" "$N"
+    printf '  %s[7]%s Hysteria 2 (QUIC/TLS)             %s(高丢包 UDP 加速)%s\n' "$C" "$N" "$D" "$N"
+    printf '  %s[8]%s Socks5 (本地或密码公网)           %s(基础隧道)%s\n' "$C" "$N" "$D" "$N"
+    printf '  %s[0]%s 返回\n' "$D" "$N"
+    prompt_key "请选择 [0-8]" || return 0
+    preset="$REPLY"
+    case "$preset" in
+      0) return 0 ;;
+      1 | 2 | 3 | 4 | 5 | 6 | 7 | 8) break ;;
+      *) c_warn "无效选项，请输入 0-8。"; sleep_frac 0.3 ;;
+    esac
+  done
 
   local inb_json="" tag="" uuid="" pair="" dec="none" c_enc="" r_pbk="" c_mode="" remark=""
   case "$preset" in
@@ -1866,16 +1880,20 @@ wizard_add_node() {
         "raw" "tls" "" "" "" "" "" "" "$SELECTED_CERT" "$SELECTED_KEY" "$SELECTED_SNI")
       ;;
     4) # VLESS + XHTTP + TLS (H2 TCP / H3 UDP, optional ENC)
-      echo
-      printf '  %s[1]%s HTTP/2 (TCP, 兼容 CDN)\n' "$C" "$N"
-      printf '  %s[2]%s HTTP/3 (UDP/QUIC 直连)\n' "$C" "$N"
-      prompt_key "选择 ALPN 传输模式" || return 0
-      local alpn_csv="h2" l4_need="tcp"
-      case "$REPLY" in
-        1) alpn_csv="h2"; l4_need="tcp" ;;
-        2) alpn_csv="h3"; l4_need="udp" ;;
-        *) return 0 ;;
-      esac
+      local alpn_csv="" l4_need=""
+      while true; do
+        echo
+        printf '  %s[1]%s HTTP/2 (TCP, 兼容 CDN)\n' "$C" "$N"
+        printf '  %s[2]%s HTTP/3 (UDP/QUIC 直连)\n' "$C" "$N"
+        printf '  %s[0]%s 返回\n' "$D" "$N"
+        prompt_key "选择 ALPN 传输模式 [0-2]" || return 0
+        case "$REPLY" in
+          0) return 0 ;;
+          1) alpn_csv="h2"; l4_need="tcp"; break ;;
+          2) alpn_csv="h3"; l4_need="udp"; break ;;
+          *) c_warn "无效选项，请输入 0-2。" ;;
+        esac
+      done
       choose_port 443 "$l4_need" || return 0
       pick_or_create_cert || { pause; return 0; }
       c_mode="$SELECTED_CERT_MODE"
@@ -1966,11 +1984,21 @@ wizard_add_node() {
 
 node_edit_users_inline() {
   local tag="$1" state_flag="$2" inb="$3"
-  local proto
+  local proto op="" new_inb=""
   proto=$(jq -r '.protocol' <<<"$inb")
-  printf '  %s[1]%s 新增用户   %s[2]%s 删除用户   %s[0]%s 取消\n' "$C" "$N" "$R" "$N" "$D" "$N"
-  prompt_key || return 0
-  local op="$REPLY" new_inb=""
+  while true; do
+    echo
+    printf '  %s[1]%s 新增用户\n' "$C" "$N"
+    printf '  %s[2]%s 删除用户\n' "$R" "$N"
+    printf '  %s[0]%s 返回\n' "$D" "$N"
+    prompt_key "请选择 [0-2]" || return 0
+    op="$REPLY"
+    case "$op" in
+      0) return 0 ;;
+      1 | 2) break ;;
+      *) c_warn "无效选项，请输入 0-2。" ;;
+    esac
+  done
   case "$op" in
     1)
       ask "用户标识 / 备注名（可选）" "" || true
@@ -2074,99 +2102,105 @@ manage_nodes_menu() {
     fi
 
     echo
-    printf '  %s输入节点序号进入操作，0 返回主菜单%s\n' "$D" "$N"
-    ask "节点序号" "0" || return 0
-    [[ $REPLY == "0" || $REPLY == "q" ]] && return 0
-    [[ $REPLY =~ ^[0-9]+$ ]] && ((REPLY >= 1 && REPLY <= ${#tags[@]})) || { c_warn "序号无效。"; pause; continue; }
+    ask_c "输入节点序号 [1-${#tags[@]}] (0 返回)" || return 0
+    [[ $REPLY =~ ^[0-9]+$ ]] && ((REPLY >= 1 && REPLY <= ${#tags[@]})) || { c_warn "序号无效，请输入 1-${#tags[@]} 或 0。"; pause; continue; }
 
     local sel_tag="${tags[$((REPLY - 1))]}"
-    local rec st inb
-    rec=$(find_inbound_record "$sel_tag") || continue
-    st="${rec%%$'\t'*}"
-    inb="${rec#*$'\t'}"
+    while true; do
+      local rec st inb
+      rec=$(find_inbound_record "$sel_tag") || break
+      st="${rec%%$'\t'*}"
+      inb="${rec#*$'\t'}"
 
-    # 原地操作直接内联执行（严守 <=2 层菜单，且修改仅限启停/改端口/增删用户/改备注地址）
-    print_inbound_delivery "$sel_tag"
-    printf '  %s[1]%s %s   %s[2]%s 改端口   %s[3]%s 增删用户\n' \
-      "$C" "$N" "$([[ $st == active ]] && echo "停用节点" || echo "启用节点")" \
-      "$C" "$N" "$C" "$N"
-    printf '  %s[4]%s 改备注/地址   %s[5]%s 查看JSON   %s[D]%s 删除节点   %s[0]%s 返回\n' \
-      "$C" "$N" "$C" "$N" "$R" "$N" "$D" "$N"
-    c_info "协议/传输/安全层/证书类型如需变更，请删除后通过向导重建。"
-    prompt_key || continue
+      # 原地操作直接内联执行（严守 <=2 层菜单，且修改仅限启停/改端口/增删用户/改备注地址）
+      print_inbound_delivery "$sel_tag"
+      printf '  %s[1]%s %s\n' "$C" "$N" "$([[ $st == active ]] && echo "停用节点" || echo "启用节点")"
+      printf '  %s[2]%s 修改监听端口\n' "$C" "$N"
+      printf '  %s[3]%s 增删节点用户\n' "$C" "$N"
+      printf '  %s[4]%s 修改备注与交付地址\n' "$C" "$N"
+      printf '  %s[5]%s 查看完整 JSON 配置\n' "$C" "$N"
+      printf '  %s[6]%s 删除节点\n' "$R" "$N"
+      printf '  %s[0]%s 返回\n' "$D" "$N"
+      echo
+      c_info "协议/传输/安全层/证书类型如需变更，请删除后通过向导重建。"
+      prompt_key "请选择 [0-6]" || break
 
-    case "$REPLY" in
-      0 | q | Q | ESC) continue ;;
-      1) # 启停切换
-        if [[ $st == "active" ]]; then
-          local new_cfg new_state
-          new_cfg=$(jq --arg t "$sel_tag" '.inbounds |= map(select(.tag != $t))' "$XRAY_CONFIG")
-          new_state=$(jq --argjson inb "$inb" '.disabled = ((.disabled // []) + [$inb])' "$XRAY_STATE")
-          commit_tx "$new_cfg" "$new_state" || true
-        else
-          local need_l4 p
-          need_l4=$(get_inbound_l4_needs "$inb")
-          p=$(jq -r '.port' <<<"$inb")
-          if ! check_port_conflict "$p" "$need_l4" "$sel_tag"; then
-            confirm "仍强制启用该节点？" || { pause; continue; }
+      case "$REPLY" in
+        0) break ;;
+        1) # 启停切换
+          if [[ $st == "active" ]]; then
+            local new_cfg new_state
+            new_cfg=$(jq --arg t "$sel_tag" '.inbounds |= map(select(.tag != $t))' "$XRAY_CONFIG")
+            new_state=$(jq --argjson inb "$inb" '.disabled = ((.disabled // []) + [$inb])' "$XRAY_STATE")
+            commit_tx "$new_cfg" "$new_state" || true
+          else
+            local need_l4 p
+            need_l4=$(get_inbound_l4_needs "$inb")
+            p=$(jq -r '.port' <<<"$inb")
+            if ! check_port_conflict "$p" "$need_l4" "$sel_tag"; then
+              confirm "仍强制启用该节点？" || { pause; continue; }
+            fi
+            local new_cfg new_state
+            new_cfg=$(jq --argjson inb "$inb" '.inbounds = ((.inbounds // []) + [$inb])' "$XRAY_CONFIG")
+            new_state=$(jq --arg t "$sel_tag" '.disabled |= map(select(.tag != $t))' "$XRAY_STATE")
+            commit_tx "$new_cfg" "$new_state" || true
           fi
-          local new_cfg new_state
-          new_cfg=$(jq --argjson inb "$inb" '.inbounds = ((.inbounds // []) + [$inb])' "$XRAY_CONFIG")
-          new_state=$(jq --arg t "$sel_tag" '.disabled |= map(select(.tag != $t))' "$XRAY_STATE")
-          commit_tx "$new_cfg" "$new_state" || true
-        fi
-        pause
-        ;;
-      2) # 改端口
-        local need_l4 old_p
-        need_l4=$(get_inbound_l4_needs "$inb")
-        old_p=$(jq -r '.port' <<<"$inb")
-        choose_port "$old_p" "$need_l4" "$sel_tag" || continue
-        if [[ $st == "active" ]]; then
-          local new_cfg
-          new_cfg=$(jq --arg t "$sel_tag" --argjson p "$WIZ_PORT" '.inbounds |= map(if .tag == $t then .port = $p else . end)' "$XRAY_CONFIG")
-          commit_tx "$new_cfg" "" && c_tip "防火墙请同步放行: $(fmt_l4_label "$need_l4" "$WIZ_PORT")"
-        else
+          pause
+          ;;
+        2) # 改端口
+          local need_l4 old_p
+          need_l4=$(get_inbound_l4_needs "$inb")
+          old_p=$(jq -r '.port' <<<"$inb")
+          choose_port "$old_p" "$need_l4" "$sel_tag" || continue
+          if [[ $st == "active" ]]; then
+            local new_cfg
+            new_cfg=$(jq --arg t "$sel_tag" --argjson p "$WIZ_PORT" '.inbounds |= map(if .tag == $t then .port = $p else . end)' "$XRAY_CONFIG")
+            commit_tx "$new_cfg" "" && c_tip "防火墙请同步放行: $(fmt_l4_label "$need_l4" "$WIZ_PORT")"
+          else
+            local new_state
+            new_state=$(jq --arg t "$sel_tag" --argjson p "$WIZ_PORT" '.disabled |= map(if .tag == $t then .port = $p else . end)' "$XRAY_STATE")
+            commit_tx "$(cat "$XRAY_CONFIG")" "$new_state" || true
+          fi
+          pause
+          ;;
+        3) # 增删用户
+          node_edit_users_inline "$sel_tag" "$st" "$inb"
+          pause
+          ;;
+        4) # 改备注/自定义地址
+          local cur_rm cur_ho
+          cur_rm=$(jq -r --arg t "$sel_tag" '.meta[$t].remark // ""' "$XRAY_STATE")
+          cur_ho=$(jq -r --arg t "$sel_tag" '.meta[$t].host // ""' "$XRAY_STATE")
+          ask "节点备注（留空清除）" "$cur_rm" || continue
+          local new_rm="$REPLY"
+          ask "自定义交付域名/IP（留空则自动双栈探测）" "$cur_ho" || continue
+          local new_ho="$REPLY"
           local new_state
-          new_state=$(jq --arg t "$sel_tag" --argjson p "$WIZ_PORT" '.disabled |= map(if .tag == $t then .port = $p else . end)' "$XRAY_STATE")
+          new_state=$(jq --arg t "$sel_tag" --arg rm "$new_rm" --arg ho "$new_ho" '
+            .meta[$t] = ((.meta[$t] // {}) + {remark: $rm, host: $ho})
+          ' "$XRAY_STATE")
           commit_tx "$(cat "$XRAY_CONFIG")" "$new_state" || true
-        fi
-        pause
-        ;;
-      3) # 增删用户
-        node_edit_users_inline "$sel_tag" "$st" "$inb"
-        pause
-        ;;
-      4) # 改备注/自定义地址
-        local cur_rm cur_ho
-        cur_rm=$(jq -r --arg t "$sel_tag" '.meta[$t].remark // ""' "$XRAY_STATE")
-        cur_ho=$(jq -r --arg t "$sel_tag" '.meta[$t].host // ""' "$XRAY_STATE")
-        ask "节点备注（留空清除）" "$cur_rm" || continue
-        local new_rm="$REPLY"
-        ask "自定义交付域名/IP（留空则自动双栈探测）" "$cur_ho" || continue
-        local new_ho="$REPLY"
-        local new_state
-        new_state=$(jq --arg t "$sel_tag" --arg rm "$new_rm" --arg ho "$new_ho" '
-          .meta[$t] = ((.meta[$t] // {}) + {remark: $rm, host: $ho})
-        ' "$XRAY_STATE")
-        commit_tx "$(cat "$XRAY_CONFIG")" "$new_state" || true
-        pause
-        ;;
-      5) # 查看 JSON
-        echo
-        jq '.' <<<"$inb"
-        pause
-        ;;
-      d | D) # 删除节点
-        if confirm "确认永久删除节点 [${sel_tag}]？"; then
-          local new_cfg new_state
-          new_cfg=$(jq --arg t "$sel_tag" '.inbounds |= map(select(.tag != $t))' "$XRAY_CONFIG")
-          new_state=$(jq --arg t "$sel_tag" '.disabled |= map(select(.tag != $t)) | del(.meta[$t])' "$XRAY_STATE")
-          commit_tx "$new_cfg" "$new_state" || true
-        fi
-        pause
-        ;;
-    esac
+          pause
+          ;;
+        5) # 查看 JSON
+          echo
+          jq '.' <<<"$inb"
+          pause
+          ;;
+        6) # 删除节点
+          if confirm "确认永久删除节点 [${sel_tag}]？"; then
+            local new_cfg new_state
+            new_cfg=$(jq --arg t "$sel_tag" '.inbounds |= map(select(.tag != $t))' "$XRAY_CONFIG")
+            new_state=$(jq --arg t "$sel_tag" '.disabled |= map(select(.tag != $t)) | del(.meta[$t])' "$XRAY_STATE")
+            commit_tx "$new_cfg" "$new_state" || true
+            pause
+            break
+          fi
+          pause
+          ;;
+        *) c_warn "无效选项，请输入 0-6。"; sleep_frac 0.3 ;;
+      esac
+    done
   done
 }
 
@@ -2175,24 +2209,28 @@ cert_manage_menu() {
     title "证书管理"
     list_managed_certs
     echo
-    printf '  %s[1]%s ACME HTTP-01 申请   %s[2]%s 导入已有证书   %s[3]%s 一键自签\n' "$C" "$N" "$C" "$N" "$C" "$N"
-    printf '  %s[4]%s 手动触发 ACME 续期  %s[5]%s 删除证书       %s[0]%s 返回\n' "$C" "$N" "$R" "$N" "$D" "$N"
-    prompt_key || return 0
+    printf '  %s[1]%s acme.sh HTTP-01 自动申请\n' "$C" "$N"
+    printf '  %s[2]%s 导入已有证书与私钥\n' "$C" "$N"
+    printf '  %s[3]%s 一键生成自签名证书\n' "$C" "$N"
+    printf '  %s[4]%s 手动触发 ACME 全部续期\n' "$C" "$N"
+    printf '  %s[5]%s 删除未引用证书\n' "$R" "$N"
+    printf '  %s[0]%s 返回\n' "$D" "$N"
+    prompt_key "请选择 [0-5]" || return 0
     case "$REPLY" in
-      0 | q | Q | ESC) return 0 ;;
+      0) return 0 ;;
       1) issue_acme_cert || true; pause ;;
       2) import_manual_cert || true; pause ;;
       3) issue_self_signed_cert || true; pause ;;
       4)
         if [[ -x $ACME_BIN ]]; then
-          "$ACME_BIN" --cron --home /root/.acme.sh || true
+          (exec 9>&- 2>/dev/null || true; "$ACME_BIN" --cron --home /root/.acme.sh) || true
         else
           c_info "尚未安装 acme.sh。"
         fi
         pause
         ;;
       5)
-        ask_c "输入要删除的托管证书目录名（如 example.com）" || continue
+        ask_c "输入要删除的托管证书目录名（如 example.com，0 返回）" || continue
         local target="${CERT_DIR}/$(basename "$REPLY")"
         [[ -d $target ]] || { c_warn "未找到证书目录: ${target}"; pause; continue; }
         local refs=0
@@ -2205,6 +2243,7 @@ cert_manage_menu() {
         confirm "确认删除证书目录 ${target}？" && rm -rf -- "$target" && c_tip "已删除证书。"
         pause
         ;;
+      *) c_warn "无效选项，请输入 0-5。"; sleep_frac 0.3 ;;
     esac
   done
 }
@@ -2216,19 +2255,23 @@ service_logs_menu() {
     ui_kv "服务单元" "$SERVICE_PATH"
     ui_kv "错误日志" "$ERROR_LOG"
     echo
-    printf '  %s[1]%s 启动   %s[2]%s 停止   %s[3]%s 重启\n' "$C" "$N" "$C" "$N" "$C" "$N"
-    printf '  %s[4]%s 切换开机自启   %s[5]%s 查看最近 40 行日志   %s[0]%s 返回\n' "$C" "$N" "$C" "$N" "$D" "$N"
-    prompt_key || return 0
+    printf '  %s[1]%s 启动服务\n' "$C" "$N"
+    printf '  %s[2]%s 重启服务\n' "$C" "$N"
+    printf '  %s[3]%s 停止服务\n' "$C" "$N"
+    printf '  %s[4]%s 切换开机自启\n' "$C" "$N"
+    printf '  %s[5]%s 查看最近 40 行错误日志\n' "$C" "$N"
+    printf '  %s[0]%s 返回\n' "$D" "$N"
+    prompt_key "请选择 [0-5]" || return 0
     case "$REPLY" in
-      0 | q | Q | ESC) return 0 ;;
+      0) return 0 ;;
       1)
         [[ -x $XRAY_BIN ]] || { c_warn "尚未安装内核。"; pause; continue; }
         install_service_unit
         svc_ctl start && c_tip "服务已启动。" || c_danger "启动失败，请查看日志。"
         pause
         ;;
-      2) svc_ctl stop && c_tip "服务已停止。" || c_warn "停止失败。"; pause ;;
-      3) svc_ctl restart && c_tip "服务已重启。" || c_danger "重启失败，请查看日志。"; pause ;;
+      2) svc_ctl restart && c_tip "服务已重启。" || c_danger "重启失败，请查看日志。"; pause ;;
+      3) svc_ctl stop && c_tip "服务已停止。" || c_warn "停止失败。"; pause ;;
       4)
         if svc_ctl is-enabled; then
           svc_ctl disable && c_info "已关闭开机自启。"
@@ -2246,6 +2289,7 @@ service_logs_menu() {
         fi
         pause
         ;;
+      *) c_warn "无效选项，请输入 0-5。"; sleep_frac 0.3 ;;
     esac
   done
 }
@@ -2257,11 +2301,14 @@ core_config_menu() {
     ui_kv "配置文件" "$XRAY_CONFIG"
     ui_kv "状态侧车" "$XRAY_STATE"
     echo
-    printf '  %s[1]%s 安装 / 升级 Xray-core   %s[2]%s 校验配置 (xray run -test)\n' "$C" "$N" "$C" "$N"
-    printf '  %s[3]%s 从快照回滚配置           %s[4]%s 彻底卸载面板与 Xray   %s[0]%s 返回\n' "$C" "$N" "$R" "$N" "$D" "$N"
-    prompt_key || return 0
+    printf '  %s[1]%s 安装 / 升级 Xray-core\n' "$C" "$N"
+    printf '  %s[2]%s 校验配置文件 (xray run -test)\n' "$C" "$N"
+    printf '  %s[3]%s 从快照回滚配置\n' "$C" "$N"
+    printf '  %s[4]%s 彻底卸载面板与 Xray\n' "$R" "$N"
+    printf '  %s[0]%s 返回\n' "$D" "$N"
+    prompt_key "请选择 [0-4]" || return 0
     case "$REPLY" in
-      0 | q | Q | ESC) return 0 ;;
+      0) return 0 ;;
       1) deploy_or_upgrade_xray ;;
       2)
         [[ -x $XRAY_BIN ]] || { c_warn "尚未安装 Xray-core。"; pause; continue; }
@@ -2285,7 +2332,7 @@ core_config_menu() {
         for ((i = 0; i < ${#snaps[@]}; i++)); do
           printf '  %s[%d]%s %s\n' "$C" $((i + 1)) "$N" "$(basename "${snaps[$i]}")"
         done
-        ask_c "选择回滚快照序号 (0 取消)" || continue
+        ask_c "选择回滚快照序号 (0 返回)" || continue
         [[ $REPLY =~ ^[0-9]+$ ]] && ((REPLY >= 1 && REPLY <= ${#snaps[@]})) || { c_warn "序号无效。"; pause; continue; }
         local s="${snaps[$((REPLY - 1))]}"
         [[ -f ${s}/config.json ]] || { c_danger "快照缺少 config.json。"; pause; continue; }
@@ -2308,6 +2355,7 @@ core_config_menu() {
           exit 0
         fi
         ;;
+      *) c_warn "无效选项，请输入 0-4。"; sleep_frac 0.3 ;;
     esac
   done
 }
@@ -2339,19 +2387,20 @@ main() {
     printf '  %s[4]%s 服务与日志\n' "$C" "$N"
     printf '  %s[5]%s 内核与配置\n' "$C" "$N"
     printf '  %s[0]%s 退出\n' "$D" "$N"
-    prompt_key || break
+    prompt_key "请选择 [0-5]" || break
     case "$REPLY" in
       1) wizard_add_node ;;
       2) manage_nodes_menu ;;
       3) cert_manage_menu ;;
       4) service_logs_menu ;;
       5) core_config_menu ;;
-      0 | q | Q | ESC)
+      0)
         echo
         c_info "已退出面板，后续随时输入 xm 重新进入。"
         echo
         break
         ;;
+      *) c_warn "无效选项，请输入 0-5。"; sleep_frac 0.3 ;;
     esac
   done
 }
