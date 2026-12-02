@@ -160,18 +160,29 @@ header() {
   ui_refresh
   clr
   echo
-  printf '  %sXray-core 极简管理面板 (xm)%s\n' "$B" "$N"
+  if [[ -n ${1:-} ]]; then
+    printf '  %sXray-core 极简管理面板%s %s· %s%s\n' "$B" "$N" "$D" "$1" "$N"
+  else
+    printf '  %sXray-core 极简管理面板%s  %s快捷指令：xm%s\n' "$B" "$N" "$C" "$N"
+  fi
   printf '  %s\n' "$RULE"
 }
 
 title() {
-  header
-  printf '  %s%s%s\n' "$B" "$1" "$N"
-  printf '  %s\n' "$RULE"
+  header "$1"
 }
 
 ui_kv() {
-  printf '  %s%-10s%s %s%s%s\n' "$D" "$1" "$N" "${3:-}" "$2" "$N"
+  local key="$1" val="$2" color="${3:-}"
+  local ascii_only="${key//[^ -~]/}"
+  local bytes=0 ascii_len=0 cjk_cnt=0 disp_w=0 pad=0
+  LC_ALL=C eval 'bytes=${#key}'
+  ascii_len=${#ascii_only}
+  cjk_cnt=$(((bytes - ascii_len) / 3))
+  disp_w=$((ascii_len + cjk_cnt * 2))
+  pad=$((10 - disp_w))
+  ((pad < 1)) && pad=1
+  printf '  %s%s%*s%s%s%s%s\n' "$D" "$key" "$pad" "" "$N" "$color" "$val" "$N"
 }
 
 read_key() {
@@ -1292,6 +1303,7 @@ pick_or_create_cert() {
     printf '  %s[%d]%s acme.sh HTTP-01 自动申请 (Let'\''s Encrypt)\n' "$C" "$opt_acme" "$N"
     printf '  %s[%d]%s 导入已有证书与私钥 (OpenSSL 严格校验)\n' "$C" "$opt_imp" "$N"
     printf '  %s[%d]%s 一键生成自签名证书 (含 SAN 扩展)\n' "$C" "$opt_self" "$N"
+    printf '  %s\n' "$RULE"
     printf '  %s[0]%s 返回\n' "$D" "$N"
     ask_c "请选择 [0-${opt_self}]" || return 2
 
@@ -1939,14 +1951,15 @@ wizard_add_node() {
   local preset=""
   while true; do
     title "新建节点向导"
-    printf '  %s[1]%s VLESS + RAW + REALITY + Vision    %s(主力直连，免证书)%s\n' "$C" "$N" "$D" "$N"
-    printf '  %s[2]%s VLESS + RAW + VLESS-ENC + Vision  %s(抗量子，免域名)%s\n' "$C" "$N" "$D" "$N"
-    printf '  %s[3]%s VLESS + RAW + TLS + Vision        %s(经典直连，需证书)%s\n' "$C" "$N" "$D" "$N"
-    printf '  %s[4]%s VLESS + XHTTP + TLS (H2 / H3)     %s(CDN 或 HTTP/3)%s\n' "$C" "$N" "$D" "$N"
-    printf '  %s[5]%s VLESS + XHTTP + REALITY           %s(无域名拟态 HTTP/2)%s\n' "$C" "$N" "$D" "$N"
-    printf '  %s[6]%s VLESS + XHTTP + VLESS-ENC         %s(纯 ENC HTTP 传输)%s\n' "$C" "$N" "$D" "$N"
-    printf '  %s[7]%s Hysteria 2 (QUIC/TLS)             %s(高丢包 UDP 加速)%s\n' "$C" "$N" "$D" "$N"
-    printf '  %s[8]%s Socks5 (本地或密码公网)           %s(基础隧道)%s\n' "$C" "$N" "$D" "$N"
+    printf '  %s[1]%s VLESS + RAW + REALITY + Vision   %s(主力直连/免证)%s\n' "$C" "$N" "$D" "$N"
+    printf '  %s[2]%s VLESS + RAW + VLESS-ENC + Vision %s(抗量子/免域名)%s\n' "$C" "$N" "$D" "$N"
+    printf '  %s[3]%s VLESS + RAW + TLS + Vision       %s(经典直连/需证)%s\n' "$C" "$N" "$D" "$N"
+    printf '  %s[4]%s VLESS + XHTTP + TLS (H2 / H3)    %s(CDN 或 HTTP/3)%s\n' "$C" "$N" "$D" "$N"
+    printf '  %s[5]%s VLESS + XHTTP + REALITY          %s(拟态 HTTP/2)%s\n' "$C" "$N" "$D" "$N"
+    printf '  %s[6]%s VLESS + XHTTP + VLESS-ENC        %s(纯 ENC HTTP)%s\n' "$C" "$N" "$D" "$N"
+    printf '  %s[7]%s Hysteria 2 (QUIC/TLS)            %s(高丢包 UDP)%s\n' "$C" "$N" "$D" "$N"
+    printf '  %s[8]%s Socks5 (本地/密码公网)           %s(基础隧道)%s\n' "$C" "$N" "$D" "$N"
+    printf '  %s\n' "$RULE"
     printf '  %s[0]%s 返回\n' "$D" "$N"
     prompt_key "请选择 [0-8]" || return 0
     preset="$REPLY"
@@ -2208,12 +2221,14 @@ manage_nodes_menu() {
 
       # 原地操作直接内联执行（严守 <=2 层菜单，且修改仅限启停/改端口/增删用户/改备注地址）
       print_inbound_delivery "$sel_tag"
+      printf '  %s\n' "$RULE"
       printf '  %s[1]%s %s\n' "$C" "$N" "$([[ $st == active ]] && echo "停用节点" || echo "启用节点")"
       printf '  %s[2]%s 修改监听端口\n' "$C" "$N"
       printf '  %s[3]%s 增删节点用户\n' "$C" "$N"
       printf '  %s[4]%s 修改备注与交付地址\n' "$C" "$N"
       printf '  %s[5]%s 查看完整 JSON 配置\n' "$C" "$N"
       printf '  %s[6]%s 删除节点\n' "$R" "$N"
+      printf '  %s\n' "$RULE"
       printf '  %s[0]%s 返回\n' "$D" "$N"
       echo
       c_info "协议/传输/安全层/证书类型如需变更，请删除后通过向导重建。"
@@ -2312,6 +2327,7 @@ cert_manage_menu() {
     printf '  %s[3]%s 一键生成自签名证书\n' "$C" "$N"
     printf '  %s[4]%s 手动触发 ACME 全部续期\n' "$C" "$N"
     printf '  %s[5]%s 删除未引用证书\n' "$R" "$N"
+    printf '  %s\n' "$RULE"
     printf '  %s[0]%s 返回\n' "$D" "$N"
     prompt_key "请选择 [0-5]" || return 0
     local c_rc=0
@@ -2353,12 +2369,13 @@ service_logs_menu() {
     ui_kv "运行状态" "$(fmt_status)"
     ui_kv "服务单元" "$SERVICE_PATH"
     ui_kv "错误日志" "$ERROR_LOG"
-    echo
+    printf '  %s\n' "$RULE"
     printf '  %s[1]%s 启动服务\n' "$C" "$N"
     printf '  %s[2]%s 重启服务\n' "$C" "$N"
     printf '  %s[3]%s 停止服务\n' "$C" "$N"
     printf '  %s[4]%s 切换开机自启\n' "$C" "$N"
     printf '  %s[5]%s 查看最近 40 行错误日志\n' "$C" "$N"
+    printf '  %s\n' "$RULE"
     printf '  %s[0]%s 返回\n' "$D" "$N"
     prompt_key "请选择 [0-5]" || return 0
     case "$REPLY" in
@@ -2399,11 +2416,12 @@ core_config_menu() {
     ui_kv "内核版本" "$(get_local_version)"
     ui_kv "配置文件" "$XRAY_CONFIG"
     ui_kv "状态侧车" "$XRAY_STATE"
-    echo
+    printf '  %s\n' "$RULE"
     printf '  %s[1]%s 安装 / 升级 Xray-core\n' "$C" "$N"
     printf '  %s[2]%s 校验配置文件 (xray run -test)\n' "$C" "$N"
     printf '  %s[3]%s 从快照回滚配置\n' "$C" "$N"
     printf '  %s[4]%s 彻底卸载面板与 Xray\n' "$R" "$N"
+    printf '  %s\n' "$RULE"
     printf '  %s[0]%s 返回\n' "$D" "$N"
     prompt_key "请选择 [0-4]" || return 0
     case "$REPLY" in
@@ -2481,10 +2499,11 @@ main() {
     ui_kv "节点" "${act_cnt} 启用 / ${dis_cnt} 停用"
     printf '  %s\n' "$RULE"
     printf '  %s[1]%s 新建节点\n' "$C" "$N"
-    printf '  %s[2]%s 节点管理 %s(查看 / 启停 / 修改 / 导出 / 删除)%s\n' "$C" "$N" "$D" "$N"
-    printf '  %s[3]%s 证书管理 %s(ACME / 导入 / 自签)%s\n' "$C" "$N" "$D" "$N"
+    printf '  %s[2]%s 节点管理  %s(查看 / 启停 / 修改 / 导出 / 删除)%s\n' "$C" "$N" "$D" "$N"
+    printf '  %s[3]%s 证书管理  %s(ACME / 导入 / 自签)%s\n' "$C" "$N" "$D" "$N"
     printf '  %s[4]%s 服务与日志\n' "$C" "$N"
     printf '  %s[5]%s 内核与配置\n' "$C" "$N"
+    printf '  %s\n' "$RULE"
     printf '  %s[0]%s 退出\n' "$D" "$N"
     prompt_key "请选择 [0-5]" || break
     case "$REPLY" in
