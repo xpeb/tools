@@ -4,41 +4,26 @@
 # 协议: VLESS (RAW/REALITY/ENC, XHTTP/TLS H2/H3) · Hysteria2 · Socks5
 
 # ───────── [Sec 0] POSIX sh 自举头 ─────────
+for _p in /usr/local/sbin /usr/sbin /sbin /usr/local/bin /usr/bin /bin; do
+  case ":${PATH:-}:" in *":${_p}:"*) ;; *) PATH="${PATH:+${PATH}:}${_p}" ;; esac
+done
+unset _p; export PATH
 if [ -z "${BASH_VERSION:-}" ]; then
-  if [ ! -r "$0" ]; then
-    printf '  [危险] 请通过 bash <(curl -fsSL ...) 或保存脚本为文件后执行。\n' >&2
-    exit 1
-  fi
-  if command -v bash >/dev/null 2>&1; then
-    exec bash "$0" "$@"
-  fi
-  if [ "$(id -u)" -ne 0 ]; then
-    printf '  [危险] 请使用 root 权限运行本脚本（如 sudo -i 后再执行）。\n' >&2
-    exit 1
-  fi
+  case "${0##*/}" in sh|dash|ash|busybox|"") false ;; *) [ -f "$0" ] && [ -r "$0" ] ;; esac || {
+    printf '  [危险] 请通过 bash <(curl -fsSL ...) 或保存脚本为文件后执行。\n' >&2; exit 1
+  }
+  command -v bash >/dev/null 2>&1 && exec bash "$0" "$@"
+  [ "$(id -u)" -ne 0 ] && { printf '  [危险] 请使用 root 权限运行本脚本（如 sudo -i 后再执行）。\n' >&2; exit 1; }
   if command -v apk >/dev/null 2>&1; then
     printf '  [信息] 检测到系统缺少 bash，正在通过 apk 引导安装…\n'
-    apk add --no-cache bash >/dev/null 2>&1 || {
-      printf '  [危险] bash 安装失败，请检查 Alpine 软件源配置。\n' >&2
-      exit 1
-    }
+    apk add --no-cache bash >/dev/null 2>&1 || { printf '  [危险] bash 安装失败，请检查 Alpine 软件源配置。\n' >&2; exit 1; }
     exec bash "$0" "$@"
   fi
-  printf '  [危险] 未检测到 bash，请先手动安装 bash 后重试。\n' >&2
-  exit 1
+  printf '  [危险] 未检测到 bash，请先手动安装 bash 后重试。\n' >&2; exit 1
 fi
-
+set +o posix 2>/dev/null || true
 set -uo pipefail
 umask 077
-
-for _p in /usr/local/sbin /usr/sbin /sbin /usr/local/bin /usr/bin /bin; do
-  case ":${PATH:-}:" in
-    *":${_p}:"*) ;;
-    *) PATH="${PATH:+${PATH}:}${_p}" ;;
-  esac
-done
-unset _p
-export PATH
 
 # ───────── [Sec 1] 全局常量与路径契约 ─────────
 readonly PANEL_SIG="Xray-core 极简纯交互式管理脚本"
@@ -136,15 +121,16 @@ header() {
   fi
 }
 
+ui_section() { printf '\n  %s\n' "$1"; }
+
 ui_kv() {
   local key="$1" val="$2"
+  local LC_ALL=C
   local ascii_only="${key//[^ -~]/}"
-  local bytes=0 ascii_len=0 cjk_cnt=0 disp_w=0 pad=0
-  LC_ALL=C eval 'bytes=${#key}'
-  ascii_len=${#ascii_only}
+  local bytes=${#key} ascii_len=${#ascii_only} cjk_cnt=0 disp_w=0 pad=0
   cjk_cnt=$(((bytes - ascii_len) / 3))
   disp_w=$((ascii_len + cjk_cnt * 2))
-  pad=$((7 - disp_w))
+  pad=$((9 - disp_w))
   ((pad < 1)) && pad=1
   printf '  %s%*s%s\n' "$key" "$pad" "" "$val"
 }
@@ -180,7 +166,57 @@ prompt_key() {
   local label="${1:-请选择}"
   printf '\n  %s: ' "$label"
   read_key || return 1
+  [[ $REPLY == "ESC" ]] && REPLY="0"
   printf '%s\n' "$REPLY"
+}
+
+# 编号即时选择：单字符可唯一确定时（含 <=9 项及无歧义前缀）无需回车
+prompt_index() {
+  local label="$1" max="$2" buf="" ch=""
+  printf '\n  %s: ' "$label"
+  while true; do
+    read_key || { echo; return 1; }
+    ch="$REPLY"
+    if [[ $ch == "ESC" ]]; then
+      local _i
+      for ((_i = 0; _i < ${#buf}; _i++)); do printf '\b \b'; done
+      printf '0\n'
+      REPLY="0"
+      return 0
+    fi
+    if [[ -z $buf ]]; then
+      if [[ $ch == "0" ]]; then
+        printf '0\n'
+        REPLY="0"
+        return 0
+      elif [[ $ch =~ ^[1-9]$ ]] && ((10#$ch <= max)); then
+        buf="$ch"
+        printf '%s' "$ch"
+        if ((10#$buf * 10 > max)); then
+          printf '\n'
+          REPLY="$buf"
+          return 0
+        fi
+      fi
+    else
+      if [[ $ch == "ENTER" ]]; then
+        printf '\n'
+        REPLY="$buf"
+        return 0
+      elif [[ $ch == $'\x7f' || $ch == $'\b' ]]; then
+        buf="${buf%?}"
+        printf '\b \b'
+      elif [[ $ch =~ ^[0-9]$ ]] && ((10#"${buf}${ch}" <= max)); then
+        buf="${buf}${ch}"
+        printf '%s' "$ch"
+        if ((10#$buf * 10 > max)); then
+          printf '\n'
+          REPLY="$buf"
+          return 0
+        fi
+      fi
+    fi
+  done
 }
 
 pause() {
@@ -214,15 +250,14 @@ ask_c() {
 confirm() {
   local ans=""
   printf '  %s [y/N]: ' "$1"
-  IFS= read -r ans || return 1
-  [[ $ans == [Yy] ]]
-}
-
-confirm_y() {
-  local ans=""
-  printf '  %s [Y/n]: ' "$1"
-  IFS= read -r ans || return 1
-  [[ -z $ans || $ans == [Yy] ]]
+  read_key || { echo; return 1; }
+  ans="$REPLY"
+  if [[ $ans == [Yy] ]]; then
+    printf '%s\n' "$ans"
+    return 0
+  fi
+  printf 'n\n'
+  return 1
 }
 
 # ───────── [Sec 3] 并发锁、临时目录清理与 OS/Arch 探测 ─────────
@@ -232,6 +267,12 @@ normalize_gh_proxy() {
   p="${p%"${p##*[![:space:]]}"}"
   [[ -n $p && $p != */ ]] && p="${p}/"
   GH_PROXY="$p"
+}
+
+gh_urls() {
+  local raw="$1"
+  [[ -n $GH_PROXY ]] && printf '%s\n' "${GH_PROXY}${raw}"
+  printf '%s\n' "$raw"
 }
 
 cleanup_runtime() {
@@ -250,7 +291,10 @@ init_runtime() {
     exit 1
   }
   chmod 700 "$RUN_TMP" 2>/dev/null || true
-  trap cleanup_runtime EXIT INT TERM HUP
+  trap cleanup_runtime EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  trap 'exit 129' HUP
 }
 
 acquire_lock() {
@@ -329,7 +373,7 @@ ensure_deps() {
     case "$c" in
       ss)     [[ $PKG_MGR == dnf || $PKG_MGR == yum ]] && pkgs+=(iproute) || pkgs+=(iproute2) ;;
       flock)  [[ $PKG_MGR == apk ]] && pkgs+=(util-linux-misc) || pkgs+=(util-linux) ;;
-      setcap) [[ $PKG_MGR == apt ]] && pkgs+=(libcap2-bin) || pkgs+=(libcap) ;;
+      setcap) [[ $PKG_MGR == apt ]] && pkgs+=(libcap2-bin) || { [[ $PKG_MGR == apk ]] && pkgs+=(libcap-setcap) || pkgs+=(libcap); } ;;
       *)      pkgs+=("$c") ;;
     esac
   done
@@ -366,38 +410,46 @@ setup_shortcut() {
     fi
     if [[ -L $SCRIPT_LINK || ! -x $SCRIPT_LINK ]] || ! cmp -s "$self" "$SCRIPT_LINK" 2>/dev/null; then
       mkdir -p /usr/local/bin
-      rm -f -- "$SCRIPT_LINK" 2>/dev/null || true
-      install -m 755 "$self" "$SCRIPT_LINK" 2>/dev/null && c_tip "已注册快捷命令 ${SCRIPT_LINK}" || true
-    fi
-  elif [[ ! -x $SCRIPT_LINK && -n ${SCRIPT_URL:-} ]]; then
-    echo
-    if confirm_y "是否安装快捷命令 ${SCRIPT_LINK}？"; then
-      local u dl_ok=0
-      for u in "${GH_PROXY}${SCRIPT_URL}" "$SCRIPT_URL"; do
-        [[ -n $u ]] || continue
-        if curl -fsSL --connect-timeout 6 --max-time 20 "$u" -o "${RUN_TMP}/xm.sh" 2>/dev/null \
-          && grep -q "$PANEL_SIG" "${RUN_TMP}/xm.sh"; then
-          dl_ok=1
-          break
-        fi
-      done
-      if ((dl_ok)); then
-        mkdir -p /usr/local/bin
-        install -m 755 "${RUN_TMP}/xm.sh" "$SCRIPT_LINK" 2>/dev/null \
-          && c_tip "已注册快捷命令 ${SCRIPT_LINK}，后续直接输入 xm 即可启动。" \
-          || c_warn "写入 ${SCRIPT_LINK} 失败。"
+      chmod 755 /usr/local /usr/local/bin 2>/dev/null || true
+      local tmp_link="${SCRIPT_LINK}.tmp.$$"
+      if install -m 755 "$self" "$tmp_link" 2>/dev/null && mv -f "$tmp_link" "$SCRIPT_LINK"; then
+        c_tip "已注册快捷命令 ${SCRIPT_LINK}"
       else
-        c_warn "快捷命令下载失败，可稍后手动保存至 ${SCRIPT_LINK}。"
+        rm -f -- "$tmp_link" 2>/dev/null || true
       fi
-      sleep_frac 0.4
+    fi
+  elif [[ ! -e $SCRIPT_LINK && ! -L $SCRIPT_LINK && -n ${SCRIPT_URL:-} ]]; then
+    local u dl_ok=0
+    while IFS= read -r u; do
+      [[ -n $u ]] || continue
+      if curl -fsSL --connect-timeout 6 --max-time 20 "$u" -o "${RUN_TMP}/xm.sh" 2>/dev/null \
+        && grep -q "$PANEL_SIG" "${RUN_TMP}/xm.sh"; then
+        dl_ok=1
+        break
+      fi
+    done < <(gh_urls "$SCRIPT_URL")
+    if ((dl_ok)); then
+      mkdir -p /usr/local/bin
+      chmod 755 /usr/local /usr/local/bin 2>/dev/null || true
+      local tmp_link="${SCRIPT_LINK}.tmp.$$"
+      if install -m 755 "${RUN_TMP}/xm.sh" "$tmp_link" 2>/dev/null && mv -f "$tmp_link" "$SCRIPT_LINK"; then
+        c_tip "已自动注册快捷命令 ${SCRIPT_LINK}（输入 xm 启动）"
+      else
+        rm -f -- "$tmp_link" 2>/dev/null || true
+        c_warn "写入 ${SCRIPT_LINK} 失败。"
+      fi
     fi
   fi
 }
 
 # ───────── [Sec 5] 跨 Init 服务抽象与最小权限初始化 ─────────
 ensure_xray_user() {
-  if ! getent group "$XRAY_GROUP" >/dev/null 2>&1; then
-    [[ $OS_TYPE == alpine ]] && addgroup -S "$XRAY_GROUP" >/dev/null 2>&1 || groupadd -r "$XRAY_GROUP" >/dev/null 2>&1 || true
+  if ! getent group "$XRAY_GROUP" >/dev/null 2>&1 && ! grep -q "^${XRAY_GROUP}:" /etc/group 2>/dev/null; then
+    if [[ $OS_TYPE == alpine ]]; then
+      addgroup -S "$XRAY_GROUP" >/dev/null 2>&1 || true
+    else
+      groupadd -r "$XRAY_GROUP" >/dev/null 2>&1 || true
+    fi
   fi
   if ! id "$XRAY_USER" >/dev/null 2>&1; then
     if [[ $OS_TYPE == alpine ]]; then
@@ -408,12 +460,16 @@ ensure_xray_user() {
       useradd -r -M -s "$nologin" -g "$XRAY_GROUP" "$XRAY_USER" >/dev/null 2>&1 || true
     fi
   fi
+  id "$XRAY_USER" >/dev/null 2>&1 || {
+    c_danger "创建系统运行用户 ${XRAY_USER} 失败。"
+    return 1
+  }
 }
 
 ensure_dirs() {
   ensure_xray_user
   mkdir -p "$XRAY_ETC" "$CERT_DIR" "$LOG_DIR"
-  chmod 755 /usr/local /usr/local/etc /var/log 2>/dev/null || true
+  chmod 755 /usr/local /usr/local/bin /usr/local/etc /var/log 2>/dev/null || true
   chown root:"$XRAY_GROUP" "$XRAY_ETC" "$CERT_DIR" 2>/dev/null || true
   chmod 750 "$XRAY_ETC" "$CERT_DIR"
   chown -R "${XRAY_USER}:${XRAY_GROUP}" "$LOG_DIR" 2>/dev/null || true
@@ -424,7 +480,8 @@ ensure_dirs() {
 
 xray_proc_alive() {
   svc_ctl is-active || return 1
-  ps -eo user,args 2>/dev/null | awk -v u="$XRAY_USER" -v b="$XRAY_BIN" '$1==u && $2==b{f=1} END{exit !f}'
+  (ps -eo user,args 2>/dev/null || ps -o user,args 2>/dev/null) \
+    | awk -v u="$XRAY_USER" -v b="$XRAY_BIN" '$1==u && $2==b{f=1} END{exit !f}'
 }
 
 openrc_supports_caps() {
@@ -449,7 +506,17 @@ svc_ctl() {
         is-enabled) rc-update show default 2>/dev/null | awk '$1=="xray"{f=1} END{exit !f}' ;;
         enable)     rc-update add xray default >/dev/null 2>&1 ;;
         disable)    rc-update del xray default >/dev/null 2>&1 ;;
-        stop)       rc-service xray stop >/dev/null 2>&1 || { rc-service xray status >/dev/null 2>&1; (($? == 3)); } ;;
+        stop)
+          [[ -f $SERVICE_PATH ]] || exit 0
+          if rc-service xray status >/dev/null 2>&1; then
+            rc-service xray stop >/dev/null 2>&1 || rc-service xray zap >/dev/null 2>&1
+          else
+            local st_rc=$?
+            ((st_rc == 3)) && exit 0
+            ((st_rc == 32)) && { rc-service xray zap >/dev/null 2>&1; exit $?; }
+            exit "$st_rc"
+          fi
+          ;;
         restart)
           rc-service xray stop >/dev/null 2>&1 || rc-service xray zap >/dev/null 2>&1 || true
           rc-service xray start >/dev/null 2>&1
@@ -477,9 +544,15 @@ svc_ctl() {
 install_service_unit() {
   ensure_dirs
   apply_xray_caps
+  local is_new_unit=0
+  [[ ! -f $SERVICE_PATH ]] && is_new_unit=1
   if [[ $OS_TYPE == alpine ]]; then
-    local cap_line=""
+    local cap_line="" hard_nofile="" rc_nofile=1048576
     openrc_supports_caps && cap_line='capabilities="^cap_net_bind_service"'
+    hard_nofile=$(ulimit -Hn 2>/dev/null || true)
+    if [[ $hard_nofile =~ ^[0-9]+$ ]] && ((hard_nofile < rc_nofile)); then
+      rc_nofile="$hard_nofile"
+    fi
     cat <<INIT >"$SERVICE_PATH"
 #!/sbin/openrc-run
 name="Xray-core"
@@ -491,7 +564,7 @@ command_user="${XRAY_USER}:${XRAY_GROUP}"
 ${cap_line}
 output_log="${ERROR_LOG}"
 error_log="${ERROR_LOG}"
-rc_ulimit="-n 1048576"
+rc_ulimit="-n ${rc_nofile}"
 
 depend() {
   need net
@@ -508,7 +581,7 @@ start_pre() {
 }
 INIT
     chmod 755 "$SERVICE_PATH"
-    svc_ctl enable || true
+    ((is_new_unit)) && { svc_ctl enable || true; }
   else
     cat <<UNIT >"$SERVICE_PATH"
 [Unit]
@@ -535,7 +608,7 @@ WantedBy=multi-user.target
 UNIT
     chmod 644 "$SERVICE_PATH"
     systemctl daemon-reload >/dev/null 2>&1 || true
-    svc_ctl enable || true
+    ((is_new_unit)) && { svc_ctl enable || true; }
   fi
 
   if [[ -d /etc/logrotate.d ]]; then
@@ -618,12 +691,12 @@ fetch_xray_release() {
     LATEST_TAG=$(jq -r '.tag_name // empty' <<<"$api_json")
   else
     local rel_page="https://github.com/${OFFICIAL_REPO}/releases/latest" probe_u
-    for probe_u in "${GH_PROXY}${rel_page}" "$rel_page"; do
+    while IFS= read -r probe_u; do
       [[ -n $probe_u ]] || continue
       eff_url=$(curl -fsSLI -o /dev/null -w '%{url_effective}' --connect-timeout 8 --max-time 12 "$probe_u" 2>/dev/null || true)
       LATEST_TAG=$(printf '%s' "$eff_url" | awk -F'/tag/' '/\/tag\// {gsub(/[\r\n?[:space:]#].*/, "", $2); print $2; exit}')
       [[ -n $LATEST_TAG ]] && break
-    done
+    done < <(gh_urls "$rel_page")
   fi
 
   [[ -n $LATEST_TAG ]] || { c_danger "无法获取 Xray-core 最新版本信息，请检查网络。"; return 1; }
@@ -632,22 +705,20 @@ fetch_xray_release() {
   local raw_url="https://github.com/${OFFICIAL_REPO}/releases/download/${LATEST_TAG}/${ARCH_ZIP}"
   local dgst_url="${raw_url}.dgst" dl_url="$raw_url"
   [[ -n $GH_PROXY ]] && dl_url="${GH_PROXY}${raw_url}"
-  CANDIDATE_URLS=("$dl_url")
-  [[ -n $GH_PROXY ]] && CANDIDATE_URLS+=("$raw_url")
+  CANDIDATE_URLS=()
+  while IFS= read -r u; do CANDIDATE_URLS+=("$u"); done < <(gh_urls "$raw_url")
 
   local dgst_txt="" sha="" u
-  for u in "${GH_PROXY}${dgst_url}" "$dgst_url"; do
+  while IFS= read -r u; do
     [[ -n $u ]] || continue
     dgst_txt=$(curl -fsSL --connect-timeout 6 --max-time 10 "$u" 2>/dev/null || true)
-    [[ -n $dgst_txt ]] && break
-  done
-  if [[ -n $dgst_txt ]]; then
     sha=$(awk -F'=' '/^(SHA256|SHA2-256)=/{gsub(/[[:space:]]/, "", $2); print tolower($2); exit}' <<<"$dgst_txt")
     if [[ $sha =~ ^[0-9a-f]{64}$ ]]; then
       CANDIDATE_SHA["$dl_url"]="$sha"
       CANDIDATE_SHA["$raw_url"]="$sha"
+      break
     fi
-  fi
+  done < <(gh_urls "$dgst_url")
 }
 
 _restore_xray_bin() {
@@ -663,6 +734,7 @@ deploy_or_upgrade_xray() {
   header "$( ((is_upgrade)) && echo "升级内核" || echo "安装内核" )"
 
   local cur_v
+  get_local_version >/dev/null
   cur_v=$(get_local_version)
   c_info "正在查询最新版本 (${OFFICIAL_REPO})…"
   fetch_xray_release || { pause; return 1; }
@@ -676,9 +748,9 @@ deploy_or_upgrade_xray() {
     c_tip "当前已是最新版本 v${LATEST_VER}。"
     confirm "是否仍要覆盖安装？" || return 2
   elif ((is_upgrade)); then
-    confirm_y "确认升级至 v${LATEST_VER}？" || return 2
+    c_info "准备自动升级至 v${LATEST_VER}…"
   else
-    confirm_y "确认安装 Xray-core v${LATEST_VER}？" || return 2
+    c_info "准备自动安装 Xray-core v${LATEST_VER}…"
   fi
 
   local dl_dir="${RUN_TMP}/xray_dl"
@@ -715,7 +787,13 @@ deploy_or_upgrade_xray() {
   local bin_bak="${RUN_TMP}/xray.bak"
   ((is_upgrade)) && cp -f "$XRAY_BIN" "$bin_bak"
 
-  install -m 755 -o root -g root "${dl_dir}/ext/xray" "${XRAY_BIN}.new" && mv -f "${XRAY_BIN}.new" "$XRAY_BIN"
+  mkdir -p /usr/local/bin && chmod 755 /usr/local /usr/local/bin 2>/dev/null || true
+  if ! install -m 755 -o root -g root "${dl_dir}/ext/xray" "${XRAY_BIN}.new" || ! mv -f "${XRAY_BIN}.new" "$XRAY_BIN"; then
+    rm -f -- "${XRAY_BIN}.new"
+    c_danger "安装二进制至 ${XRAY_BIN} 失败！"
+    pause
+    return 1
+  fi
   command -v restorecon >/dev/null 2>&1 && restorecon -F "$XRAY_BIN" 2>/dev/null || true
   apply_xray_caps
 
@@ -737,7 +815,7 @@ deploy_or_upgrade_xray() {
     if xray_proc_alive; then
       c_tip "Xray-core v${LATEST_VER} 部署成功并已以 ${XRAY_USER} 运行。"
       LOCAL_VER="$LATEST_VER"
-      pause
+      sleep_frac 0.9
       return 0
     fi
   fi
@@ -756,6 +834,11 @@ deploy_or_upgrade_xray() {
 ensure_base_files() {
   ensure_dirs
   if [[ ! -s $XRAY_CONFIG ]] || ! jq empty "$XRAY_CONFIG" >/dev/null 2>&1; then
+    [[ -s $XRAY_CONFIG ]] && {
+      local bak_c="${XRAY_CONFIG}.bak.$(date +%s)"
+      cp -f "$XRAY_CONFIG" "$bak_c" 2>/dev/null || true
+      c_warn "检测到损坏的 config.json，已备份至 ${bak_c} 并重建。"
+    }
     local tmp_c="${XRAY_ETC}/.config.init.$$.json"
     cat <<JSON >"$tmp_c"
 {
@@ -780,6 +863,11 @@ JSON
   fi
 
   if [[ ! -s $XRAY_STATE ]] || ! jq empty "$XRAY_STATE" >/dev/null 2>&1; then
+    [[ -s $XRAY_STATE ]] && {
+      local bak_s="${XRAY_STATE}.bak.$(date +%s)"
+      cp -f "$XRAY_STATE" "$bak_s" 2>/dev/null || true
+      c_warn "检测到损坏的 state.json，已备份至 ${bak_s} 并重建。"
+    }
     local tmp_s="${XRAY_ETC}/.state.init.$$.json"
     cat <<'JSON' >"$tmp_s"
 {
@@ -794,15 +882,20 @@ JSON
   fi
 }
 
+_stage_json_obj() {
+  local json_str="$1" out_path="$2" label="$3"
+  if [[ -z $json_str ]] || ! printf '%s\n' "$json_str" | jq -e 'select(type == "object")' >"$out_path" 2>/dev/null; then
+    rm -f -- "$out_path"
+    c_danger "${label} 序列化或校验失败，已中止提交。"
+    return 1
+  fi
+}
+
 commit_state_only() {
   local new_state="$1"
   ensure_base_files
   local tmp_state="${XRAY_ETC}/.state.tmp.$$.json"
-  if ! printf '%s\n' "$new_state" | jq '.' >"$tmp_state" 2>/dev/null; then
-    rm -f -- "$tmp_state"
-    c_danger "state.json 序列化失败，已中止提交。"
-    return 1
-  fi
+  _stage_json_obj "$new_state" "$tmp_state" "state.json" || return 1
   chown root:root "$tmp_state" 2>/dev/null || true
   chmod 600 "$tmp_state"
   mv -f "$tmp_state" "$XRAY_STATE"
@@ -815,16 +908,11 @@ commit_tx() {
 
   local tmp_cfg="${XRAY_ETC}/.config.tmp.$$.json"
   local tmp_state="${XRAY_ETC}/.state.tmp.$$.json"
-  if ! printf '%s\n' "$new_cfg" | jq '.' >"$tmp_cfg" 2>/dev/null; then
-    rm -f -- "$tmp_cfg"
-    c_danger "config.json 序列化失败，已中止提交。"
-    return 1
-  fi
+  _stage_json_obj "$new_cfg" "$tmp_cfg" "config.json" || return 1
 
   if [[ -n $new_state ]]; then
-    if ! printf '%s\n' "$new_state" | jq '.' >"$tmp_state" 2>/dev/null; then
-      rm -f -- "$tmp_cfg" "$tmp_state"
-      c_danger "state.json 序列化失败，已中止提交。"
+    if ! _stage_json_obj "$new_state" "$tmp_state" "state.json"; then
+      rm -f -- "$tmp_cfg"
       return 1
     fi
   fi
@@ -864,8 +952,9 @@ commit_tx() {
       fi
     fi
     c_danger "服务重启未保持运行，正在自动恢复先前配置…"
-    install -m 640 -o root -g "$XRAY_GROUP" "$prev_cfg" "$XRAY_CONFIG"
-    install -m 600 -o root -g root "$prev_state" "$XRAY_STATE"
+    local rb_cfg="${XRAY_ETC}/.config.rb.$$.json" rb_state="${XRAY_ETC}/.state.rb.$$.json"
+    install -m 640 -o root -g "$XRAY_GROUP" "$prev_cfg" "$rb_cfg" && mv -f "$rb_cfg" "$XRAY_CONFIG"
+    install -m 600 -o root -g root "$prev_state" "$rb_state" && mv -f "$rb_state" "$XRAY_STATE"
     svc_ctl restart || true
     return 1
   fi
@@ -879,6 +968,56 @@ active_inbound_count() {
 
 disabled_inbound_count() {
   [[ -f $XRAY_STATE ]] && jq -r '(.disabled // []) | length' "$XRAY_STATE" 2>/dev/null || echo 0
+}
+
+get_outbound_ip_strategy() {
+  [[ -f $XRAY_CONFIG ]] || { printf 'AsIs'; return 0; }
+  local ds=""
+  ds=$(jq -r '
+    ((.outbounds // [])[] | select(.tag == "direct" and .protocol == "freedom") | .streamSettings.sockopt.domainStrategy)
+    // "AsIs"
+  ' "$XRAY_CONFIG" 2>/dev/null | head -n 1 || true)
+  printf '%s' "${ds:-AsIs}"
+}
+
+fmt_ip_strategy() {
+  case "${1:-$(get_outbound_ip_strategy)}" in
+    UseIPv4v6) printf '优先 IPv4 (UseIPv4v6)' ;;
+    UseIPv6v4) printf '优先 IPv6 (UseIPv6v4)' ;;
+    UseIPv4)   printf '仅 IPv4 (UseIPv4)' ;;
+    UseIPv6)   printf '仅 IPv6 (UseIPv6)' ;;
+    *)         printf '系统默认 (AsIs)' ;;
+  esac
+}
+
+set_outbound_ip_strategy() {
+  local ds="$1" new_cfg="" base_cfg=""
+  ensure_base_files
+  base_cfg=$(jq '
+    if any(.outbounds[]?; .tag == "direct" and .protocol == "freedom") then .
+    else .outbounds = ([{tag: "direct", protocol: "freedom"}] + (.outbounds // []))
+    end
+  ' "$XRAY_CONFIG")
+  if [[ $ds == "AsIs" ]]; then
+    new_cfg=$(jq '
+      (.outbounds[] | select(.tag == "direct" and .protocol == "freedom")) |= (
+        if .streamSettings?.sockopt? then
+          .streamSettings.sockopt |= del(.domainStrategy)
+          | if (.streamSettings.sockopt | length) == 0 then .streamSettings |= del(.sockopt) else . end
+          | if (.streamSettings | length) == 0 then del(.streamSettings) else . end
+        else . end
+      )
+      | if .dns == {"servers": ["localhost"]} then del(.dns) else . end
+    ' <<<"$base_cfg")
+  else
+    new_cfg=$(jq --arg ds "$ds" '
+      (.outbounds[] | select(.tag == "direct" and .protocol == "freedom")) |= (
+        .streamSettings = ((.streamSettings // {}) + {sockopt: ((.streamSettings.sockopt // {}) + {domainStrategy: $ds})})
+      )
+      | .dns //= {"servers": ["localhost"]}
+    ' <<<"$base_cfg")
+  fi
+  commit_tx "$new_cfg"
 }
 
 # ───────── [Sec 8] 三模式统一证书引擎 ─────────
@@ -904,6 +1043,59 @@ is_self_signed_cert() {
   subj=$(openssl x509 -in "$cert" -noout -subject 2>/dev/null || true)
   iss=$(openssl x509 -in "$cert" -noout -issuer 2>/dev/null || true)
   [[ -n ${subj#subject=} && ${subj#subject=} == "${iss#issuer=}" ]]
+}
+
+is_inbound_self_signed() {
+  local cert_mode="${1:-}" cert_path="${2:-}"
+  [[ $cert_mode == "self" ]] || { [[ -n $cert_path ]] && is_self_signed_cert "$cert_path"; }
+}
+
+get_cert_dir_mode() {
+  local dir="$1" bname
+  bname=$(basename "$dir")
+  if is_self_signed_cert "${dir}/fullchain.pem"; then
+    printf 'self'
+  elif [[ -d "/root/.acme.sh/${bname}_ecc" || -d "/root/.acme.sh/${bname}" ]]; then
+    printf 'acme'
+  else
+    printf 'import'
+  fi
+}
+
+_fmt_cert_mode_label() {
+  case "$1" in
+    self) printf '自签' ;;
+    acme) printf 'ACME' ;;
+    *)    printf '导入' ;;
+  esac
+}
+
+_extract_cert_dns_sni() {
+  local cert="$1" san="" cn=""
+  [[ -r $cert ]] || return 1
+  san=$(openssl x509 -in "$cert" -noout -ext subjectAltName 2>/dev/null \
+    | tr ',' '\n' | sed -n 's/^[[:space:]]*DNS:[[:space:]]*//p' | head -n 1 || true)
+  san="${san//[[:space:]]/}"
+  if [[ -n $san && $san != *'*'* ]] && sanitize_domain "$san" >/dev/null 2>&1; then
+    sanitize_domain "$san"
+    return 0
+  fi
+  cn=$(openssl x509 -in "$cert" -noout -subject 2>/dev/null \
+    | sed -n 's/.*CN[[:space:]]*=[[:space:]]*\([^,/]*\).*/\1/p' | head -n 1 || true)
+  cn="${cn//[[:space:]]/}"
+  if [[ -n $cn && $cn != *'*'* ]] && sanitize_domain "$cn" >/dev/null 2>&1; then
+    sanitize_domain "$cn"
+    return 0
+  fi
+  return 1
+}
+
+_cert_sha256_pin() {
+  local cert="$1" fp=""
+  [[ -r $cert ]] || return 1
+  fp=$(openssl x509 -in "$cert" -noout -fingerprint -sha256 2>/dev/null | sed -E 's/.*=//; s/://g' | tr 'A-F' 'a-f' || true)
+  [[ $fp =~ ^[0-9a-f]{64}$ ]] || return 1
+  printf '%s' "$fp"
 }
 
 verify_cert_pair() {
@@ -936,40 +1128,33 @@ count_cert_refs() {
 
 list_managed_certs() {
   ensure_dirs
-  local d found=0
+  local -a rows=()
+  local d name exp mode_tag refs max_w=18
   for d in "${CERT_DIR}"/*; do
     [[ -d $d && -f ${d}/fullchain.pem && -f ${d}/privkey.pem ]] || continue
-    found=1
-    local name exp mode_tag="导入" refs=0
     name=$(basename "$d")
+    ((${#name} > max_w)) && max_w=${#name}
     exp=$(openssl x509 -in "${d}/fullchain.pem" -noout -enddate 2>/dev/null | sed 's/notAfter=//' || echo "未知")
-    if is_self_signed_cert "${d}/fullchain.pem"; then
-      mode_tag="自签"
-    elif [[ -d "/root/.acme.sh/${name}_ecc" || -d "/root/.acme.sh/${name}" ]]; then
-      mode_tag="ACME"
-    fi
+    mode_tag=$(_fmt_cert_mode_label "$(get_cert_dir_mode "$d")")
     refs=$(count_cert_refs "${d}/fullchain.pem")
-    printf '  %-20s [%s · 引用:%s] 到期: %s\n' "$name" "$mode_tag" "$refs" "$exp"
+    rows+=("${name}"$'\x1f'"${mode_tag}"$'\x1f'"${refs}"$'\x1f'"${exp}")
   done
-  ((found)) || c_info "暂无托管证书"
+  if ((${#rows[@]} == 0)); then
+    c_info "暂无托管证书"
+    return 0
+  fi
+  local r
+  for r in "${rows[@]}"; do
+    IFS=$'\x1f' read -r name mode_tag refs exp <<<"$r"
+    printf '  %-*s  [%s · 引用:%s]  到期: %s\n' "$max_w" "$name" "$mode_tag" "$refs" "$exp"
+  done
 }
 
 ensure_acme_sh() {
   [[ -x $ACME_BIN ]] && return 0
   c_info "正在安装 acme.sh 客户端…"
-  local email="" log="${RUN_TMP}/acme_install.log"
-  while true; do
-    ask "输入 ACME 注册邮箱（可选，直接回车跳过；不可用 example.com）" "" || return 2
-    email="$REPLY"
-    [[ -z $email ]] && break
-    if [[ $email =~ ^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$ ]] && [[ ! ${email,,} =~ @example\.(com|org|net)$ ]]; then
-      break
-    fi
-    c_warn "邮箱格式无效或使用了保留域名，请重新输入（或直接回车跳过）。"
-  done
-  local -a sh_args=()
-  [[ -n $email ]] && sh_args=(email="$email")
-  if (exec 9>&- 2>/dev/null || true; curl -fsSL https://get.acme.sh | sh -s "${sh_args[@]}" >"$log" 2>&1) && [[ -x $ACME_BIN ]]; then
+  local log="${RUN_TMP}/acme_install.log"
+  if (exec 9>&- 2>/dev/null || true; curl -fsSL https://get.acme.sh | sh -s >"$log" 2>&1) && [[ -x $ACME_BIN ]]; then
     (exec 9>&- 2>/dev/null || true; "$ACME_BIN" --set-default-ca --server letsencrypt >/dev/null 2>&1) || true
     c_tip "acme.sh 安装完成"
     return 0
@@ -1018,10 +1203,13 @@ issue_acme_cert() {
 
   local out_dir="${CERT_DIR}/${dom}"
   mkdir -p "$out_dir"
-  local reload_cmd="chown root:${XRAY_GROUP} '${out_dir}/privkey.pem' '${out_dir}/fullchain.pem' && chmod 640 '${out_dir}/privkey.pem' && chmod 644 '${out_dir}/fullchain.pem' && (systemctl restart xray >/dev/null 2>&1 || rc-service xray restart >/dev/null 2>&1 || true)"
+  set_cert_perms "$out_dir"
+  local -a ecc_flag=()
+  [[ -d "/root/.acme.sh/${dom}_ecc" ]] && ecc_flag=(--ecc)
+  local reload_cmd="chown root:${XRAY_GROUP} '${out_dir}' '${out_dir}/privkey.pem' '${out_dir}/fullchain.pem' && chmod 750 '${out_dir}' && chmod 640 '${out_dir}/privkey.pem' && chmod 644 '${out_dir}/fullchain.pem' && (systemctl restart xray >/dev/null 2>&1 || rc-service xray restart >/dev/null 2>&1 || true)"
   (
     exec 9>&- 2>/dev/null || true
-    "$ACME_BIN" --install-cert -d "$dom" --ecc \
+    "$ACME_BIN" --install-cert -d "$dom" "${ecc_flag[@]}" \
       --fullchain-file "${out_dir}/fullchain.pem" \
       --key-file "${out_dir}/privkey.pem" \
       --reloadcmd "$reload_cmd"
@@ -1059,22 +1247,36 @@ import_manual_cert() {
   [[ -n $sni_slug ]] || sni_slug="imported.local"
   local out_dir="${CERT_DIR}/${sni_slug}"
   mkdir -p "$out_dir"
-  install -m 644 -o root -g "$XRAY_GROUP" "$c_path" "${out_dir}/fullchain.pem"
-  install -m 640 -o root -g "$XRAY_GROUP" "$k_path" "${out_dir}/privkey.pem"
+  if ! [[ $c_path -ef ${out_dir}/fullchain.pem ]]; then
+    install -m 644 -o root -g "$XRAY_GROUP" "$c_path" "${out_dir}/fullchain.pem" || { c_danger "导入证书文件失败！"; return 1; }
+  fi
+  if ! [[ $k_path -ef ${out_dir}/privkey.pem ]]; then
+    install -m 640 -o root -g "$XRAY_GROUP" "$k_path" "${out_dir}/privkey.pem" || { c_danger "导入私钥文件失败！"; return 1; }
+  fi
   set_cert_perms "$out_dir"
 
   SELECTED_CERT="${out_dir}/fullchain.pem"; SELECTED_KEY="${out_dir}/privkey.pem"
-  SELECTED_SNI="$sni_raw"; SELECTED_CERT_MODE="import"
+  if sanitize_domain "$sni_raw" >/dev/null 2>&1; then
+    SELECTED_SNI=$(sanitize_domain "$sni_raw")
+  else
+    SELECTED_SNI=$(_extract_cert_dns_sni "$SELECTED_CERT" || true)
+  fi
+  SELECTED_CERT_MODE="import"
   c_tip "外部证书校验通过并已托管至 ${out_dir}。"
 }
 
 issue_self_signed_cert() {
   ensure_dirs
-  local def_ip=""
+  local def_ip="" cn=""
   def_ip=$(detect_public_ip 4 || true)
-  ask_c "输入自签证书域名或服务器 IP (0 返回)" "${def_ip:-example.com}" || return 2
-  local cn="${REPLY//[[:space:]]/}"
-  [[ -n $cn ]] || return 1
+  while true; do
+    ask_c "输入自签证书域名或服务器 IP (0 返回)" "${def_ip:-example.com}" || return 2
+    cn="${REPLY//[[:space:]]/}"
+    if sanitize_domain "$cn" >/dev/null 2>&1 || is_ipv4 "$cn" || is_ipv6 "$cn"; then
+      break
+    fi
+    c_warn "域名或 IP 格式无效。"
+  done
 
   local out_dir="${CERT_DIR}/self-${cn//[^A-Za-z0-9._-]/_}"
   mkdir -p "$out_dir"
@@ -1101,7 +1303,12 @@ CNF
     -config "$ext_cfg" >/dev/null 2>&1; then
     set_cert_perms "$out_dir"
     SELECTED_CERT="${out_dir}/fullchain.pem"; SELECTED_KEY="${out_dir}/privkey.pem"
-    SELECTED_SNI="$cn"; SELECTED_CERT_MODE="self"
+    if sanitize_domain "$cn" >/dev/null 2>&1; then
+      SELECTED_SNI=$(sanitize_domain "$cn")
+    else
+      SELECTED_SNI=""
+    fi
+    SELECTED_CERT_MODE="self"
     c_tip "自签证书生成完成。"
     c_warn "自签证书无公共 CA 信任链，交付链接将自动附带 insecure 标记。"
     return 0
@@ -1120,20 +1327,23 @@ pick_or_create_cert() {
 
   while true; do
     echo
-    c_important "TLS / Hysteria2 需绑定证书与私钥。"
+    c_important "TLS / Hysteria 2 需绑定证书与私钥。"
     local i n_reuse=${#certs[@]}
-    for ((i = 0; i < n_reuse; i++)); do
-      local bn tag_s="导入"
-      bn=$(basename "${certs[$i]}")
-      is_self_signed_cert "${certs[$i]}/fullchain.pem" && tag_s="自签"
-      printf '  [%d] 复用证书: %s [%s]\n' $((i + 1)) "$bn" "$tag_s"
-    done
     local opt_acme=$((n_reuse + 1)) opt_imp=$((n_reuse + 2)) opt_self=$((n_reuse + 3))
-    printf '  [%d] ACME HTTP-01 自动申请\n' "$opt_acme"
-    printf '  [%d] 导入已有证书\n' "$opt_imp"
-    printf '  [%d] 一键生成自签名证书\n' "$opt_self"
-    printf '  [0] 返回\n'
-    ask_c "请选择 [0-${opt_self}]" || return 2
+    local idx_w=$((opt_self >= 10 ? 4 : 3)) badge=""
+    for ((i = 0; i < n_reuse; i++)); do
+      local bn tag_s
+      bn=$(basename "${certs[$i]}")
+      tag_s=$(_fmt_cert_mode_label "$(get_cert_dir_mode "${certs[$i]}")")
+      printf -v badge '[%d]' $((i + 1))
+      printf '  %-*s 复用证书: %s [%s]\n' "$idx_w" "$badge" "$bn" "$tag_s"
+    done
+    printf -v badge '[%d]' "$opt_acme"; printf '  %-*s ACME HTTP-01 自动申请\n' "$idx_w" "$badge"
+    printf -v badge '[%d]' "$opt_imp";  printf '  %-*s 导入已有证书\n' "$idx_w" "$badge"
+    printf -v badge '[%d]' "$opt_self"; printf '  %-*s 一键生成自签名证书\n' "$idx_w" "$badge"
+    printf '  %-*s 返回\n' "$idx_w" "[0]"
+    prompt_index "请选择 [0-${opt_self}]" "$opt_self" || return 2
+    [[ $REPLY == "0" ]] && return 2
 
     if [[ $REPLY =~ ^[0-9]+$ ]] && ((REPLY >= 1 && REPLY <= n_reuse)); then
       d="${certs[$((REPLY - 1))]}"
@@ -1141,12 +1351,10 @@ pick_or_create_cert() {
       verify_cert_pair "$SELECTED_CERT" "$SELECTED_KEY" || return 1
       local bname
       bname=$(basename "$d")
-      if is_self_signed_cert "$SELECTED_CERT"; then
-        SELECTED_CERT_MODE="self"; SELECTED_SNI="${bname#self-}"
-      elif [[ -d "/root/.acme.sh/${bname}_ecc" || -d "/root/.acme.sh/${bname}" ]]; then
-        SELECTED_CERT_MODE="acme"; SELECTED_SNI="$bname"
-      else
-        SELECTED_CERT_MODE="import"; SELECTED_SNI="$bname"
+      SELECTED_CERT_MODE=$(get_cert_dir_mode "$d")
+      SELECTED_SNI=$(_extract_cert_dns_sni "$SELECTED_CERT" || true)
+      if [[ -z $SELECTED_SNI && $SELECTED_CERT_MODE == "acme" ]] && sanitize_domain "$bname" >/dev/null 2>&1; then
+        SELECTED_SNI=$(sanitize_domain "$bname")
       fi
       set_cert_perms "$d"
       return 0
@@ -1172,6 +1380,27 @@ CACHED_IP6=""
 
 validate_port() {
   [[ ${1:-} =~ ^[0-9]+$ ]] && ((1 <= 10#$1 && 10#$1 <= 65535))
+}
+
+validate_uuid() {
+  [[ ${1:-} =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]]
+}
+
+validate_tag() {
+  [[ ${1:-} =~ ^[A-Za-z0-9._-]{1,32}$ ]]
+}
+
+default_public_listen() {
+  if [[ -r /proc/net/if_inet6 ]] \
+    && [[ $(cat /proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null || echo 1) != "1" ]] \
+    && [[ $(cat /proc/sys/net/ipv6/bindv6only 2>/dev/null || echo 0) != "1" ]] \
+    && awk '$4 == "00" && $1 !~ /^0{31}1$/ {f=1; exit} END{exit !f}' /proc/net/if_inet6 2>/dev/null; then
+    if ! command -v ip >/dev/null 2>&1 || [[ -n $(ip -6 route show default 2>/dev/null || true) ]]; then
+      printf '::'
+      return 0
+    fi
+  fi
+  printf '0.0.0.0'
 }
 
 is_ipv4() {
@@ -1209,8 +1438,22 @@ is_ipv6() {
   }'
 }
 
-port_in_use_tcp() { ss -ltnH 2>/dev/null | awk '{print $4}' | grep -qE "[:.]${1}$"; }
-port_in_use_udp() { ss -lunH 2>/dev/null | awk '{print $4}' | grep -qE "[:.]${1}$"; }
+_port_in_use() {
+  local proto="$1" port="$2"
+  if command -v ss >/dev/null 2>&1; then
+    local flag="-ltnH"
+    [[ $proto == "udp" ]] && flag="-lunH"
+    ss "$flag" 2>/dev/null | awk '{print $4}' | grep -qE "[:.]${port}$"
+  elif command -v netstat >/dev/null 2>&1; then
+    local flag="-ltn"
+    [[ $proto == "udp" ]] && flag="-lun"
+    netstat "$flag" 2>/dev/null | awk 'NR>2{print $4}' | grep -qE "[:.]${port}$"
+  else
+    return 1
+  fi
+}
+port_in_use_tcp() { _port_in_use tcp "$1"; }
+port_in_use_udp() { _port_in_use udp "$1"; }
 url_encode()      { jq -rn --arg v "${1:-}" '$v | @uri'; }
 
 format_host_port() {
@@ -1296,7 +1539,9 @@ readonly JQ_L4_DEF='
     elif .protocol == "socks" then "tcp"
     elif (.streamSettings.network // "raw") == "xhttp" and (.streamSettings.security // "none") == "tls" then
       ((.streamSettings.tlsSettings.alpn // []) | map(tostring)) as $a
-      | if ($a | length) == 1 and $a[0] == "h3" then "udp" else "tcp" end
+      | if ($a | any(. == "h3")) then
+          if ($a | all(. == "h3")) then "udp" else "tcp/udp" end
+        else "tcp" end
     else "tcp" end;
 '
 
@@ -1305,13 +1550,19 @@ get_inbound_l4_needs() {
 }
 
 check_port_conflict() {
-  local port="$1" need_l4="$2" ignore_tag="${3:-}" conflict_msg=""
-  [[ $need_l4 == "tcp" ]] && port_in_use_tcp "$port" && conflict_msg="本机已有进程监听 ${port}/tcp"
-  [[ $need_l4 == "udp" ]] && port_in_use_udp "$port" && conflict_msg="${conflict_msg:+${conflict_msg}；}本机已有进程监听 ${port}/udp"
+  local port="$1" need_l4="$2" ignore_tag="${3:-}" conflict_msg="" ignore_active_l4=""
+  if [[ -n $ignore_tag ]] && svc_ctl is-active 2>/dev/null; then
+    ignore_active_l4=$(jq -r --arg t "$ignore_tag" --argjson p "$port" "${JQ_L4_DEF}"'
+      (.inbounds // [])[] | select(.tag == $t and .port == $p) | l4
+    ' "$XRAY_CONFIG" 2>/dev/null || true)
+  fi
+  [[ $need_l4 == *tcp* && $ignore_active_l4 != *tcp* ]] && port_in_use_tcp "$port" && conflict_msg="本机已有进程监听 ${port}/tcp"
+  [[ $need_l4 == *udp* && $ignore_active_l4 != *udp* ]] && port_in_use_udp "$port" && conflict_msg="${conflict_msg:+${conflict_msg}；}本机已有进程监听 ${port}/udp"
 
   local tag inb_l4 state_tag
   while IFS=$'\x1f' read -r tag inb_l4 state_tag; do
-    [[ -n $tag && $tag != "$ignore_tag" && $inb_l4 == "$need_l4" ]] || continue
+    [[ -n $tag && $tag != "$ignore_tag" ]] || continue
+    [[ $inb_l4 == "$need_l4" || $inb_l4 == "tcp/udp" || $need_l4 == "tcp/udp" ]] || continue
     conflict_msg="${conflict_msg:+${conflict_msg}；}与节点 [${tag}(${state_tag}/${inb_l4})] 冲突"
   done < <(
     jq -r --argjson p "$port" --slurpfile st "$XRAY_STATE" "${JQ_L4_DEF}"'
@@ -1337,12 +1588,12 @@ alloc_unique_tag() {
 }
 
 choose_port() {
-  local def_port="$1" need_l4="$2"
+  local def_port="$1" need_l4="$2" ignore_tag="${3:-}"
   while true; do
     ask_c "监听端口 (1-65535，0 返回)" "$def_port" || return 2
     validate_port "$REPLY" || { c_warn "端口无效，请输入 1-65535 整数。"; continue; }
     WIZ_PORT="$REPLY"
-    if ! check_port_conflict "$WIZ_PORT" "$need_l4"; then
+    if ! check_port_conflict "$WIZ_PORT" "$need_l4" "$ignore_tag"; then
       confirm "仍使用端口 ${WIZ_PORT}？" || continue
     fi
     return 0
@@ -1352,16 +1603,18 @@ choose_port() {
 build_vless_inbound() {
   local tag="$1" port="$2" uuid="$3" flow="$4" dec="$5" net="$6" sec="$7" \
         x_path="$8" x_alpn="$9" r_target="${10}" r_sni="${11}" r_priv="${12}" r_sid="${13}" \
-        cert="${14}" key="${15}" t_sni="${16}"
+        cert="${14}" key="${15}" t_sni="${16}" listen="${17:-}"
+  [[ -n $listen ]] || listen=$(default_public_listen)
+  [[ -n $t_sni ]] && ! sanitize_domain "$t_sni" >/dev/null 2>&1 && t_sni=""
   jq -n \
-    --arg tag "$tag" --argjson port "$port" --arg uuid "$uuid" --arg flow "$flow" \
+    --arg tag "$tag" --arg listen "$listen" --argjson port "$port" --arg uuid "$uuid" --arg flow "$flow" \
     --arg dec "$dec" --arg net "$net" --arg sec "$sec" \
     --arg x_path "$x_path" --arg x_alpn "$x_alpn" \
     --arg r_target "$r_target" --arg r_sni "$r_sni" --arg r_priv "$r_priv" --arg r_sid "$r_sid" \
     --arg cert "$cert" --arg key "$key" --arg t_sni "$t_sni" \
     '{
       tag: $tag,
-      listen: "0.0.0.0",
+      listen: $listen,
       port: $port,
       protocol: "vless",
       settings: {
@@ -1386,18 +1639,24 @@ build_vless_inbound() {
               + (if $t_sni != "" then {serverName: $t_sni} else {} end)
             )
           } else {} end)
-      )
+      ),
+      sniffing: {
+        enabled: true,
+        destOverride: ["http", "tls", "quic"]
+      }
     }'
 }
 
 build_hysteria_inbound() {
-  local tag="$1" port="$2" auth="$3" cert="$4" key="$5" sni="$6"
+  local tag="$1" port="$2" auth="$3" cert="$4" key="$5" sni="$6" listen="${7:-}"
+  [[ -n $listen ]] || listen=$(default_public_listen)
+  [[ -n $sni ]] && ! sanitize_domain "$sni" >/dev/null 2>&1 && sni=""
   jq -n \
-    --arg tag "$tag" --argjson port "$port" --arg auth "$auth" \
+    --arg tag "$tag" --arg listen "$listen" --argjson port "$port" --arg auth "$auth" \
     --arg cert "$cert" --arg key "$key" --arg sni "$sni" \
     '{
       tag: $tag,
-      listen: "0.0.0.0",
+      listen: $listen,
       port: $port,
       protocol: "hysteria",
       settings: {version: 2, users: [{auth: $auth}]},
@@ -1409,24 +1668,54 @@ build_hysteria_inbound() {
           + (if $sni != "" then {serverName: $sni} else {} end)
         ),
         hysteriaSettings: {version: 2}
+      },
+      sniffing: {
+        enabled: true,
+        destOverride: ["http", "tls", "quic"]
       }
     }'
 }
 
+_resolve_socks_udp_ip() {
+  local listen="$1"
+  if [[ $listen == "127.0.0.1" || $listen == "::1" ]]; then
+    printf '%s' "$listen"
+    return 0
+  fi
+  if [[ $listen != "0.0.0.0" && $listen != "::" && -n $listen ]]; then
+    printf '%s' "$listen"
+    return 0
+  fi
+  detect_public_ip 4 2>/dev/null && return 0
+  [[ $listen == "::" ]] && detect_public_ip 6 2>/dev/null && return 0
+  return 1
+}
+
 build_socks_inbound() {
   local tag="$1" listen="$2" port="$3" auth="$4" user="$5" pass="$6"
+  local udp_flag=true udp_ip=""
+  if [[ $listen != "127.0.0.1" && $listen != "::1" ]]; then
+    udp_ip=$(_resolve_socks_udp_ip "$listen" || true)
+    [[ -n $udp_ip ]] || udp_flag=false
+  fi
   jq -n \
     --arg tag "$tag" --arg listen "$listen" --argjson port "$port" \
     --arg auth "$auth" --arg user "$user" --arg pass "$pass" \
+    --argjson udp "$udp_flag" --arg udp_ip "$udp_ip" \
     '{
       tag: $tag,
       listen: $listen,
       port: $port,
       protocol: "socks",
       settings: (
-        {auth: $auth, udp: true}
+        {auth: $auth, udp: $udp}
+        + (if ($udp and $udp_ip != "") then {ip: $udp_ip} else {} end)
         + (if $auth == "password" then {accounts: [{user: $user, pass: $pass}]} else {} end)
-      )
+      ),
+      sniffing: {
+        enabled: true,
+        destOverride: ["http", "tls", "quic"]
+      }
     }'
 }
 
@@ -1439,6 +1728,43 @@ commit_new_inbound() {
     --arg t "$tag" --arg ce "$client_enc" --arg pbk "$reality_pbk" --arg cm "$cert_mode" \
     '.meta[$t] = {client_enc: $ce, reality_pbk: $pbk, cert_mode: $cm}' "$XRAY_STATE")
   commit_tx "$new_cfg" "$new_state"
+}
+
+_commit_updated_inbound() {
+  local state_flag="$1" old_tag="$2" new_inb="$3" new_meta="$4"
+  ensure_base_files
+  local new_tag new_cfg new_state
+  new_tag=$(jq -r '.tag' <<<"$new_inb")
+  if [[ $old_tag == "$new_tag" ]]; then
+    new_state=$(jq --arg t "$old_tag" --argjson m "$new_meta" '.meta[$t] = $m' "$XRAY_STATE")
+  else
+    new_state=$(jq --arg ot "$old_tag" --arg nt "$new_tag" --argjson m "$new_meta" \
+      'del(.meta[$ot]) | .meta[$nt] = $m' "$XRAY_STATE")
+  fi
+  if [[ $state_flag == "active" ]]; then
+    new_cfg=$(jq --arg ot "$old_tag" --argjson inb "$new_inb" \
+      '.inbounds |= map(if .tag == $ot then $inb else . end)' "$XRAY_CONFIG")
+    commit_tx "$new_cfg" "$new_state"
+  else
+    new_state=$(jq --arg ot "$old_tag" --argjson inb "$new_inb" \
+      '.disabled |= map(if .tag == $ot then $inb else . end)' <<<"$new_state")
+    commit_state_only "$new_state"
+  fi
+}
+
+_format_stack_desc() {
+  local proto="$1" net="$2" sec="$3" dec="$4"
+  case "$proto" in
+    vless)
+      if [[ $dec != "none" && -n $dec ]]; then
+        printf 'VLESS/%s/Encryption' "${net^^}"
+      else
+        printf 'VLESS/%s/%s' "${net^^}" "${sec^^}"
+      fi
+      ;;
+    hysteria) printf 'Hysteria 2' ;;
+    *) printf '%s' "${proto^^}" ;;
+  esac
 }
 
 find_inbound_record() {
@@ -1476,6 +1802,7 @@ format_share_link_for_host() {
         r_sni=$(jq -r '.streamSettings.realitySettings.serverNames[0] // ""' <<<"$inb")
         r_sid=$(jq -r '.streamSettings.realitySettings.shortIds[0] // ""' <<<"$inb")
         r_pbk=$(jq -r '.reality_pbk // ""' <<<"$meta")
+        [[ -n $r_pbk ]] || r_pbk="MISSING_REALITY_PBK"
         q+="&sni=$(url_encode "$r_sni")&fp=chrome&pbk=$(url_encode "$r_pbk")&sid=$(url_encode "$r_sid")"
       elif [[ $sec == "tls" ]]; then
         local t_sni t_alpn cert_path c_mode
@@ -1483,18 +1810,23 @@ format_share_link_for_host() {
         t_alpn=$(jq -r '(.streamSettings.tlsSettings.alpn // []) | join(",")' <<<"$inb")
         cert_path=$(jq -r '.streamSettings.tlsSettings.certificates[0].certificateFile // ""' <<<"$inb")
         c_mode=$(jq -r '.cert_mode // ""' <<<"$meta")
-        [[ -n $t_sni ]] && q+="&sni=$(url_encode "$t_sni")"
+        [[ -n $t_sni ]] && sanitize_domain "$t_sni" >/dev/null 2>&1 && q+="&sni=$(url_encode "$t_sni")"
         [[ -n $t_alpn ]] && q+="&alpn=$(url_encode "$t_alpn")"
-        if [[ $c_mode == "self" ]] || is_self_signed_cert "$cert_path"; then
+        if is_inbound_self_signed "$c_mode" "$cert_path"; then
+          local fp_sha256=""
+          fp_sha256=$(_cert_sha256_pin "$cert_path" || true)
+          [[ -n $fp_sha256 ]] && q+="&pcs=$(url_encode "$fp_sha256")"
           q+="&allowInsecure=1"
         fi
       fi
 
       if [[ $net == "xhttp" ]]; then
-        local x_mode x_path
+        local x_mode x_path x_host
         x_mode=$(jq -r '.streamSettings.xhttpSettings.mode // "auto"' <<<"$inb")
         x_path=$(jq -r '.streamSettings.xhttpSettings.path // "/"' <<<"$inb")
+        x_host=$(jq -r '.streamSettings.xhttpSettings.host // ""' <<<"$inb")
         q+="&mode=$(url_encode "$x_mode")&path=$(url_encode "$x_path")"
+        [[ -n $x_host ]] && q+="&host=$(url_encode "$x_host")"
       fi
 
       uuid=$(jq -r '.settings.clients[0].id // ""' <<<"$inb")
@@ -1503,15 +1835,16 @@ format_share_link_for_host() {
       printf 'vless://%s@%s?%s#%s' "$uuid" "$hp" "$q" "$(url_encode "$tag")"
       ;;
     hysteria)
-      local auth h_sni cert_path c_mode insec=""
+      local auth h_sni cert_path c_mode hy_q=""
       auth=$(jq -r '.settings.users[0].auth // ""' <<<"$inb")
       h_sni=$(jq -r '.streamSettings.tlsSettings.serverName // ""' <<<"$inb")
       cert_path=$(jq -r '.streamSettings.tlsSettings.certificates[0].certificateFile // ""' <<<"$inb")
       c_mode=$(jq -r '.cert_mode // ""' <<<"$meta")
-      if [[ $c_mode == "self" ]] || is_self_signed_cert "$cert_path"; then insec="&insecure=1"; fi
-      local link="hy2://$(url_encode "$auth")@${hp}?alpn=h3"
-      [[ -n $h_sni ]] && link+="&sni=$(url_encode "$h_sni")"
-      printf '%s%s#%s' "$link" "$insec" "$(url_encode "$tag")"
+      [[ -n $h_sni ]] && sanitize_domain "$h_sni" >/dev/null 2>&1 && hy_q="sni=$(url_encode "$h_sni")"
+      if is_inbound_self_signed "$c_mode" "$cert_path"; then
+        hy_q="${hy_q:+${hy_q}&}insecure=1"
+      fi
+      printf 'hy2://%s@%s%s#%s' "$(url_encode "$auth")" "$hp" "${hy_q:+?${hy_q}}" "$(url_encode "$tag")"
       ;;
     socks)
       local auth_m u p b64
@@ -1528,14 +1861,9 @@ format_share_link_for_host() {
   esac
 }
 
-print_inbound_delivery() {
-  local tag="$1" rec="" state_flag="" inb="" meta=""
-  rec=$(find_inbound_record "$tag") || { c_warn "未找到节点: ${tag}"; return 1; }
-  state_flag="${rec%%$'\x1f'*}"
-  inb="${rec#*$'\x1f'}"
-  meta=$(jq -c --arg t "$tag" '.meta[$t] // {}' "$XRAY_STATE" 2>/dev/null || echo "{}")
-
-  local proto port listen net sec l4_need cert_mode cert_path dec
+_print_inbound_config_kv() {
+  local inb="$1" state_flag="$2"
+  local proto port listen net sec dec l4_need stack_desc status_txt
   proto=$(jq -r '.protocol' <<<"$inb")
   port=$(jq -r '.port' <<<"$inb")
   listen=$(jq -r '.listen // "0.0.0.0"' <<<"$inb")
@@ -1543,22 +1871,97 @@ print_inbound_delivery() {
   sec=$(jq -r '.streamSettings.security // "none"' <<<"$inb")
   dec=$(jq -r '.settings.decryption // "none"' <<<"$inb")
   l4_need=$(get_inbound_l4_needs "$inb")
+  stack_desc=$(_format_stack_desc "$proto" "$net" "$sec" "$dec")
+  if [[ $state_flag == "active" ]]; then
+    status_txt="${G}${CH_ON}${N} 启用"
+  else
+    status_txt="${Y}${CH_OFF}${N} 停用"
+  fi
+
+  ui_kv "状态" "$status_txt"
+  ui_kv "协议" "${stack_desc} (${l4_need})"
+  ui_kv "监听" "$(format_host_port "$listen" "$port")"
+
+  case "$proto" in
+    vless)
+      local uuid flow
+      uuid=$(jq -r '.settings.clients[0].id // ""' <<<"$inb")
+      flow=$(jq -r '.settings.clients[0].flow // ""' <<<"$inb")
+      ui_kv "UUID" "$uuid"
+      [[ -n $flow ]] && ui_kv "流控" "$flow"
+      if [[ $sec == "reality" ]]; then
+        ui_kv "伪装目标" "$(jq -r '.streamSettings.realitySettings.target // ""' <<<"$inb")"
+        ui_kv "SNI" "$(jq -r '.streamSettings.realitySettings.serverNames[0] // ""' <<<"$inb")"
+        ui_kv "ShortID" "$(jq -r '.streamSettings.realitySettings.shortIds[0] // ""' <<<"$inb")"
+      elif [[ $sec == "tls" ]]; then
+        local alpn sni cert
+        alpn=$(jq -r '(.streamSettings.tlsSettings.alpn // []) | join(",")' <<<"$inb")
+        sni=$(jq -r '.streamSettings.tlsSettings.serverName // ""' <<<"$inb")
+        cert=$(jq -r '.streamSettings.tlsSettings.certificates[0].certificateFile // ""' <<<"$inb")
+        [[ -n $alpn ]] && ui_kv "ALPN" "$alpn"
+        [[ -n $sni ]] && ui_kv "SNI" "$sni"
+        [[ -n $cert ]] && ui_kv "证书" "$(basename "$(dirname "$cert")")"
+      fi
+      if [[ $dec != "none" ]]; then
+        ui_kv "加密" "ML-KEM-768 xorpub"
+      fi
+      if [[ $net == "xhttp" ]]; then
+        local xp xm xh
+        xp=$(jq -r '.streamSettings.xhttpSettings.path // "/"' <<<"$inb")
+        xm=$(jq -r '.streamSettings.xhttpSettings.mode // "auto"' <<<"$inb")
+        xh=$(jq -r '.streamSettings.xhttpSettings.host // ""' <<<"$inb")
+        ui_kv "路径" "${xp} (${xm})"
+        [[ -n $xh ]] && ui_kv "Host" "$xh"
+      fi
+      ;;
+    hysteria)
+      local hsni hcert hauth
+      hsni=$(jq -r '.streamSettings.tlsSettings.serverName // ""' <<<"$inb")
+      hcert=$(jq -r '.streamSettings.tlsSettings.certificates[0].certificateFile // ""' <<<"$inb")
+      hauth=$(jq -r '.settings.users[0].auth // ""' <<<"$inb")
+      ui_kv "认证密钥" "$hauth"
+      [[ -n $hsni ]] && ui_kv "SNI" "$hsni"
+      [[ -n $hcert ]] && ui_kv "证书" "$(basename "$(dirname "$hcert")")"
+      ;;
+    socks)
+      local sa su
+      sa=$(jq -r '.settings.auth // "noauth"' <<<"$inb")
+      if [[ $sa == "password" ]]; then
+        su=$(jq -r '.settings.accounts[0].user // ""' <<<"$inb")
+        ui_kv "认证" "密码 (${su})"
+      else
+        ui_kv "认证" "免认证"
+      fi
+      ;;
+  esac
+  return 0
+}
+
+print_inbound_delivery() {
+  local tag="$1" rec="" state_flag="" inb="" meta=""
+  rec=$(find_inbound_record "$tag") || { c_warn "未找到节点: ${tag}"; return 1; }
+  state_flag="${rec%%$'\x1f'*}"
+  inb="${rec#*$'\x1f'}"
+  meta=$(jq -c --arg t "$tag" '.meta[$t] // {}' "$XRAY_STATE" 2>/dev/null || echo "{}")
+
+  local port listen sec l4_need cert_mode cert_path dec
+  port=$(jq -r '.port' <<<"$inb")
+  listen=$(jq -r '.listen // "0.0.0.0"' <<<"$inb")
+  sec=$(jq -r '.streamSettings.security // "none"' <<<"$inb")
+  dec=$(jq -r '.settings.decryption // "none"' <<<"$inb")
+  l4_need=$(get_inbound_l4_needs "$inb")
   cert_mode=$(jq -r '.cert_mode // ""' <<<"$meta")
   cert_path=$(jq -r '.streamSettings.tlsSettings.certificates[0].certificateFile // ""' <<<"$inb")
 
-  local stack_desc="${proto^^}"
-  if [[ $proto == "vless" ]]; then
-    stack_desc="VLESS/${net^^}/${sec^^}"
-    [[ $dec != "none" ]] && stack_desc="VLESS/RAW/ENC"
-  elif [[ $proto == "hysteria" ]]; then
-    stack_desc="Hysteria 2"
-  fi
-
   header "节点详情 · ${tag}"
-  printf '  %s · %s · %s/%s\n\n' "$stack_desc" "$([[ $state_flag == active ]] && echo "已启用" || echo "已停用")" "$port" "$l4_need"
+  _print_inbound_config_kv "$inb" "$state_flag"
+  echo
 
   [[ $dec != "none" ]] && c_info "VLESS Encryption 长参数已执行 URL 编码。"
-  if [[ $cert_mode == "self" ]] || { [[ -n $cert_path ]] && is_self_signed_cert "$cert_path"; }; then
+  if [[ $sec == "reality" ]] && [[ -z $(jq -r '.reality_pbk // ""' <<<"$meta") ]]; then
+    c_warn "缺少 REALITY 公钥元数据 (reality_pbk)，请轮换密钥以补全分享链接。"
+  fi
+  if is_inbound_self_signed "$cert_mode" "$cert_path"; then
     c_warn "自签证书已自动附带 insecure 标记。"
   fi
   [[ $listen != "127.0.0.1" ]] && c_tip "请放行端口: ${port}/${l4_need}"
@@ -1566,17 +1969,29 @@ print_inbound_delivery() {
   local -a hosts=()
   if [[ $listen == "127.0.0.1" ]]; then
     hosts=("127.0.0.1")
+  elif [[ $listen != "0.0.0.0" && $listen != "::" ]]; then
+    hosts=("$listen")
   else
     local t_sni=""
     [[ $sec == "tls" ]] && t_sni=$(jq -r '.streamSettings.tlsSettings.serverName // ""' <<<"$inb")
-    if [[ -n $t_sni && $cert_mode != "self" ]]; then
+    if [[ -n $t_sni ]] && sanitize_domain "$t_sni" >/dev/null 2>&1 && ! is_inbound_self_signed "$cert_mode" "$cert_path"; then
       hosts=("$t_sni")
     else
-      local ip4 ip6
-      ip4=$(detect_public_ip 4 || true)
-      ip6=$(detect_public_ip 6 || true)
-      [[ -n $ip4 ]] && hosts+=("$ip4")
-      [[ -n $ip6 ]] && hosts+=("$ip6")
+      local ip4="" ip6="" ip_pref=""
+      ip_pref=$(get_outbound_ip_strategy)
+      if [[ $listen == "::" && ( $ip_pref == "UseIPv6v4" || $ip_pref == "UseIPv6" ) ]]; then
+        ip6=$(detect_public_ip 6 || true)
+        ip4=$(detect_public_ip 4 || true)
+        [[ -n $ip6 ]] && hosts+=("$ip6")
+        [[ -n $ip4 ]] && hosts+=("$ip4")
+      else
+        ip4=$(detect_public_ip 4 || true)
+        [[ -n $ip4 ]] && hosts+=("$ip4")
+        if [[ $listen == "::" ]]; then
+          ip6=$(detect_public_ip 6 || true)
+          [[ -n $ip6 ]] && hosts+=("$ip6")
+        fi
+      fi
       [[ ${#hosts[@]} -eq 0 ]] && hosts+=("<SERVER_IP>")
     fi
   fi
@@ -1597,15 +2012,111 @@ _wiz_pick_cert() {
   local rc=0
   pick_or_create_cert || rc=$?
   ((rc == 0)) && return 0
-  ((rc == 2)) && return 2
-  pause
+  ((rc == 2)) || pause
   return 1
+}
+
+_prompt_xhttp_alpn() {
+  while true; do
+    echo
+    printf '  [1] HTTP/2 (TCP, 兼容 CDN)\n'
+    printf '  [2] HTTP/3 (UDP/QUIC 直连)\n'
+    printf '  [0] 返回\n'
+    prompt_key "选择传输协议 [0-2]" || return 1
+    case "$REPLY" in
+      0) return 1 ;;
+      1) SELECTED_XHTTP_ALPN="h2"; SELECTED_XHTTP_L4="tcp"; return 0 ;;
+      2) SELECTED_XHTTP_ALPN="h3"; SELECTED_XHTTP_L4="udp"; return 0 ;;
+      *) c_warn "无效选项，请输入 0-2。" ;;
+    esac
+  done
+}
+
+_prompt_xhttp_path() {
+  local def="${1:-/$(gen_hex 4)}" p=""
+  while true; do
+    ask_c "XHTTP 路径 (0 返回)" "$def" || return 1
+    p="$REPLY"
+    if [[ $p =~ [[:space:]?#] || $p =~ [[:cntrl:]] ]]; then
+      c_warn "路径不可包含空格、?、# 或控制字符。"
+      continue
+    fi
+    [[ $p == /* ]] || p="/${p}"
+    REPLY="$p"
+    return 0
+  done
+}
+
+_prompt_reality_target_and_sni() {
+  local def_t="${1:-www.apple.com:443}" def_s="${2:-}" t="" h="" p="" s=""
+  while true; do
+    ask_c "伪装目标站 (target，默认自动补 :443，0 返回)" "$def_t" || return 1
+    t="$REPLY"
+    if [[ $t =~ [[:space:]] || $t =~ [[:cntrl:]] || $t == *://* || $t == */* ]]; then
+      c_warn "目标站格式无效（不可含空白或协议路径，示例: www.apple.com:443）。"
+      continue
+    fi
+    if is_ipv6 "$t"; then
+      h="$t"
+      t="[${t}]:443"
+      break
+    elif [[ $t =~ ^\[([^]]+)\]:([0-9]+)$ ]]; then
+      h="${BASH_REMATCH[1]}"; p="${BASH_REMATCH[2]}"
+      is_ipv6 "$h" && validate_port "$p" && break
+    elif [[ $t == *:* && $t != *:*:* ]]; then
+      h="${t%%:*}"; p="${t#*:}"
+      if { sanitize_domain "$h" >/dev/null 2>&1 || is_ipv4 "$h"; } && validate_port "$p"; then
+        break
+      fi
+    elif sanitize_domain "$t" >/dev/null 2>&1 || is_ipv4 "$t"; then
+      h="$t"; t="${t}:443"
+      break
+    fi
+    c_warn "目标站格式无效（示例: www.apple.com 或 www.apple.com:443）。"
+  done
+  local s_def="$h"
+  [[ $t == "$def_t" && -n $def_s ]] && s_def="$def_s"
+  while true; do
+    ask_c "SNI 域名 (0 返回)" "$s_def" || return 1
+    s="$REPLY"
+    if [[ ! $s =~ [[:space:]] && ! $s =~ [[:cntrl:]] && $s != *://* && $s != */* && $s != *:* ]] \
+      && sanitize_domain "$s" >/dev/null 2>&1; then
+      SELECTED_REALITY_TARGET="$t"
+      SELECTED_REALITY_SNI=$(sanitize_domain "$s")
+      return 0
+    fi
+    c_warn "SNI 域名格式无效（需合法域名，不可含空格或端口）。"
+  done
+}
+
+_prompt_socks_creds() {
+  local def_u="${1:-user_$(gen_hex 2)}" def_p="${2:-$(gen_pass 16)}" u="" p=""
+  while true; do
+    ask_c "用户名 (0 返回)" "$def_u" || return 1
+    u="$REPLY"
+    if [[ $u =~ [[:space:]:] || $u =~ [[:cntrl:]] ]]; then
+      c_warn "用户名不可包含空格、冒号(:)或控制字符。"
+      continue
+    fi
+    break
+  done
+  while true; do
+    ask_c "密码 (0 返回)" "$def_p" || return 1
+    p="$REPLY"
+    if [[ $p =~ [[:cntrl:]] ]]; then
+      c_warn "密码不可包含控制字符。"
+      continue
+    fi
+    SELECTED_SOCKS_USER="$u"
+    SELECTED_SOCKS_PASS="$p"
+    return 0
+  done
 }
 
 wizard_add_node() {
   [[ -x $XRAY_BIN ]] || {
-    c_warn "尚未安装 Xray-core 内核，请先在 [4] 系统运维 安装内核。"
-    pause
+    c_warn "尚未安装 Xray-core 内核，请先在 [5] 系统运维 安装内核。"
+    sleep_frac 1.0
     return 0
   }
   ensure_base_files
@@ -1613,40 +2124,42 @@ wizard_add_node() {
   local preset=""
   while true; do
     header "新建节点"
-    printf '  [1] VLESS + RAW + REALITY\n'
-    printf '  [2] VLESS + RAW + VLESS-ENC\n'
-    printf '  [3] VLESS + XHTTP + TLS (H2 / H3)\n'
-    printf '  [4] Hysteria 2\n'
-    printf '  [5] Socks5\n'
+    printf '  VLESS 协议\n'
+    printf '  [1] %-28s %s\n' "VLESS + RAW + REALITY"      "免域名伪装直连 (推荐)"
+    printf '  [2] %-28s %s\n' "VLESS + RAW + Encryption"   "后量子加密免证书"
+    printf '  [3] %-28s %s\n' "VLESS + XHTTP + TLS"        "支持 HTTP/2 CDN 与 H3"
+    printf '  [4] %-28s %s\n' "VLESS + XHTTP + Encryption" "XHTTP 后量子加密免证书"
+    ui_section "其他协议"
+    printf '  [5] %-28s %s\n' "Hysteria 2"                 "QUIC 高速传输"
+    printf '  [6] %-28s %s\n' "Socks5"                     "本地或认证代理"
+    echo
     printf '  [0] 返回\n'
-    prompt_key "请选择 [0-5]" || return 0
+    prompt_key "请选择 [0-6]" || return 0
     preset="$REPLY"
     case "$preset" in
       0) return 0 ;;
-      1 | 2 | 3 | 4 | 5) break ;;
-      *) c_warn "无效选项，请输入 0-5。"; sleep_frac 0.3 ;;
+      1 | 2 | 3 | 4 | 5 | 6) break ;;
+      *) c_warn "无效选项，请输入 0-6。"; sleep_frac 0.4 ;;
     esac
   done
 
-  local inb_json="" tag="" uuid="" pair="" dec="none" c_enc="" r_pbk="" c_mode=""
+  local inb_json="" tag="" uuid="" pair="" dec="none" c_enc="" r_pbk="" c_mode="" x_path=""
+  local SELECTED_XHTTP_ALPN="" SELECTED_XHTTP_L4="" SELECTED_REALITY_TARGET="" SELECTED_REALITY_SNI=""
+  local SELECTED_SOCKS_USER="" SELECTED_SOCKS_PASS=""
   case "$preset" in
     1) # VLESS + RAW + REALITY + Vision
       choose_port 443 tcp || return 0
-      ask_c "伪装目标站 (target，默认自动补 :443，0 返回)" "www.apple.com:443" || return 0
-      local r_target="$REPLY"
-      [[ $r_target == *:* ]] || r_target="${r_target}:443"
-      ask_c "SNI 域名 (0 返回)" "${r_target%%:*}" || return 0
-      local r_sni="$REPLY"
-      pair=$(gen_reality_keypair) || { pause; return 1; }
+      _prompt_reality_target_and_sni "www.apple.com:443" || return 0
+      pair=$(gen_reality_keypair) || { pause; return 0; }
       r_pbk="${pair#*$'\t'}"
       uuid=$(gen_uuid)
       tag=$(alloc_unique_tag "vless" "$WIZ_PORT")
       inb_json=$(build_vless_inbound "$tag" "$WIZ_PORT" "$uuid" "xtls-rprx-vision" "none" \
-        "raw" "reality" "" "" "$r_target" "$r_sni" "${pair%%$'\t'*}" "$(gen_hex 4)" "" "" "")
+        "raw" "reality" "" "" "$SELECTED_REALITY_TARGET" "$SELECTED_REALITY_SNI" "${pair%%$'\t'*}" "$(gen_hex 4)" "" "" "")
       ;;
-    2) # VLESS + RAW + ENC + Vision
+    2) # VLESS + RAW + Encryption + Vision
       choose_port 8443 tcp || return 0
-      pair=$(gen_vlessenc_xorpub_pair) || { pause; return 1; }
+      pair=$(gen_vlessenc_xorpub_pair) || { pause; return 0; }
       dec="${pair%%$'\t'*}"
       c_enc="${pair#*$'\t'}"
       uuid=$(gen_uuid)
@@ -1655,32 +2168,30 @@ wizard_add_node() {
         "raw" "none" "" "" "" "" "" "" "" "" "")
       ;;
     3) # VLESS + XHTTP + TLS (H2 TCP / H3 UDP)
-      local alpn="" l4_need=""
-      while true; do
-        echo
-        printf '  [1] HTTP/2 (TCP, 兼容 CDN)\n'
-        printf '  [2] HTTP/3 (UDP/QUIC 直连)\n'
-        printf '  [0] 返回\n'
-        prompt_key "选择传输模式 [0-2]" || return 0
-        case "$REPLY" in
-          0) return 0 ;;
-          1) alpn="h2"; l4_need="tcp"; break ;;
-          2) alpn="h3"; l4_need="udp"; break ;;
-          *) c_warn "无效选项，请输入 0-2。" ;;
-        esac
-      done
-      choose_port 443 "$l4_need" || return 0
+      _prompt_xhttp_alpn || return 0
+      choose_port 443 "$SELECTED_XHTTP_L4" || return 0
       _wiz_pick_cert || return 0
       c_mode="$SELECTED_CERT_MODE"
-      ask_c "XHTTP 路径 (0 返回)" "/$(gen_hex 4)" || return 0
-      local x_path="$REPLY"
-      [[ $x_path == /* ]] || x_path="/${x_path}"
+      _prompt_xhttp_path "/$(gen_hex 4)" || return 0
+      x_path="$REPLY"
       uuid=$(gen_uuid)
       tag=$(alloc_unique_tag "vless" "$WIZ_PORT")
       inb_json=$(build_vless_inbound "$tag" "$WIZ_PORT" "$uuid" "" "none" \
-        "xhttp" "tls" "$x_path" "$alpn" "" "" "" "" "$SELECTED_CERT" "$SELECTED_KEY" "$SELECTED_SNI")
+        "xhttp" "tls" "$x_path" "$SELECTED_XHTTP_ALPN" "" "" "" "" "$SELECTED_CERT" "$SELECTED_KEY" "$SELECTED_SNI")
       ;;
-    4) # Hysteria 2
+    4) # VLESS + XHTTP + Encryption (无 TLS、无 Vision)
+      choose_port 8080 tcp || return 0
+      _prompt_xhttp_path "/$(gen_hex 4)" || return 0
+      x_path="$REPLY"
+      pair=$(gen_vlessenc_xorpub_pair) || { pause; return 0; }
+      dec="${pair%%$'\t'*}"
+      c_enc="${pair#*$'\t'}"
+      uuid=$(gen_uuid)
+      tag=$(alloc_unique_tag "vless" "$WIZ_PORT")
+      inb_json=$(build_vless_inbound "$tag" "$WIZ_PORT" "$uuid" "" "$dec" \
+        "xhttp" "none" "$x_path" "" "" "" "" "" "" "" "")
+      ;;
+    5) # Hysteria 2
       get_local_version >/dev/null
       if [[ $LOCAL_VER =~ ^[0-9] ]] && ! ver_ge "$LOCAL_VER" "26.0.0"; then
         c_warn "当前 Xray-core v${LOCAL_VER} 可能不支持原生 hysteria（建议 >= v26.x）。"
@@ -1691,16 +2202,29 @@ wizard_add_node() {
       tag=$(alloc_unique_tag "hy2" "$WIZ_PORT")
       inb_json=$(build_hysteria_inbound "$tag" "$WIZ_PORT" "$(gen_pass 20)" "$SELECTED_CERT" "$SELECTED_KEY" "$SELECTED_SNI")
       ;;
-    5) # Socks5
+    6) # Socks5
       choose_port 1080 tcp || return 0
       local s_listen="127.0.0.1" s_auth="noauth" s_user="" s_pass=""
-      if confirm "允许公网访问 (0.0.0.0)？否仅监听 127.0.0.1"; then
-        s_listen="0.0.0.0"; s_auth="password"
-        ask_c "用户名 (0 返回)" "user_$(gen_hex 2)" || return 0
-        s_user="$REPLY"
-        ask_c "密码 (0 返回)" "$(gen_pass 16)" || return 0
-        s_pass="$REPLY"
-      fi
+      while true; do
+        echo
+        printf '  [1] 仅本机监听 (127.0.0.1，免认证)\n'
+        printf '  [2] 允许公网访问 (密码认证)\n'
+        printf '  [0] 返回\n'
+        prompt_key "选择访问范围 [0-2]" || return 0
+        case "$REPLY" in
+          0) return 0 ;;
+          1) break ;;
+          2)
+            s_listen=$(default_public_listen)
+            s_auth="password"
+            _prompt_socks_creds || return 0
+            s_user="$SELECTED_SOCKS_USER"
+            s_pass="$SELECTED_SOCKS_PASS"
+            break
+            ;;
+          *) c_warn "无效选项，请输入 0-2。" ;;
+        esac
+      done
       tag=$(alloc_unique_tag "socks" "$WIZ_PORT")
       inb_json=$(build_socks_inbound "$tag" "$s_listen" "$WIZ_PORT" "$s_auth" "$s_user" "$s_pass")
       ;;
@@ -1712,41 +2236,316 @@ wizard_add_node() {
   pause
 }
 
+MODIFIED_TAG=""
+
+_edit_listen_addr() {
+  local cur="$1"
+  while true; do
+    echo
+    printf '  [1] 双栈公网 (::)\n'
+    printf '  [2] IPv4 公网 (0.0.0.0)\n'
+    printf '  [3] 仅本机回环 (127.0.0.1)\n'
+    printf '  [0] 返回\n'
+    prompt_key "选择监听地址 [0-3] (当前 ${cur})" || return 1
+    case "$REPLY" in
+      0) return 1 ;;
+      1) REPLY="::"; return 0 ;;
+      2) REPLY="0.0.0.0"; return 0 ;;
+      3) REPLY="127.0.0.1"; return 0 ;;
+      *) c_warn "无效选项，请输入 0-3。" ;;
+    esac
+  done
+}
+
+_edit_rename_tag() {
+  local old_tag="$1" nt=""
+  while true; do
+    ask_c "新节点标识 (字母/数字/._-，最长32位，0 返回)" "$old_tag" || return 1
+    nt="$REPLY"
+    [[ $nt == "$old_tag" ]] && return 1
+    if ! validate_tag "$nt"; then
+      c_warn "标识格式无效，仅允许字母、数字及 . _ -"
+      continue
+    fi
+    if jq -e --arg t "$nt" '.inbounds[]? | select(.tag == $t)' "$XRAY_CONFIG" >/dev/null 2>&1 \
+      || jq -e --arg t "$nt" '.disabled[]? | select(.tag == $t)' "$XRAY_STATE" >/dev/null 2>&1; then
+      c_warn "节点标识 [${nt}] 已存在，请更换。"
+      continue
+    fi
+    REPLY="$nt"
+    return 0
+  done
+}
+
+modify_inbound_menu() {
+  local tag="$1"
+  MODIFIED_TAG="$tag"
+  local SELECTED_XHTTP_ALPN="" SELECTED_XHTTP_L4="" SELECTED_REALITY_TARGET="" SELECTED_REALITY_SNI=""
+  local SELECTED_SOCKS_USER="" SELECTED_SOCKS_PASS=""
+
+  while true; do
+    local rec="" st="" inb="" meta=""
+    rec=$(find_inbound_record "$tag") || return 0
+    st="${rec%%$'\x1f'*}"
+    inb="${rec#*$'\x1f'}"
+    meta=$(jq -c --arg t "$tag" '.meta[$t] // {}' "$XRAY_STATE" 2>/dev/null || echo "{}")
+
+    local proto net sec dec port listen l4_need
+    proto=$(jq -r '.protocol' <<<"$inb")
+    net=$(jq -r '.streamSettings.network // "raw"' <<<"$inb")
+    sec=$(jq -r '.streamSettings.security // "none"' <<<"$inb")
+    dec=$(jq -r '.settings.decryption // "none"' <<<"$inb")
+    port=$(jq -r '.port' <<<"$inb")
+    listen=$(jq -r '.listen // "0.0.0.0"' <<<"$inb")
+    l4_need=$(get_inbound_l4_needs "$inb")
+
+    header "修改节点 · ${tag}"
+    _print_inbound_config_kv "$inb" "$st"
+    echo
+
+    local -a actions=() labels=()
+    actions+=("port"); labels+=("修改监听端口 (${port}/${l4_need})")
+    if [[ $proto == "vless" ]]; then
+      if [[ $net == "xhttp" ]]; then
+        actions+=("xhttp_path"); labels+=("修改 XHTTP 路径与模式")
+        [[ $sec == "tls" ]] && { actions+=("xhttp_alpn"); labels+=("切换传输协议 (H2 TCP / H3 UDP)"); }
+      fi
+      if [[ $sec == "reality" ]]; then
+        actions+=("reality_target"); labels+=("修改伪装目标与 SNI")
+        actions+=("reality_keys");   labels+=("轮换 REALITY 密钥与 ShortID")
+      elif [[ $sec == "tls" ]]; then
+        actions+=("tls_cert"); labels+=("更换 TLS 证书 / SNI")
+      fi
+      [[ $dec != "none" ]] && { actions+=("vless_enc"); labels+=("轮换 VLESS Encryption 密钥"); }
+      actions+=("uuid"); labels+=("修改 / 重置 UUID")
+    elif [[ $proto == "hysteria" ]]; then
+      actions+=("hy2_auth"); labels+=("修改认证密码")
+      actions+=("tls_cert"); labels+=("更换 TLS 证书 / SNI")
+    elif [[ $proto == "socks" ]]; then
+      actions+=("socks_auth"); labels+=("修改认证方式与账密")
+    fi
+    actions+=("listen"); labels+=("切换监听地址 (${listen})")
+    actions+=("rename"); labels+=("重命名节点标识 (${tag})")
+
+    printf '  修改项\n'
+    local i max_op=${#actions[@]}
+    for ((i = 0; i < max_op; i++)); do
+      printf '  [%d] %s\n' $((i + 1)) "${labels[$i]}"
+    done
+    echo
+    printf '  [0] 返回\n'
+    prompt_key "请选择 [0-${max_op}]" || return 0
+    [[ $REPLY == "0" ]] && return 0
+    if [[ ! $REPLY =~ ^[0-9]+$ ]] || ((REPLY < 1 || REPLY > max_op)); then
+      c_warn "无效选项，请输入 0-${max_op}。"
+      sleep_frac 0.3
+      continue
+    fi
+
+    local act="${actions[$((REPLY - 1))]}"
+    local new_inb="$inb" new_meta="$meta"
+    case "$act" in
+      port)
+        choose_port "$port" "$l4_need" "$tag" || continue
+        new_inb=$(jq --argjson p "$WIZ_PORT" '.port = $p' <<<"$inb")
+        ;;
+      reality_target)
+        local cur_t cur_s
+        cur_t=$(jq -r '.streamSettings.realitySettings.target // "www.apple.com:443"' <<<"$inb")
+        cur_s=$(jq -r '.streamSettings.realitySettings.serverNames[0] // ""' <<<"$inb")
+        _prompt_reality_target_and_sni "$cur_t" "$cur_s" || continue
+        new_inb=$(jq --arg t "$SELECTED_REALITY_TARGET" --arg s "$SELECTED_REALITY_SNI" \
+          '.streamSettings.realitySettings.target = $t | .streamSettings.realitySettings.serverNames = [$s]' <<<"$inb")
+        ;;
+      reality_keys)
+        local pair new_sid
+        pair=$(gen_reality_keypair) || { pause; continue; }
+        new_sid=$(gen_hex 4)
+        new_inb=$(jq --arg priv "${pair%%$'\t'*}" --arg sid "$new_sid" \
+          '.streamSettings.realitySettings.privateKey = $priv | .streamSettings.realitySettings.shortIds = [$sid]' <<<"$inb")
+        new_meta=$(jq --arg pbk "${pair#*$'\t'}" '.reality_pbk = $pbk' <<<"$meta")
+        ;;
+      xhttp_path)
+        local cur_xp cur_xm cur_xh new_xp new_xm="auto" new_xh=""
+        cur_xp=$(jq -r '.streamSettings.xhttpSettings.path // "/"' <<<"$inb")
+        cur_xm=$(jq -r '.streamSettings.xhttpSettings.mode // "auto"' <<<"$inb")
+        cur_xh=$(jq -r '.streamSettings.xhttpSettings.host // ""' <<<"$inb")
+        _prompt_xhttp_path "$cur_xp" || continue
+        new_xp="$REPLY"
+        while true; do
+          echo
+          printf '  [1] auto (推荐)\n'
+          printf '  [2] packet-up\n'
+          printf '  [3] stream-up\n'
+          printf '  [4] stream-one\n'
+          printf '  [0] 返回\n'
+          prompt_key "选择传输模式 [0-4] (当前 ${cur_xm})" || { new_xm=""; break; }
+          case "$REPLY" in
+            0) new_xm=""; break ;;
+            1) new_xm="auto"; break ;;
+            2) new_xm="packet-up"; break ;;
+            3) new_xm="stream-up"; break ;;
+            4) new_xm="stream-one"; break ;;
+            *) c_warn "无效选项，请输入 0-4。" ;;
+          esac
+        done
+        [[ -n $new_xm ]] || continue
+        ask "伪装 Host（可选，输入 - 清空，回车保留）" "$cur_xh" || continue
+        [[ $REPLY == "-" ]] && new_xh="" || new_xh="$REPLY"
+        new_inb=$(jq --arg p "$new_xp" --arg m "$new_xm" --arg h "$new_xh" \
+          '.streamSettings.xhttpSettings = ({path: $p, mode: $m} + (if $h != "" then {host: $h} else {} end))' <<<"$inb")
+        ;;
+      xhttp_alpn)
+        _prompt_xhttp_alpn || continue
+        if [[ $SELECTED_XHTTP_L4 != "$l4_need" ]] && ! check_port_conflict "$port" "$SELECTED_XHTTP_L4" "$tag"; then
+          confirm "仍强制切换为 ${SELECTED_XHTTP_ALPN^^} (${SELECTED_XHTTP_L4})？" || continue
+        fi
+        new_inb=$(jq --arg a "$SELECTED_XHTTP_ALPN" '.streamSettings.tlsSettings.alpn = [$a]' <<<"$inb")
+        ;;
+      tls_cert)
+        _wiz_pick_cert || continue
+        local valid_sni=""
+        sanitize_domain "$SELECTED_SNI" >/dev/null 2>&1 && valid_sni=$(sanitize_domain "$SELECTED_SNI")
+        new_inb=$(jq --arg c "$SELECTED_CERT" --arg k "$SELECTED_KEY" --arg s "$valid_sni" \
+          '.streamSettings.tlsSettings.certificates = [{certificateFile: $c, keyFile: $k}]
+           | (if $s != "" then .streamSettings.tlsSettings.serverName = $s else del(.streamSettings.tlsSettings.serverName) end)' <<<"$inb")
+        new_meta=$(jq --arg cm "$SELECTED_CERT_MODE" '.cert_mode = $cm' <<<"$meta")
+        ;;
+      vless_enc)
+        local pair
+        pair=$(gen_vlessenc_xorpub_pair) || { pause; continue; }
+        new_inb=$(jq --arg dec "${pair%%$'\t'*}" '.settings.decryption = $dec' <<<"$inb")
+        new_meta=$(jq --arg ce "${pair#*$'\t'}" '.client_enc = $ce' <<<"$meta")
+        ;;
+      uuid)
+        local new_uuid=""
+        while true; do
+          ask_c "输入新 UUID (回车用随机生成，0 返回)" "$(gen_uuid)" || { new_uuid=""; break; }
+          validate_uuid "$REPLY" && { new_uuid="$REPLY"; break; }
+          c_warn "UUID 格式无效（需标准 36 位 UUID）。"
+        done
+        [[ -n $new_uuid ]] || continue
+        new_inb=$(jq --arg u "$new_uuid" '.settings.clients[0].id = $u' <<<"$inb")
+        ;;
+      hy2_auth)
+        ask_c "输入新认证密码 (回车用随机生成，0 返回)" "$(gen_pass 20)" || continue
+        new_inb=$(jq --arg a "$REPLY" '.settings.users[0].auth = $a' <<<"$inb")
+        ;;
+      socks_auth)
+        local cur_u cur_p mode_s="" udp_flag=true udp_ip=""
+        cur_u=$(jq -r '.settings.accounts[0].user // ""' <<<"$inb")
+        cur_p=$(jq -r '.settings.accounts[0].pass // ""' <<<"$inb")
+        while true; do
+          echo
+          printf '  [1] 密码认证\n'
+          printf '  [2] 免认证 (建议仅 127.0.0.1)\n'
+          printf '  [0] 返回\n'
+          prompt_key "选择认证方式 [0-2]" || { mode_s=""; break; }
+          case "$REPLY" in
+            0) mode_s=""; break ;;
+            1) mode_s="password"; break ;;
+            2) mode_s="noauth"; break ;;
+            *) c_warn "无效选项，请输入 0-2。" ;;
+          esac
+        done
+        [[ -n $mode_s ]] || continue
+        if [[ $listen != "127.0.0.1" && $listen != "::1" ]]; then
+          udp_ip=$(_resolve_socks_udp_ip "$listen" || true)
+          [[ -n $udp_ip ]] || udp_flag=false
+        fi
+        if [[ $mode_s == "noauth" ]]; then
+          if [[ $listen != "127.0.0.1" ]]; then
+            confirm "当前监听 ${listen} 对外开放，确定启用免认证？" || continue
+          fi
+          new_inb=$(jq --argjson udp "$udp_flag" --arg ip "$udp_ip" \
+            '.settings = ({auth: "noauth", udp: $udp} + (if ($udp and $ip != "") then {ip: $ip} else {} end))' <<<"$inb")
+        else
+          _prompt_socks_creds "${cur_u:-user_$(gen_hex 2)}" "${cur_p:-$(gen_pass 16)}" || continue
+          new_inb=$(jq --arg u "$SELECTED_SOCKS_USER" --arg p "$SELECTED_SOCKS_PASS" \
+            --argjson udp "$udp_flag" --arg ip "$udp_ip" \
+            '.settings = ({auth: "password", udp: $udp, accounts: [{user: $u, pass: $p}]} + (if ($udp and $ip != "") then {ip: $ip} else {} end))' <<<"$inb")
+        fi
+        ;;
+      listen)
+        _edit_listen_addr "$listen" || continue
+        local new_l="$REPLY"
+        if [[ $proto == "socks" && $new_l != "127.0.0.1" ]] && [[ $(jq -r '.settings.auth // "noauth"' <<<"$inb") == "noauth" ]]; then
+          confirm "当前监听 ${new_l} 对外开放，确定保持 Socks5 免认证？" || continue
+        fi
+        if [[ $proto == "socks" ]]; then
+          local udp_flag=true udp_ip=""
+          if [[ $new_l != "127.0.0.1" && $new_l != "::1" ]]; then
+            udp_ip=$(_resolve_socks_udp_ip "$new_l" || true)
+            [[ -n $udp_ip ]] || udp_flag=false
+          fi
+          new_inb=$(jq --arg l "$new_l" --argjson udp "$udp_flag" --arg ip "$udp_ip" \
+            '.listen = $l | .settings.udp = $udp | (if ($udp and $ip != "") then .settings.ip = $ip else del(.settings.ip) end)' <<<"$inb")
+        else
+          new_inb=$(jq --arg l "$new_l" '.listen = $l' <<<"$inb")
+        fi
+        ;;
+      rename)
+        _edit_rename_tag "$tag" || continue
+        new_inb=$(jq --arg t "$REPLY" '.tag = $t' <<<"$inb")
+        ;;
+    esac
+
+    if _commit_updated_inbound "$st" "$tag" "$new_inb" "$new_meta"; then
+      tag=$(jq -r '.tag' <<<"$new_inb")
+      MODIFIED_TAG="$tag"
+      sleep_frac 0.8
+    else
+      pause
+    fi
+  done
+}
+
 manage_nodes_menu() {
   ensure_base_files
   while true; do
     header "节点管理"
-    local -a tags=()
-    local idx=1 st tag proto port net sec
-    while IFS=$'\x1f' read -r st tag proto port net sec; do
+    local -a tags=() rows=()
+    local st tag proto port net sec dec stack max_tag=12 max_stack=18
+    while IFS=$'\x1f' read -r st tag proto port net sec dec; do
       [[ -n $tag ]] || continue
+      stack=$(_format_stack_desc "$proto" "$net" "$sec" "$dec")
       tags+=("$tag")
-      local mark="${G}${CH_ON}${N} 启用"
-      [[ $st == "disabled" ]] && mark="${Y}${CH_OFF}${N} 停用"
-      local desc="${proto^^} :${port}"
-      [[ $proto == "vless" ]] && desc="VLESS/${net^^}/${sec^^} :${port}"
-      printf '  [%d] %-12s %b  %s\n' "$idx" "$tag" "$mark" "$desc"
-      ((idx++))
+      ((${#tag} > max_tag)) && max_tag=${#tag}
+      ((${#stack} > max_stack)) && max_stack=${#stack}
+      rows+=("${st}"$'\x1f'"${tag}"$'\x1f'"${stack}"$'\x1f'"${port}")
     done < <(
       jq -r '
         (.inbounds // [])[] |
-        "active\u001f\(.tag)\u001f\(.protocol)\u001f\(.port)\u001f\(.streamSettings.network // "raw")\u001f\(.streamSettings.security // "none")"
+        "active\u001f\(.tag)\u001f\(.protocol)\u001f\(.port)\u001f\(.streamSettings.network // "raw")\u001f\(.streamSettings.security // "none")\u001f\(.settings.decryption // "none")"
       ' "$XRAY_CONFIG" 2>/dev/null
       jq -r '
         (.disabled // [])[] |
-        "disabled\u001f\(.tag)\u001f\(.protocol)\u001f\(.port)\u001f\(.streamSettings.network // "raw")\u001f\(.streamSettings.security // "none")"
+        "disabled\u001f\(.tag)\u001f\(.protocol)\u001f\(.port)\u001f\(.streamSettings.network // "raw")\u001f\(.streamSettings.security // "none")\u001f\(.settings.decryption // "none")"
       ' "$XRAY_STATE" 2>/dev/null
     )
 
-    if ((${#tags[@]} == 0)); then
+    local total=${#tags[@]}
+    if ((total == 0)); then
       c_info "暂无节点，请先通过 [1] 新建节点。"
-      pause
+      sleep_frac 0.9
       return 0
     fi
 
+    local idx=1 idx_w=$((${#total} + 2)) badge="" row="" mark=""
+    ((idx_w < 3)) && idx_w=3
+    for row in "${rows[@]}"; do
+      IFS=$'\x1f' read -r st tag stack port <<<"$row"
+      mark="${G}${CH_ON}${N} 启用"
+      [[ $st == "disabled" ]] && mark="${Y}${CH_OFF}${N} 停用"
+      printf -v badge '[%d]' "$idx"
+      printf '  %-*s %-*s  %b  %-*s  :%s\n' "$idx_w" "$badge" "$max_tag" "$tag" "$mark" "$max_stack" "$stack" "$port"
+      ((idx++))
+    done
     echo
-    ask_c "输入节点序号 [1-${#tags[@]}] (0 返回)" || return 0
-    [[ $REPLY =~ ^[0-9]+$ ]] && ((REPLY >= 1 && REPLY <= ${#tags[@]})) || { c_warn "序号无效。"; pause; continue; }
+    printf '  %-*s 返回\n' "$idx_w" "[0]"
+
+    prompt_index "选择节点 [1-${total}] (0 返回)" "$total" || return 0
+    [[ $REPLY == "0" ]] && return 0
 
     local sel_tag="${tags[$((REPLY - 1))]}"
     while true; do
@@ -1756,19 +2555,26 @@ manage_nodes_menu() {
       inb="${rec#*$'\x1f'}"
 
       print_inbound_delivery "$sel_tag"
-      printf '  [1] %s\n' "$([[ $st == active ]] && echo "停用" || echo "启用")"
-      printf '  [2] 删除\n'
+      printf '  [1] 修改配置\n'
+      printf '  [2] %s\n' "$([[ $st == active ]] && echo "停用节点" || echo "启用节点")"
+      printf '  [3] 删除节点\n'
+      echo
       printf '  [0] 返回\n'
-      prompt_key "请选择 [0-2]" || break
+      prompt_key "请选择 [0-3]" || break
 
       case "$REPLY" in
         0) break ;;
         1)
+          modify_inbound_menu "$sel_tag"
+          sel_tag="$MODIFIED_TAG"
+          ;;
+        2)
+          local tx_ok=0
           if [[ $st == "active" ]]; then
             local new_cfg new_state
             new_cfg=$(jq --arg t "$sel_tag" '.inbounds |= map(select(.tag != $t))' "$XRAY_CONFIG")
             new_state=$(jq --argjson inb "$inb" '.disabled = ((.disabled // []) + [$inb])' "$XRAY_STATE")
-            commit_tx "$new_cfg" "$new_state" || true
+            commit_tx "$new_cfg" "$new_state" && tx_ok=1 || true
           else
             local need_l4 p
             need_l4=$(get_inbound_l4_needs "$inb")
@@ -1779,55 +2585,69 @@ manage_nodes_menu() {
             local new_cfg new_state
             new_cfg=$(jq --argjson inb "$inb" '.inbounds = ((.inbounds // []) + [$inb])' "$XRAY_CONFIG")
             new_state=$(jq --arg t "$sel_tag" '.disabled |= map(select(.tag != $t))' "$XRAY_STATE")
-            commit_tx "$new_cfg" "$new_state" || true
+            commit_tx "$new_cfg" "$new_state" && tx_ok=1 || true
           fi
-          pause
+          if ((tx_ok)); then sleep_frac 0.8; else pause; fi
           ;;
-        2)
+        3)
           if confirm "确认永久删除节点 [${sel_tag}]？"; then
-            local new_cfg new_state
+            local new_cfg new_state del_ok=0
             new_cfg=$(jq --arg t "$sel_tag" '.inbounds |= map(select(.tag != $t))' "$XRAY_CONFIG")
             new_state=$(jq --arg t "$sel_tag" '.disabled |= map(select(.tag != $t)) | del(.meta[$t])' "$XRAY_STATE")
             if [[ $st == "active" ]]; then
-              commit_tx "$new_cfg" "$new_state" || true
+              commit_tx "$new_cfg" "$new_state" && del_ok=1 || true
             else
-              commit_state_only "$new_state" || true
+              commit_state_only "$new_state" && del_ok=1 || true
             fi
-            pause
+            if ((del_ok)); then sleep_frac 0.8; else pause; fi
             break
           fi
           ;;
-        *) c_warn "无效选项，请输入 0-2。"; sleep_frac 0.3 ;;
+        *) c_warn "无效选项，请输入 0-3。"; sleep_frac 0.3 ;;
       esac
     done
   done
 }
 
+_cert_menu_action() {
+  local fn="$1" reload_if_ref="${2:-0}" c_rc=0
+  "$fn" || c_rc=$?
+  if ((c_rc == 0 && reload_if_ref)) && [[ -n ${SELECTED_CERT:-} ]] && (($(count_cert_refs "$SELECTED_CERT") > 0)) && svc_ctl is-active; then
+    svc_ctl restart && c_tip "已重启 Xray 服务以应用新证书。" || c_warn "证书已更新，但重启 Xray 服务失败。"
+  fi
+  case "$c_rc" in
+    0) sleep_frac 0.9 ;;
+    1) pause ;;
+  esac
+}
+
 cert_manage_menu() {
   while true; do
     header "证书管理"
+    printf '  托管证书\n'
     list_managed_certs
-    echo
+    ui_section "证书操作"
     printf '  [1] ACME HTTP-01 申请\n'
     printf '  [2] 导入已有证书\n'
     printf '  [3] 一键自签证书\n'
-    printf '  [4] 全部续期\n'
+    printf '  [4] 全部证书续期\n'
     printf '  [5] 删除未引用证书\n'
+    echo
     printf '  [0] 返回\n'
     prompt_key "请选择 [0-5]" || return 0
-    local c_rc=0
     case "$REPLY" in
       0) return 0 ;;
-      1) issue_acme_cert || c_rc=$?; ((c_rc != 2)) && pause ;;
-      2) import_manual_cert || c_rc=$?; ((c_rc != 2)) && pause ;;
-      3) issue_self_signed_cert || c_rc=$?; ((c_rc != 2)) && pause ;;
+      1) _cert_menu_action issue_acme_cert 0 ;;
+      2) _cert_menu_action import_manual_cert 1 ;;
+      3) _cert_menu_action issue_self_signed_cert 1 ;;
       4)
         if [[ -x $ACME_BIN ]]; then
           (exec 9>&- 2>/dev/null || true; "$ACME_BIN" --cron --home /root/.acme.sh) || true
+          pause
         else
           c_info "尚未安装 acme.sh。"
+          sleep_frac 0.8
         fi
-        pause
         ;;
       5)
         local -a cert_dirs=()
@@ -1837,25 +2657,36 @@ cert_manage_menu() {
         done
         if ((${#cert_dirs[@]} == 0)); then
           c_info "暂无可删除的托管证书。"
-          pause
+          sleep_frac 0.9
           continue
         fi
-        echo
-        for ((cd_i = 0; cd_i < ${#cert_dirs[@]}; cd_i++)); do
-          printf '  [%d] %s\n' $((cd_i + 1)) "$(basename "${cert_dirs[$cd_i]}")"
+        local n_certs=${#cert_dirs[@]}
+        local idx_w=$((${#n_certs} + 2)) badge="" c_name="" c_refs=0 max_cname=18
+        ((idx_w < 3)) && idx_w=3
+        for cd_i in "${cert_dirs[@]}"; do
+          c_name=$(basename "$cd_i")
+          ((${#c_name} > max_cname)) && max_cname=${#c_name}
         done
-        ask_c "输入删除序号 [1-${#cert_dirs[@]}] (0 返回)" || continue
-        [[ $REPLY =~ ^[0-9]+$ ]] && ((REPLY >= 1 && REPLY <= ${#cert_dirs[@]})) || { c_warn "序号无效。"; pause; continue; }
+        echo
+        for ((cd_i = 0; cd_i < n_certs; cd_i++)); do
+          c_name=$(basename "${cert_dirs[$cd_i]}")
+          c_refs=$(count_cert_refs "${cert_dirs[$cd_i]}/fullchain.pem")
+          printf -v badge '[%d]' $((cd_i + 1))
+          printf '  %-*s %-*s  [引用:%s]\n' "$idx_w" "$badge" "$max_cname" "$c_name" "$c_refs"
+        done
+        echo
+        printf '  %-*s 返回\n' "$idx_w" "[0]"
+        prompt_index "选择删除序号 [1-${n_certs}] (0 返回)" "$n_certs" || continue
+        [[ $REPLY == "0" ]] && continue
         local target="${cert_dirs[$((REPLY - 1))]}"
         local refs
         refs=$(count_cert_refs "${target}/fullchain.pem")
         if ((refs > 0)); then
           c_danger "仍被 ${refs} 个节点引用，请先删除节点。"
-          pause
+          sleep_frac 1.0
           continue
         fi
-        confirm "确认删除 $(basename "$target")？" && rm -rf -- "$target" && c_tip "已删除证书。"
-        pause
+        confirm "确认删除 $(basename "$target")？" && rm -rf -- "$target" && c_tip "已删除证书。" && sleep_frac 0.8
         ;;
       *) c_warn "无效选项，请输入 0-5。"; sleep_frac 0.3 ;;
     esac
@@ -1875,49 +2706,101 @@ svc_run_and_verify() {
   return 1
 }
 
+ip_priority_menu() {
+  while true; do
+    local cur_ds def_l
+    cur_ds=$(get_outbound_ip_strategy)
+    def_l=$(default_public_listen)
+    header "网络设置"
+    ui_kv "出站策略" "$(fmt_ip_strategy "$cur_ds")"
+    ui_kv "默认监听" "${def_l} ($([[ $def_l == "::" ]] && echo "双栈" || echo "仅 IPv4"))"
+    ui_section "出站 IPv4 / IPv6 优先级"
+    printf '  [1] 优先 IPv4 (双栈回退 IPv6)\n'
+    printf '  [2] 优先 IPv6 (双栈回退 IPv4)\n'
+    printf '  [3] 仅使用 IPv4\n'
+    printf '  [4] 仅使用 IPv6\n'
+    printf '  [5] 系统默认 (AsIs)\n'
+    echo
+    printf '  [0] 返回\n'
+    prompt_key "请选择 [0-5]" || return 0
+    local next_ds=""
+    case "$REPLY" in
+      0) return 0 ;;
+      1) next_ds="UseIPv4v6" ;;
+      2) next_ds="UseIPv6v4" ;;
+      3) next_ds="UseIPv4" ;;
+      4) next_ds="UseIPv6" ;;
+      5) next_ds="AsIs" ;;
+      *) c_warn "无效选项，请输入 0-5。"; sleep_frac 0.3; continue ;;
+    esac
+    if set_outbound_ip_strategy "$next_ds"; then
+      sleep_frac 0.8
+      return 0
+    else
+      pause
+    fi
+  done
+}
+
 sys_ops_menu() {
   while true; do
+    local is_alive=0 is_en=0
+    xray_proc_alive && is_alive=1 || true
+    svc_ctl is-enabled && is_en=1 || true
+
     header "系统运维"
     ui_kv "状态" "$(fmt_status)"
-    ui_kv "服务" "$SERVICE_PATH"
+    ui_kv "自启" "$( ((is_en)) && echo "已开启" || echo "未开启" )"
+    ui_kv "配置" "$XRAY_CONFIG"
     ui_kv "日志" "$ERROR_LOG"
-    echo
-    printf '  [1] 启动服务\n'
-    printf '  [2] 重启服务\n'
-    printf '  [3] 停止服务\n'
-    printf '  [4] 切换开机自启\n'
+    ui_section "服务控制"
+    printf '  [1] %s\n' "$( ((is_alive)) && echo "重启服务" || echo "启动服务" )"
+    printf '  [2] 停止服务\n'
+    printf '  [3] %s\n' "$( ((is_en)) && echo "关闭开机自启" || echo "开启开机自启" )"
+    ui_section "内核与维护"
+    printf '  [4] 安装 / 升级内核\n'
     printf '  [5] 查看最近 40 行日志\n'
-    printf '  [6] 安装 / 升级内核\n'
-    printf '  [7] 校验配置 (xray run -test)\n'
-    printf '  [8] 彻底卸载\n'
+    printf '  [6] 校验配置 (xray run -test)\n'
+    printf '  [7] 彻底卸载\n'
+    echo
     printf '  [0] 返回\n'
-    prompt_key "请选择 [0-8]" || return 0
+    prompt_key "请选择 [0-7]" || return 0
     case "$REPLY" in
       0) return 0 ;;
       1)
-        [[ -x $XRAY_BIN ]] || { c_warn "尚未安装内核。"; pause; continue; }
+        [[ -x $XRAY_BIN ]] || { c_warn "尚未安装内核。"; sleep_frac 0.9; continue; }
         install_service_unit
-        svc_run_and_verify start "服务已启动。" "启动失败，请查看日志。" || true
-        pause
-        ;;
-      2) svc_run_and_verify restart "服务已重启。" "重启失败，请查看日志。" || true; pause ;;
-      3) svc_ctl stop && c_tip "服务已停止。" || c_warn "停止失败。"; pause ;;
-      4)
-        if svc_ctl is-enabled; then
-          svc_ctl disable && c_info "已关闭开机自启。"
+        if ((is_alive)); then
+          svc_run_and_verify restart "服务已重启。" "重启失败，请查看日志。" && sleep_frac 0.8 || pause
         else
-          svc_ctl enable && c_tip "已开启开机自启。"
+          svc_run_and_verify start "服务已启动。" "启动失败，请查看日志。" && sleep_frac 0.8 || pause
         fi
-        pause
         ;;
+      2) svc_ctl stop && { c_tip "服务已停止。"; sleep_frac 0.8; } || { c_warn "停止失败。"; pause; } ;;
+      3)
+        local rc_e=0
+        if ((is_en)); then
+          svc_ctl disable && c_info "已关闭开机自启。" || rc_e=1
+        else
+          [[ -x $XRAY_BIN ]] || { c_warn "尚未安装内核。"; sleep_frac 0.9; continue; }
+          [[ -f $SERVICE_PATH ]] || install_service_unit
+          svc_ctl enable && c_tip "已开启开机自启。" || rc_e=1
+        fi
+        if ((rc_e == 0)); then sleep_frac 0.8; else pause; fi
+        ;;
+      4) deploy_or_upgrade_xray || true ;;
       5)
         echo
-        [[ -s $ERROR_LOG ]] && tail -n 40 "$ERROR_LOG" || c_info "日志文件为空或尚未生成。"
-        pause
+        if [[ -s $ERROR_LOG ]]; then
+          tail -n 40 "$ERROR_LOG"
+          pause
+        else
+          c_info "日志文件为空或尚未生成。"
+          sleep_frac 0.8
+        fi
         ;;
-      6) deploy_or_upgrade_xray || true ;;
-      7)
-        [[ -x $XRAY_BIN ]] || { c_warn "尚未安装 Xray-core。"; pause; continue; }
+      6)
+        [[ -x $XRAY_BIN ]] || { c_warn "尚未安装 Xray-core。"; sleep_frac 0.9; continue; }
         local out=""
         if out=$("$XRAY_BIN" run -test -c "$XRAY_CONFIG" 2>&1); then
           c_tip "校验通过: ${out:-Configuration OK}"
@@ -1927,7 +2810,7 @@ sys_ops_menu() {
         fi
         pause
         ;;
-      8)
+      7)
         c_danger "将停止服务并删除 Xray 二进制、配置、证书、日志与 ${SCRIPT_LINK}！"
         if confirm "确认彻底卸载？"; then
           svc_ctl stop || true
@@ -1939,7 +2822,7 @@ sys_ops_menu() {
           exit 0
         fi
         ;;
-      *) c_warn "无效选项，请输入 0-8。"; sleep_frac 0.3 ;;
+      *) c_warn "无效选项，请输入 0-7。"; sleep_frac 0.3 ;;
     esac
   done
 }
@@ -1959,26 +2842,30 @@ main() {
     header
     ui_kv "系统" "${OS_SHORT} (${ARCH_LABEL})"
     ui_kv "状态" "$(fmt_status)"
+    ui_kv "出站" "$(fmt_ip_strategy)"
     ui_kv "节点" "$(active_inbound_count) 启用 / $(disabled_inbound_count) 停用"
     echo
-    printf '  [1] 新建节点\n'
-    printf '  [2] 节点管理\n'
-    printf '  [3] 证书管理\n'
-    printf '  [4] 系统运维\n'
+    printf '  [1] 新建节点   6 种协议向导快速部署\n'
+    printf '  [2] 节点管理   查看 / 修改 / 启停 / 删除\n'
+    printf '  [3] 证书管理   ACME / 导入 / 自签 / 续期\n'
+    printf '  [4] 网络设置   IPv4 / IPv6 出站优先级\n'
+    printf '  [5] 系统运维   内核 / 服务 / 日志 / 卸载\n'
+    echo
     printf '  [0] 退出\n'
-    prompt_key "请选择 [0-4]" || break
+    prompt_key "请选择 [0-5]" || break
     case "$REPLY" in
       1) wizard_add_node ;;
       2) manage_nodes_menu ;;
       3) cert_manage_menu ;;
-      4) sys_ops_menu ;;
+      4) ip_priority_menu ;;
+      5) sys_ops_menu ;;
       0)
         echo
         c_info "已退出，输入 xm 可随时重新进入。"
         echo
         break
         ;;
-      *) c_warn "无效选项，请输入 0-4。"; sleep_frac 0.3 ;;
+      *) c_warn "无效选项，请输入 0-5。"; sleep_frac 0.3 ;;
     esac
   done
 }
