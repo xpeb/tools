@@ -573,9 +573,9 @@ proto_default_tag() {
 # ---------- §7 协议描述 ----------
 proto_ids() {
     printf '%s\n' \
-        'ss|Shadowsocks（SS2022）' \
-        'vless|VLESS（RAW / XHTTP）' \
-        'hysteria|Hysteria v2'
+        'ss|Shadowsocks' \
+        'vless|VLESS' \
+        'hysteria|Hysteria'
 }
 
 proto_label() {
