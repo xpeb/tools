@@ -48,6 +48,7 @@ SELF_PORT=""
 SELF_ACTIVE=0
 CERT_TEST_TMP=""
 WGET_FAM=0
+CLEAR_NEXT=1
 
 # ---------- §0 颜色 ----------
 if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
@@ -108,9 +109,11 @@ blank() { printf '\n'; }
 hr()   { printf '  %s\n' "────────────────────────────────────────"; }
 title() { blank; printf '  %s%s%s\n' "$C_BOLD" "$*" "$C_RESET"; hr; }
 
-# 重绘面板：清屏后由调用方重新输出标题/状态/菜单。
-# 仅对交互终端生效；非 tty（管道/日志）保持顺序追加，不产生转义序列
+# 重绘面板：仅在「进入/返回菜单」时清屏，操作输出保留在屏幕上。
+# CLEAR_NEXT 由菜单入口与父菜单在子菜单返回后置 1；非 tty 不清屏
 redraw() {
+    [ "$CLEAR_NEXT" = 1 ] || return 0
+    CLEAR_NEXT=0
     [ -t 1 ] || return 0
     if have_cmd clear; then
         clear 2>/dev/null
@@ -1879,7 +1882,8 @@ menu_install() {
         else
             row "当前版本" "未安装"
         fi
-        menu "返回" 0 "安装 / 重装 Xray-core" "更新 Xray-core" || return 0
+        menu "返回" 0 "安装 / 重装 Xray-core" "更新 Xray-core" || { CLEAR_NEXT=1; return 0; }
+        CLEAR_NEXT=0
         case "$REPLY" in
             1) do_install install; pause ;;
             2) do_install update; pause ;;
@@ -1896,7 +1900,8 @@ menu_inbound() {
         else
             row "当前" "无入站"
         fi
-        menu "返回" 0 "新建入站（替换现有）" "查看入站与分享链接" "删除入站" || return 0
+        menu "返回" 0 "新建入站（替换现有）" "查看入站与分享链接" "删除入站" || { CLEAR_NEXT=1; return 0; }
+        CLEAR_NEXT=0
         case "$REPLY" in
             1)
                 if ! [ -x "$XRAY_BIN" ]; then
@@ -1933,7 +1938,8 @@ menu_cert() {
     while :; do
         redraw
         title "证书管理"
-        menu "返回" 0 "生成自签名证书" "使用自定义证书" "查看当前证书" || return 0
+        menu "返回" 0 "生成自签名证书" "使用自定义证书" "查看当前证书" || { CLEAR_NEXT=1; return 0; }
+        CLEAR_NEXT=0
         case "$REPLY" in
             1)
                 ask "证书域名（可填 IP）" "cloudflare.com" || { pause; continue; }
@@ -1956,7 +1962,8 @@ menu_service() {
         title "服务控制"
         _st="未运行"; svc_is_active && _st="运行中"
         row "状态" "$_st"
-        menu "返回" 0 "启动" "停止" "重启" "状态" "日志" || return 0
+        menu "返回" 0 "启动" "停止" "重启" "状态" "日志" || { CLEAR_NEXT=1; return 0; }
+        CLEAR_NEXT=0
         case "$REPLY" in
             1)
                 if svc_ensure && svc_start >/dev/null 2>&1; then
@@ -2027,11 +2034,11 @@ main_menu() {
         hr
         menu "退出" 0 "安装 / 更新 Xray-core" "入站管理" "证书管理" "服务控制" "卸载" || exit 0
         case "$REPLY" in
-            1) menu_install ;;
-            2) menu_inbound ;;
-            3) menu_cert ;;
-            4) menu_service ;;
-            5) menu_uninstall; pause ;;
+            1) CLEAR_NEXT=1; menu_install ;;
+            2) CLEAR_NEXT=1; menu_inbound ;;
+            3) CLEAR_NEXT=1; menu_cert ;;
+            4) CLEAR_NEXT=1; menu_service ;;
+            5) menu_uninstall; pause; CLEAR_NEXT=1 ;;
         esac
     done
 }
