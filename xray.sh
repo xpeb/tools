@@ -41,12 +41,13 @@ TX_DIR=""
 TX_OP=""
 TX_WAS_ACTIVE=0
 TX_CONFIG_CHANGED=0
-TX_START_NEW=0
 TX_DEL_META=0
 TX_BIN_NEW=""
 TX_BIN_BAK=""
 SELF_PORT=""
 SELF_ACTIVE=0
+CERT_TEST_TMP=""
+WGET_FAM=0
 
 # ---------- §0 颜色 ----------
 if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
@@ -151,6 +152,22 @@ pause() {
     IFS= read -r _ || true
 }
 
+# 选项序号规整：去掉前导 0（dash 算术会把 08 当非法八进制）；非法输入返回 1
+num_norm() {
+    case "$1" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    _n=$1
+    while :; do
+        case "$_n" in
+            0?*) _n=${_n#0} ;;
+            *) break ;;
+        esac
+    done
+    [ "${#_n}" -le 5 ] || return 1
+    REPLY=${_n:-0}
+}
+
 # menu <0项文字> <默认序号> <条目...>；成功时 REPLY=1..n
 # 菜单项与状态行「核心」同列（2 空格），保持整屏左对齐
 menu() {
@@ -163,11 +180,10 @@ menu() {
     printf '  0) %s\n' "$_m_zero"
     while :; do
         ask "请选择" "$_m_def" || return 1
-        case "$REPLY" in
-            0) return 1 ;;
-            ''|*[!0-9]*) callout warning "请输入 0-$_m_n。"; continue ;;
-        esac
-        [ "$REPLY" -ge 1 ] && [ "$REPLY" -le "$_m_n" ] && return 0
+        num_norm "$REPLY" || { callout warning "请输入 0-$_m_n。"; continue; }
+        _m_sel=$REPLY
+        [ "$_m_sel" -eq 0 ] && return 1
+        [ "$_m_sel" -ge 1 ] && [ "$_m_sel" -le "$_m_n" ] && { REPLY=$_m_sel; return 0; }
         callout warning "请输入 0-$_m_n。"
     done
 }
@@ -183,15 +199,14 @@ pick_from() {
     printf '  0) 返回\n'
     while :; do
         ask "请选择" "$_p_def" || return 1
-        case "$REPLY" in
-            0) return 1 ;;
-            ''|*[!0-9]*) callout warning "无效选择。"; continue ;;
-        esac
+        num_norm "$REPLY" || { callout warning "无效选择。"; continue; }
+        [ "$REPLY" -eq 0 ] && return 1
         if [ "$REPLY" -lt 1 ] || [ "$REPLY" -gt "$_p_n" ]; then
             callout warning "无效选择。"
             continue
         fi
-        shift $((REPLY - 1))
+        _p_pick=$REPLY
+        shift $((_p_pick - 1))
         REPLY=${1%%|*}
         return 0
     done
@@ -247,6 +262,11 @@ asset_name() {
 probe_all() {
     INIT_SYS=$(detect_init)
     ARCH=$(asset_name 2>/dev/null)
+    # busybox wget 不支持 -4/-6；结果缓存到全局（ip_probe 在 $(...) 中调用，无法回写）
+    WGET_FAM=0
+    if ! have_cmd curl && have_cmd wget && wget --help 2>&1 | grep -q 'inet4-only'; then
+        WGET_FAM=1
+    fi
 }
 
 # 指定地址族查询公网 IP；该族不可用时返回空
@@ -261,13 +281,27 @@ ip_probe() {
         if have_cmd curl; then
             _ip=$(curl -"$_fam" -fsS --connect-timeout 6 --max-time 10 "$_u" 2>/dev/null | head -1 | tr -d '[:space:]')
         elif have_cmd wget; then
-            _ip=$(wget -"$_fam" -q -T 10 -O - "$_u" 2>/dev/null | head -1 | tr -d '[:space:]')
+            # busybox wget 不支持 -4/-6；此时靠 api6/ipv4 域名自身的地址族兜底
+            if [ "${WGET_FAM:-0}" = 1 ]; then
+                _ip=$(wget -"$_fam" -q -T 10 -O - "$_u" 2>/dev/null | head -1 | tr -d '[:space:]')
+            else
+                _ip=$(wget -q -T 10 -O - "$_u" 2>/dev/null | head -1 | tr -d '[:space:]')
+            fi
         fi
-        case "$_fam:$_ip" in
-            4:*[0-9].[0-9]*) break ;;
-            6:*:*) break ;;
-            *) _ip="" ;;
+        case "$_fam" in
+            4) case "$_ip" in
+                   ''|*[!0-9.]*) _ip="" ;;
+                   *.*.*.*.*)    _ip="" ;;   # 4 个以上点
+                   *.*.*.*)      ;;          # 恰好 3 个点
+                   *)            _ip="" ;;
+               esac ;;
+            6) case "$_ip" in
+                   ''|*[!0-9a-fA-F:.]*) _ip="" ;;
+                   *:*:*)               ;;   # 至少 2 个冒号
+                   *)                   _ip="" ;;
+               esac ;;
         esac
+        [ -n "$_ip" ] && break
     done
     [ -n "$_ip" ] && printf '%s' "$_ip"
 }
@@ -281,9 +315,15 @@ link_hosts() {
     _v4=$(ip_probe 4)
     _v6=$(ip_probe 6)
     if [ -z "$_v4" ] && [ -z "$_v6" ]; then
-        ask "无法自动获取公网 IP，请手动输入服务器地址" "" || return 1
-        printf '%s\n' "$(trim "$REPLY")"
-        return 0
+        while :; do
+            ask "无法自动获取公网 IP，请手动输入服务器地址" "" || return 1
+            _mh=$(trim "$REPLY")
+            if [ -n "$_mh" ] && ! has_ctrl "$_mh" && ! has_space "$_mh"; then
+                printf '%s\n' "$_mh"
+                return 0
+            fi
+            callout warning "地址无效。"
+        done
     fi
     [ -n "$_v4" ] && printf '%s\n' "$_v4"
     [ -n "$_v6" ] && printf '%s\n' "$_v6"
@@ -301,6 +341,13 @@ trim() {
 has_ctrl() {
     case "$1" in
         *[[:cntrl:]]*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+has_space() {
+    case "$1" in
+        *[[:space:]]*) return 0 ;;
         *) return 1 ;;
     esac
 }
@@ -340,8 +387,9 @@ b64url() {
 }
 
 port_valid() {
-    case "$1" in ''|*[!0-9]*) return 1 ;; esac
-    [ "$1" -ge 1 ] 2>/dev/null && [ "$1" -le 65535 ] 2>/dev/null
+    case "$1" in ''|*[!0-9]*|0*) return 1 ;; esac
+    [ "${#1}" -le 5 ] || return 1
+    [ "$1" -le 65535 ] 2>/dev/null
 }
 
 port_in_use() {
@@ -367,7 +415,7 @@ ip_authority() {
 # 带冒号的 IPv6 字面量不作为主机名接受（REALITY target 与 SNI 都不需要）
 host_valid() {
     case "$1" in
-        ''|*[[:space:]]*|*'/'*|*'#'*|*'?'*|*'@'*|*'['*|*']'*|*:*|*'|'*|*'"'*|*"'"*) return 1 ;;
+        ''|*[[:space:]]*|*'/'*|*'#'*|*'?'*|*'@'*|*'['*|*']'*|*:*|*'|'*|*'"'*|*"'"*|*'*'*|*\\*|*'%'*) return 1 ;;
     esac
     [ "${#1}" -le 253 ]
 }
@@ -641,6 +689,8 @@ proto_view_body() {
             fi
             ;;
         hysteria)
+            row "传输" "Hysteria（HTTP/3）"
+            row "安全" "tls"
             row "认证码" "$HY_AUTH"
             row "证书" "$CERT_PATH"
             row "SNI" "$SNI"
@@ -743,12 +793,11 @@ build_config() {
 }
 
 # ---------- §9 分享链接 ----------
-# 证书 DER 的 SHA-256（小写十六进制）
+# 证书 DER 的 SHA-256（小写十六进制）；结果放入全局 CERT_PIN（函数在 $(...) 子 shell 中调用时缓存无效）
 cert_pin() {
     _c=$1
     [ -f "$_c" ] || return 1
-    if [ "$_c" = "${CERT_PIN_PATH:-}" ]; then
-        printf '%s' "$CERT_PIN"
+    if [ "$_c" = "${CERT_PIN_PATH:-}" ] && [ -n "${CERT_PIN:-}" ]; then
         return 0
     fi
     _h=$("$XRAY_BIN" tls hash --cert "$_c" 2>/dev/null | sed -n 's/^Leaf SHA256:[[:space:]]*//p' | head -1 | tr -d ' ')
@@ -765,7 +814,7 @@ cert_pin() {
     [ -n "$_h" ] || return 1
     CERT_PIN=$_h
     CERT_PIN_PATH=$_c
-    printf '%s' "$_h"
+    return 0
 }
 
 link_vless() {
@@ -792,7 +841,7 @@ link_vless() {
             else
                 q_add alpn 'h2,http/1.1'
             fi
-            _pin=$(cert_pin "$CERT_PATH") && [ -n "$_pin" ] && q_add pcs "$_pin"
+            cert_pin "$CERT_PATH" && q_add pcs "$CERT_PIN"
             ;;
         *) q_add security none ;;
     esac
@@ -812,10 +861,11 @@ link_ss() {
 link_hy2() {
     QUERY=""
     q_add sni "${SNI:-$1}"
-    q_add insecure 1
+    # 自签证书：跳过链校验并用指纹固定；外部签发证书保持默认校验
     case "$CERT_MODE" in
         selfsigned)
-            _pin=$(cert_pin "$CERT_PATH") && [ -n "$_pin" ] && q_add pinSHA256 "$_pin"
+            q_add insecure 1
+            cert_pin "$CERT_PATH" && q_add pinSHA256 "$CERT_PIN"
             ;;
     esac
     printf 'hysteria2://%s@%s:%s/?%s#%s\n' "$(urlencode "$HY_AUTH")" "$(ip_authority "$1")" "$PORT" "$(q_render)" "$(urlencode "$REMARK")"
@@ -855,6 +905,10 @@ validate_form() {
             [ -n "$UUID" ] || _err="UUID 为空"
             case "$TRANSPORT" in raw|xhttp) ;; *) _err="传输类型无效" ;; esac
             case "$SEC" in none|tls|reality) ;; *) _err="安全类型无效" ;; esac
+            case "$UUID" in
+                ????????-????-????-????-????????????) ;;
+                *) [ -n "$_err" ] || _err="UUID 格式无效" ;;
+            esac
             if [ "$SEC" = reality ]; then
                 [ -n "$REALITY_PRIV" ] || _err="REALITY 私钥为空"
                 _tgt_host=${REALITY_TARGET%:*}
@@ -864,16 +918,22 @@ validate_form() {
                 host_valid "$SNI" || _err="REALITY SNI 无效"
                 case "$REALITY_SID" in
                     ''|*[!0-9a-fA-F]*) _err="REALITY shortId 必须为十六进制" ;;
-                    *[0-9a-fA-F][0-9a-fA-F]) ;;
-                    *) _err="REALITY shortId 长度必须为偶数" ;;
                 esac
-                [ "${#REALITY_SID}" -le 16 ] || _err="REALITY shortId 过长"
+                if [ -z "$_err" ]; then
+                    if [ "${#REALITY_SID}" -gt 16 ] || [ $(( ${#REALITY_SID} % 2 )) -ne 0 ]; then
+                        _err="REALITY shortId 必须为偶数长度（不超过 16）"
+                    fi
+                fi
             fi
             if [ "$SEC" = tls ]; then
                 host_valid "$SNI" || _err="TLS 域名无效"
-                [ -n "$CERT_PATH" ] && [ -n "$KEY_PATH" ] || _err="TLS 证书路径为空"
-                [ -f "$CERT_PATH" ] || _err="证书文件不存在: $CERT_PATH"
-                [ -f "$KEY_PATH" ] || _err="私钥文件不存在: $KEY_PATH"
+                if [ -z "$CERT_PATH" ] || [ -z "$KEY_PATH" ]; then
+                    _err="TLS 证书路径为空"
+                elif [ ! -f "$CERT_PATH" ]; then
+                    _err="证书文件不存在: $CERT_PATH"
+                elif [ ! -f "$KEY_PATH" ]; then
+                    _err="私钥文件不存在: $KEY_PATH"
+                fi
             fi
             if [ "$TRANSPORT" = xhttp ]; then
                 case "$XHTTP_MODE" in auto|packet-up|stream-up|stream-one) ;; *) _err="XHTTP 模式无效" ;; esac
@@ -886,15 +946,22 @@ validate_form() {
         hysteria)
             [ -n "$HY_AUTH" ] || _err="Hysteria 认证码为空"
             host_valid "$SNI" || _err="Hysteria 域名无效"
-            [ -n "$CERT_PATH" ] && [ -n "$KEY_PATH" ] || _err="Hysteria 证书路径为空"
-            [ -f "$CERT_PATH" ] || _err="证书文件不存在: $CERT_PATH"
-            [ -f "$KEY_PATH" ] || _err="私钥文件不存在: $KEY_PATH"
+            if [ -z "$CERT_PATH" ] || [ -z "$KEY_PATH" ]; then
+                _err="Hysteria 证书路径为空"
+            elif [ ! -f "$CERT_PATH" ]; then
+                _err="证书文件不存在: $CERT_PATH"
+            elif [ ! -f "$KEY_PATH" ]; then
+                _err="私钥文件不存在: $KEY_PATH"
+            fi
             ;;
     esac
     if [ -z "$_err" ]; then
         _combo=$(combo_check) || _err=$_combo
     fi
-    [ -n "$_err" ] && { callout danger "$_err"; return 1; }
+    if [ -n "$_err" ]; then
+        callout danger "$_err"
+        return 1
+    fi
     return 0
 }
 
@@ -947,8 +1014,6 @@ pidfile="/run/\${RC_SVCNAME}.pid"
 command_background="true"
 output_log="$LOG_DIR/stdout.log"
 error_log="$LOG_DIR/stderr.log"
-respawn_delay=3
-respawn_max=0
 
 depend() { after net firewall; }
 start_pre() { checkpath --directory --mode 0755 "$LOG_DIR"; }
@@ -970,17 +1035,17 @@ svc_ensure() {
     svc_enable
 }
 
-svc_start()   { case "$INIT_SYS" in systemd) systemctl start "$SVC_NAME" ;; openrc) rc-service "$SVC_NAME" start ;; esac; }
-svc_stop()    { case "$INIT_SYS" in systemd) systemctl stop "$SVC_NAME" ;; openrc) rc-service "$SVC_NAME" stop ;; esac; }
-svc_restart() { case "$INIT_SYS" in systemd) systemctl restart "$SVC_NAME" ;; openrc) rc-service "$SVC_NAME" restart ;; esac; }
-svc_enable()  { case "$INIT_SYS" in systemd) systemctl enable "$SVC_NAME" >/dev/null 2>&1 ;; openrc) rc-update add "$SVC_NAME" default >/dev/null 2>&1 ;; esac; }
-svc_disable() { case "$INIT_SYS" in systemd) systemctl disable "$SVC_NAME" >/dev/null 2>&1 ;; openrc) rc-update del "$SVC_NAME" default >/dev/null 2>&1 ;; esac; }
-svc_is_active() { case "$INIT_SYS" in systemd) systemctl is-active --quiet "$SVC_NAME" ;; openrc) rc-service "$SVC_NAME" status >/dev/null 2>&1 ;; esac; }
+svc_start()   { case "$INIT_SYS" in systemd) systemctl start "$SVC_NAME" ;; openrc) rc-service "$SVC_NAME" start ;; *) return 1 ;; esac; }
+svc_stop()    { case "$INIT_SYS" in systemd) systemctl stop "$SVC_NAME" ;; openrc) rc-service "$SVC_NAME" stop ;; *) return 1 ;; esac; }
+svc_restart() { case "$INIT_SYS" in systemd) systemctl restart "$SVC_NAME" ;; openrc) rc-service "$SVC_NAME" restart ;; *) return 1 ;; esac; }
+svc_enable()  { case "$INIT_SYS" in systemd) systemctl enable "$SVC_NAME" >/dev/null 2>&1 ;; openrc) rc-update add "$SVC_NAME" default >/dev/null 2>&1 ;; *) return 1 ;; esac; }
+svc_is_active() { case "$INIT_SYS" in systemd) systemctl is-active --quiet "$SVC_NAME" ;; openrc) rc-service "$SVC_NAME" status >/dev/null 2>&1 ;; *) return 1 ;; esac; }
 
 svc_pid() {
     case "$INIT_SYS" in
         systemd) systemctl show -p MainPID "$SVC_NAME" 2>/dev/null | sed -n 's/^MainPID=//p' ;;
         openrc)  cat "/run/$SVC_NAME.pid" 2>/dev/null ;;
+        *) return 1 ;;
     esac
 }
 
@@ -1007,6 +1072,7 @@ svc_status_text() {
     case "$INIT_SYS" in
         systemd) systemctl status "$SVC_NAME" --no-pager 2>&1 | head -15 ;;
         openrc)  rc-service "$SVC_NAME" status 2>&1 ;;
+        *) callout warning "未识别的服务管理器。" ;;
     esac
 }
 
@@ -1023,6 +1089,7 @@ svc_logs() {
         case "$INIT_SYS" in
             systemd) journalctl -u "$SVC_NAME" -n 80 --no-pager 2>&1 ;;
             openrc)  callout warning "日志文件不存在：$LOG_DIR" ;;
+            *)       callout warning "未识别的服务管理器。" ;;
         esac
     fi
 }
@@ -1040,6 +1107,7 @@ svc_uninstall() {
             rc-update del "$SVC_NAME" default >/dev/null 2>&1
             rm -f "$OPENRC_INIT"
             ;;
+        *) callout warning "未识别的服务管理器，请手动清理服务定义。" ;;
     esac
 }
 
@@ -1107,7 +1175,8 @@ tx_backup() {
     [ -f "$META_FILE" ]  && cp -p "$META_FILE"  "$TX_DIR/meta.bak"
     [ -f "$STATE_FILE" ] && cp -p "$STATE_FILE" "$TX_DIR/state.bak"
     case "$TX_OP" in
-        install|update|uninstall)
+        install|update)
+            # 备份到同目录，回滚时 mv 原子；卸载不备份 35MB 二进制
             if [ -f "$XRAY_BIN" ]; then
                 TX_BIN_BAK="$XRAY_BIN.bak.$$"
                 cp -p "$XRAY_BIN" "$TX_BIN_BAK"
@@ -1120,6 +1189,15 @@ tx_backup() {
 tx_stage() {
     case "$TX_OP" in
         create)
+            # 证书字段：入站需要证书时用表单值；否则沿用 state.env 的默认证书
+            if cert_needed; then
+                _cm=$CERT_MODE; _cc=$CERT_PATH; _ck=$KEY_PATH
+            else
+                _cm=$(kv_get "$STATE_FILE" CERT_MODE)
+                _cc=$(kv_get "$STATE_FILE" CERT_PATH)
+                _ck=$(kv_get "$STATE_FILE" KEY_PATH)
+            fi
+            CERT_MODE=$_cm; CERT_PATH=$_cc; KEY_PATH=$_ck
             meta_write "$TX_DIR/inbound.meta" || return 1
             build_config "$TX_DIR/config.json" || return 1
             state_write "$TX_DIR/state.env" || return 1
@@ -1132,15 +1210,18 @@ tx_stage() {
             ;;
         cert)
             # 新证书已在全局 CERT_* 中；载入入站字段后再写回，避免被 meta 旧值覆盖
+            _new_mode=$CERT_MODE; _new_cert=$CERT_PATH; _new_key=$KEY_PATH
             if meta_has; then
-                _new_mode=$CERT_MODE; _new_cert=$CERT_PATH; _new_key=$KEY_PATH
                 meta_load
+                # meta_load 也覆盖了 CERT_*，恢复为刚生成/选定的证书
                 CERT_MODE=$_new_mode; CERT_PATH=$_new_cert; KEY_PATH=$_new_key
                 if cert_needed; then
                     meta_write "$TX_DIR/inbound.meta" || return 1
                     build_config "$TX_DIR/config.json" || return 1
                     TX_CONFIG_CHANGED=1
                 fi
+            else
+                CERT_MODE=$_new_mode; CERT_PATH=$_new_cert; KEY_PATH=$_new_key
             fi
             state_write "$TX_DIR/state.env" || return 1
             ;;
@@ -1156,6 +1237,7 @@ tx_stage() {
             fi
             ;;
         uninstall)
+            # 只删配置与状态；二进制与服务定义由 menu_uninstall 在事务提交后清理
             ;;
         *) return 1 ;;
     esac
@@ -1223,14 +1305,8 @@ tx_rollback() {
 }
 
 tx_restart() {
-    case "$TX_OP" in
-        uninstall) svc_stop >/dev/null 2>&1; return 0 ;;
-    esac
     if [ "$TX_WAS_ACTIVE" = 1 ]; then
         svc_restart >/dev/null 2>&1 || return 1
-        svc_wait_stable 5
-    elif [ "$TX_START_NEW" = 1 ]; then
-        svc_start >/dev/null 2>&1 || return 1
         svc_wait_stable 5
     else
         return 0
@@ -1242,8 +1318,6 @@ tx_restart_old() {
     svc_restart >/dev/null 2>&1 && svc_wait_stable 5
 }
 
-tx_finish() { return 0; }
-
 # apply_change <create|delete|cert|install|update|uninstall>
 apply_change() {
     TX_OP=$1
@@ -1251,6 +1325,9 @@ apply_change() {
     TX_DEL_META=0
     TX_BIN_NEW=""
     TX_BIN_BAK=""
+    if [ "$TX_OP" = create ]; then
+        validate_form || return 1
+    fi
     tx_begin || { callout danger "无法创建暂存目录。"; return 1; }
     lock_acquire || { tx_cleanup; return 1; }
     TX_WAS_ACTIVE=0
@@ -1281,7 +1358,6 @@ apply_change() {
             return 1
         fi
     fi
-    tx_finish
     tx_abort
     return 0
 }
@@ -1311,24 +1387,26 @@ cert_custom() {
     [ -f "$_key" ] || { callout danger "文件不存在: $_key"; return 1; }
     mkdir -p "$STAGE_DIR"
     _t="$STAGE_DIR/certtest.$$.json"
+    CERT_TEST_TMP=$_t   # on_exit 兜底清理（Ctrl-C 等）
     printf '{"inbounds":[{"port":19999,"protocol":"vless","settings":{"decryption":"none","clients":[{"id":"11111111-1111-1111-1111-111111111111"}]},"streamSettings":{"network":"raw","security":"tls","tlsSettings":{"certificates":[{"certificateFile":"%s","keyFile":"%s"}]}}}],"outbounds":[{"protocol":"freedom"}]}' \
         "$(json_escape "$_crt")" "$(json_escape "$_key")" > "$_t"
     if ! "$XRAY_BIN" run -test -c "$_t" >/dev/null 2>&1; then
         rm -f "$_t"
+        CERT_TEST_TMP=""
         callout danger "证书与私钥不匹配。"
         return 1
     fi
     rm -f "$_t"
+    CERT_TEST_TMP=""
     CERT_MODE=custom
     CERT_PATH="$_crt"
     KEY_PATH="$_key"
     CERT_PIN=""; CERT_PIN_PATH=""
     callout tip "自定义证书已启用：$CERT_PATH"
 }
-
-# 统一证书识别：state.env 记录 → certs/ 目录扫描
+# 统一证书识别：state.env（默认证书的唯一事实源）→ certs/ 目录扫描
+# 注意：view_inbound 会 meta_load 覆盖全局 CERT_*，所以这里不能信任全局缓存
 cert_resolve() {
-    [ -n "${CERT_PATH:-}" ] && [ -f "$CERT_PATH" ] && [ -f "${KEY_PATH:-}" ] && return 0
     CERT_MODE=$(kv_get "$STATE_FILE" CERT_MODE)
     CERT_PATH=$(kv_get "$STATE_FILE" CERT_PATH)
     KEY_PATH=$(kv_get "$STATE_FILE" KEY_PATH)
@@ -1360,8 +1438,7 @@ view_cert() {
         openssl x509 -in "$CERT_PATH" -noout -subject -dates 2>/dev/null | sed 's/^/  /'
         blank
     fi
-    _pin=$(cert_pin "$CERT_PATH")
-    [ -n "$_pin" ] && row "指纹" "$_pin"
+    cert_pin "$CERT_PATH" && row "指纹" "$CERT_PIN"
 }
 
 # ---------- §14 安装 ----------
@@ -1423,12 +1500,13 @@ fetch_latest_tag() {
 ensure_unzip() {
     have_cmd unzip && return 0
     if have_cmd busybox && busybox --list 2>/dev/null | grep -qx unzip; then
+        # busybox ash 支持函数内定义；dash 也支持。命令名保持 unzip 以便 stage_binary 直接调用
         unzip() { busybox unzip "$@"; }
         return 0
     fi
     callout warning "系统缺少 unzip。"
-    have_cmd apt-get && msg "    安装命令: apt-get install -y unzip"
-    have_cmd apk && msg "    安装命令: apk add unzip"
+    have_cmd apt-get && msg "  安装命令: apt-get install -y unzip"
+    have_cmd apk && msg "  安装命令: apk add unzip"
     confirm "是否现在自动安装 unzip？" y || return 1
     if have_cmd apt-get; then
         apt-get update -qq && apt-get install -y -qq unzip
@@ -1445,6 +1523,9 @@ ensure_unzip() {
 stage_binary() {
     _tag=$1
     [ -n "$ARCH" ] || { callout danger "不支持的架构：$(uname -m)"; return 1; }
+    case "$_tag" in
+        v*[!A-Za-z0-9._-]*|v) callout danger "版本号无效：$_tag"; return 1 ;;
+    esac
     _asset="Xray-linux-$ARCH.zip"
     _url="$DL_BASE/$_tag/$_asset"
 
@@ -1492,6 +1573,7 @@ release_resolve() {
         _tag=$REPLY
     fi
     _tag=$(printf '%s' "$_tag" | tr -d '[:space:]')
+    [ -n "$_tag" ] || return 1
     case "$_tag" in v*) ;; *) _tag="v$_tag" ;; esac
     printf '%s' "$_tag"
 }
@@ -1501,33 +1583,28 @@ ask_port() {
     _sock=$(proto_socket "$PROTO")
     while :; do
         ask "端口（$_sock）" "$PORT" || return 1
-        port_valid "$REPLY" || { callout warning "端口无效（1-65535）。"; continue; }
-        if port_in_use "$REPLY" "$_sock"; then
+        # 前导零会写出非法 JSON（"port":08），先规整再校验
+        num_norm "$REPLY" || { callout warning "端口无效（1-65535）。"; continue; }
+        _np=$REPLY
+        port_valid "$_np" || { callout warning "端口无效（1-65535）。"; continue; }
+        if port_in_use "$_np" "$_sock"; then
             # 当前入站自身占用该端口时允许沿用（替换场景）
-            if [ "$SELF_ACTIVE" = 1 ] && [ "$SELF_PORT" = "$REPLY" ]; then
-                PORT=$REPLY
+            if [ "$SELF_ACTIVE" = 1 ] && [ "$SELF_PORT" = "$_np" ]; then
+                PORT=$_np
                 return 0
             fi
-            callout danger "端口 $REPLY/$_sock 已被占用。"
+            callout danger "端口 $_np/$_sock 已被占用。"
             continue
         fi
-        PORT=$REPLY
+        PORT=$_np
         return 0
     done
 }
 
 ask_listen() {
     msg "  监听地址："
-    msg "  1) 全部（IPv4 + IPv6）"
-    msg "  2) 仅 IPv4（0.0.0.0）"
-    msg "  0) 返回"
-    ask "请选择" "1" || return 1
-    case "$REPLY" in
-        0) return 1 ;;
-        2) LISTEN="0.0.0.0" ;;
-        1) LISTEN="::" ;;
-        *) callout warning "无效选择，已用全部。"; LISTEN="::" ;;
-    esac
+    pick_from 1 '::|全部（IPv4 + IPv6）' '0.0.0.0|仅 IPv4（0.0.0.0）' || return 1
+    LISTEN=$REPLY
 }
 
 ask_remark() {
@@ -1632,9 +1709,7 @@ step_cert() {
     while :; do
         _cert_now=""
         CERT_PATH=""; KEY_PATH=""; CERT_MODE=""
-        cert_resolve && [ -n "$CERT_PATH" ] && {
-            _cert_now="1|使用已配置证书（$CERT_MODE）"
-        }
+        cert_resolve && [ -n "$CERT_PATH" ] && _cert_now=1
         msg "  证书来源："
         if [ -n "$_cert_now" ]; then
             set -- "existing|使用已配置证书（$CERT_MODE）" \
@@ -1651,8 +1726,13 @@ step_cert() {
                 callout warning "没有可用的现有证书。"
                 ;;
             selfsigned)
-                ask "证书域名" "${SNI:-cloudflare.com}" || return 1
-                cert_selfsigned "$(trim "$REPLY")" && return 0
+                while :; do
+                    ask "证书域名" "${SNI:-cloudflare.com}" || return 1
+                    _cd=$(trim "$REPLY")
+                    host_valid "$_cd" && break
+                    callout warning "域名无效。"
+                done
+                cert_selfsigned "$_cd" && return 0
                 ;;
             custom)
                 cert_custom && return 0
@@ -1673,8 +1753,13 @@ step_xhttp() {
     ask "XHTTP 路径" "/$(rand_xhex 6)" || return 1
     XHTTP_PATH=$(trim "$REPLY")
     case "$XHTTP_PATH" in /*) ;; *) XHTTP_PATH="/$XHTTP_PATH" ;; esac
-    ask "XHTTP Host（留空不校验）" "${SNI:-}" || return 1
-    XHTTP_HOST=$(trim "$REPLY")
+    while :; do
+        ask "XHTTP Host（留空不校验）" "${SNI:-}" || return 1
+        XHTTP_HOST=$(trim "$REPLY")
+        [ -z "$XHTTP_HOST" ] && break
+        host_valid "$XHTTP_HOST" && break
+        callout warning "XHTTP Host 无效（应为域名或 IP，不含空格与路径）。"
+    done
     msg "  XHTTP 模式："
     pick_from 1 'auto|auto' 'packet-up|packet-up' 'stream-up|stream-up' 'stream-one|stream-one' || return 1
     XHTTP_MODE=$REPLY
@@ -1708,13 +1793,19 @@ step_hysteria_auth() {
 form_summary() {
     title "配置确认"
     row "协议" "$(proto_label "$PROTO")"
-    [ "$PROTO" != ss ] && row "传输" "$TRANSPORT"
-    [ "$PROTO" != ss ] && row "安全" "$SEC"
-    row "监听" "$(ip_authority "$LISTEN"):$PORT"
     case "$PROTO" in
-        ss)    row "加密" "$SS_METHOD" ;;
-        vless) [ -n "$ENC_DEC" ] && row "ENC" "${ENC_MODE:-x25519}" ;;
+        vless)
+            row "传输" "$TRANSPORT"
+            row "安全" "$SEC"
+            [ -n "$ENC_DEC" ] && row "ENC" "${ENC_MODE:-x25519}"
+            ;;
+        hysteria)
+            row "传输" "Hysteria（HTTP/3）"
+            row "安全" "tls"
+            ;;
     esac
+    row "监听" "$(ip_authority "$LISTEN"):$PORT"
+    [ "$PROTO" = ss ] && row "加密" "$SS_METHOD"
     cert_needed && row "证书" "${CERT_MODE:-无}"
     row "备注" "$REMARK"
     return 0
@@ -1724,6 +1815,7 @@ wizard_run() {
     for _w_step in "$@"; do
         "$_w_step" || return 1
     done
+    validate_form || return 1
     form_summary || return 1
     confirm "确认应用以上配置？" y || return 1
     apply_change create
@@ -1755,7 +1847,8 @@ view_inbound() {
     fi
     meta_load
     title "当前入站"
-    row "协议" "$PROTO"
+    _pl=$(proto_label "$PROTO") || _pl=$PROTO
+    row "协议" "$_pl"
     row "标签" "$TAG"
     row "监听" "$(ip_authority "$LISTEN"):$PORT"
     proto_view_body
@@ -1769,7 +1862,8 @@ menu_install() {
     while :; do
         title "安装 / 更新"
         if [ -x "$XRAY_BIN" ]; then
-            row "当前版本" "$(xray_version)"
+            xray_version_load
+            row "当前版本" "${XRAY_VER:-未知}"
         else
             row "当前版本" "未安装"
         fi
@@ -1830,14 +1924,11 @@ menu_cert() {
             1)
                 ask "证书域名（可填 IP）" "cloudflare.com" || { pause; continue; }
                 _dv=$(trim "$REPLY")
-                if cert_selfsigned "$_dv"; then
-                    apply_change cert || true
-                fi
+                host_valid "$_dv" || { callout warning "域名无效。"; pause; continue; }
+                cert_selfsigned "$_dv" && apply_change cert
                 ;;
             2)
-                if cert_custom; then
-                    apply_change cert || true
-                fi
+                cert_custom && apply_change cert
                 ;;
             3) view_cert ;;
         esac
@@ -1852,9 +1943,36 @@ menu_service() {
         row "状态" "$_st"
         menu "返回" 0 "启动" "停止" "重启" "状态" "日志" || return 0
         case "$REPLY" in
-            1) svc_ensure; svc_start; pause ;;
-            2) svc_stop; pause ;;
-            3) svc_ensure; svc_restart; pause ;;
+            1)
+                if svc_ensure && svc_start >/dev/null 2>&1; then
+                    if svc_wait_stable 5; then
+                        callout tip "服务已启动。"
+                    else
+                        callout danger "服务启动后未能稳定运行，请查看日志。"
+                    fi
+                else
+                    callout danger "服务启动失败，请查看日志。"
+                fi
+                pause ;;
+            2)
+                svc_stop >/dev/null 2>&1
+                if svc_is_active; then
+                    callout danger "服务停止失败。"
+                else
+                    callout tip "服务已停止。"
+                fi
+                pause ;;
+            3)
+                if svc_ensure && svc_restart >/dev/null 2>&1; then
+                    if svc_wait_stable 5; then
+                        callout tip "服务已重启。"
+                    else
+                        callout danger "服务重启后未能稳定运行，请查看日志。"
+                    fi
+                else
+                    callout danger "服务重启失败，请查看日志。"
+                fi
+                pause ;;
             4) svc_status_text; pause ;;
             5) svc_logs; pause ;;
         esac
@@ -1873,6 +1991,8 @@ menu_uninstall() {
     apply_change uninstall || return 0
     svc_uninstall
     rm -f "$XRAY_BIN"
+    # 清理事务遗留（staging/锁目录）与状态缓存
+    rm -rf "$STAGE_DIR" "$LOCK_DIR"
     if [ "$_keep" = 1 ]; then
         callout tip "已保留：$CONF_DIR"
         confirm "是否删除日志目录（$LOG_DIR）？" n && rm -rf "$LOG_DIR"
@@ -1904,18 +2024,19 @@ status_line() {
     if [ -x "$XRAY_BIN" ]; then
         _st="未运行"; svc_is_active && _st="运行中"
         _inb=$(meta_inbound_id) || _inb="无"
-        printf '%s  核心 %s   服务 %s   入站 %s%s\n' "$C_DIM" "$(xray_version)" "$_st" "$_inb" "$C_RESET"
+        xray_version_load
+        printf '%s  核心 %s   服务 %s   入站 %s%s\n' "$C_DIM" "${XRAY_VER:-未知}" "$_st" "$_inb" "$C_RESET"
     else
         printf '%s  未安装 Xray-core%s\n' "$C_DIM" "$C_RESET"
     fi
 }
 
-xray_version() {
+# 惰性缓存到全局 XRAY_VER；调用方不要再套 $(...)，否则缓存写在子 shell 里丢失
+xray_version_load() {
     if [ -z "$XRAY_VER" ] && [ -x "$XRAY_BIN" ]; then
         XRAY_VER=$("$XRAY_BIN" version 2>/dev/null | head -1 | sed 's/^Xray \([^ ]*\).*/\1/')
         [ -n "$XRAY_VER" ] || XRAY_VER="未知"
     fi
-    printf '%s' "${XRAY_VER:-未知}"
 }
 
 delete_inbound() {
@@ -1942,7 +2063,8 @@ do_install() {
     XRAY_VERSION_DISPLAY=$_tag
 
     if [ "$_mode" = update ] && [ -x "$XRAY_BIN" ]; then
-        _cur=$(xray_version)
+        xray_version_load
+        _cur=$XRAY_VER
         if [ "$_cur" = "${_tag#v}" ]; then
             callout tip "已是最新版本（$_cur）。"
             confirm "是否强制重新安装？" n || return 0
@@ -1950,12 +2072,10 @@ do_install() {
     fi
 
     confirm "确认下载并安装 Xray $_tag ？" y || return 1
-    # 已有入站且服务在跑时，新二进制需在事务内重启验证
-    TX_START_NEW=0
-    if meta_has && ! svc_is_active; then
-        TX_START_NEW=0
+    if ! apply_change "$_mode"; then
+        callout danger "安装失败，未应用任何更改。"
+        return 1
     fi
-    apply_change "$_mode" || return 1
     XRAY_VER=""
     callout tip "安装完成：$("$XRAY_BIN" version 2>/dev/null | head -1)"
     if [ "$_mode" = install ] && ! meta_has; then
@@ -1966,6 +2086,9 @@ do_install() {
 
 # ---------- §18 引导 ----------
 on_exit() {
+    [ -n "${CERT_TEST_TMP:-}" ] && rm -f -- "$CERT_TEST_TMP"
+    # 下载/查询临时文件（事务外创建，tx_cleanup 不管）
+    rm -f -- "$STAGE_DIR/download.err.$$" "$STAGE_DIR/.latest.$$"
     tx_cleanup
     lock_release
 }
