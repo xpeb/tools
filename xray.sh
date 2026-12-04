@@ -1,12 +1,13 @@
 #!/bin/sh
 # =============================================================================
 #  Xray-core 极简交互式管理脚本
-#  支持 Debian/Ubuntu (systemd) 与 Alpine (OpenRC)
+#  兼容: Debian / Ubuntu (systemd) · Alpine (OpenRC)
 #  入站: Shadowsocks / VLESS / Hysteria v2
-#  传输: RAW / XHTTP (含 HTTP/3)    安全: REALITY / TLS / VLESS Encryption
+#  传输: RAW / XHTTP (含 HTTP/3)   安全: REALITY / TLS / VLESS Encryption
 # =============================================================================
-# shellcheck disable=SC3043  # local 在 dash 与 busybox ash 中可用
+# shellcheck disable=SC3043  # local 在 dash 与 busybox ash 可用
 # shellcheck disable=SC1111  # 中文引号为界面文案
+# 输出约定: 内容 → stdout；提示与读取 → stderr
 
 umask 077
 
@@ -27,7 +28,27 @@ REPO="XTLS/Xray-core"
 API_URL="https://api.github.com/repos/$REPO/releases/latest"
 DL_BASE="https://github.com/$REPO/releases/download"
 
-# ---------- 颜色 ----------
+META_KEYS="TAG PROTO PORT LISTEN TRANSPORT SS_METHOD SS_PASS SS_NETWORK SEC SNI DOMAIN XHTTP_PATH XHTTP_HOST XHTTP_MODE ALPN_H3 UUID FLOW ENC_MODE ENC_DEC ENC_ENC REALITY_TARGET REALITY_SID REALITY_PRIV REALITY_PUB CERT_MODE CERT_PATH KEY_PATH REMARK HY_AUTH HY_UDP_IDLE HY_MASQ"
+
+# ---- 运行时全局（probe_all / state_load 填充） ----
+INIT_SYS=""
+ARCH=""
+XRAY_VER=""
+XRAY_VERSION_DISPLAY=""
+LOCK_HELD=0
+RUN_DIR=""
+TX_DIR=""
+TX_OP=""
+TX_WAS_ACTIVE=0
+TX_CONFIG_CHANGED=0
+TX_START_NEW=0
+TX_DEL_META=0
+TX_BIN_NEW=""
+TX_BIN_BAK=""
+SELF_PORT=""
+SELF_ACTIVE=0
+
+# ---------- §0 颜色 ----------
 if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
     C_RESET=$(printf '\033[0m'); C_BLUE=$(printf '\033[34m'); C_GREEN=$(printf '\033[32m')
     C_MAGENTA=$(printf '\033[35m'); C_YELLOW=$(printf '\033[33m'); C_RED=$(printf '\033[31m')
@@ -36,12 +57,12 @@ else
     C_RESET=""; C_BLUE=""; C_GREEN=""; C_MAGENTA=""; C_YELLOW=""; C_RED=""; C_BOLD=""; C_DIM=""
 fi
 
-# ---------- 输出 ----------
-# 显示宽度：ASCII 1 列，非 ASCII（含中文）2 列
+# ---------- §1 输出 ----------
+# 显示宽度：UTF-8 字符数 * 2 - ASCII 字节数（ASCII 1 列，中文 2 列）
 disp_w() {
     _a=$(printf '%s' "$1" | LC_ALL=C tr -d '\200-\377' | wc -c | tr -d ' ')
-    _n=$(printf '%s' "$1" | LC_ALL=C tr -d '\200-\277' | wc -c | tr -d ' ')
-    printf '%s' $(( 2 * _n - _a ))
+    _c=$(printf '%s' "$1" | LC_ALL=C tr -d '\200-\277' | wc -c | tr -d ' ')
+    printf '%s' $(( 2 * _c - _a ))
 }
 
 # 左对齐键值行，标签列宽 10
@@ -51,25 +72,34 @@ row() {
     printf '  %s%*s %s\n' "$1" "$_pad" "" "$2"
 }
 
+# 唯一分级输出；单行零 fork，多行仅输出、不写全局
 callout() {
-    _lv="$1"; shift
+    _lv=$1; shift
     case "$_lv" in
-        info)      _lbl="[信息]"; _col="$C_BLUE" ;;
-        tip)       _lbl="[提示]"; _col="$C_GREEN" ;;
-        important) _lbl="[重要]"; _col="$C_MAGENTA" ;;
-        warning)   _lbl="[警告]"; _col="$C_YELLOW" ;;
-        danger)    _lbl="[危险]"; _col="$C_RED" ;;
-        *)         _lbl="[信息]"; _col="$C_BLUE" ;;
+        info)      _lbl='[信息]'; _col="$C_BLUE" ;;
+        tip)       _lbl='[提示]'; _col="$C_GREEN" ;;
+        important) _lbl='[重要]'; _col="$C_MAGENTA" ;;
+        warning)   _lbl='[警告]'; _col="$C_YELLOW" ;;
+        danger)    _lbl='[危险]'; _col="$C_RED" ;;
+        *)         _lbl='[信息]'; _col="$C_BLUE" ;;
     esac
-    _first=1
-    printf '%s' "$*" | while IFS= read -r _line || [ -n "$_line" ]; do
-        if [ "$_first" = "1" ]; then
-            printf '%s  ┃%s %s%s%s %s\n' "$_col" "$C_RESET" "$_col" "$_lbl" "$C_RESET" "$_line"
-            _first=0
-        else
-            printf '%s  ┃%s        %s\n' "$_col" "$C_RESET" "$_line"
-        fi
-    done
+    case "$*" in
+        *"
+"*)
+            printf '%s' "$*" | {
+                _first=1
+                while IFS= read -r _line || [ -n "$_line" ]; do
+                    if [ "$_first" = 1 ]; then
+                        printf '%s  ┃%s %s%s%s %s\n' "$_col" "$C_RESET" "$_col" "$_lbl" "$C_RESET" "$_line"
+                        _first=0
+                    else
+                        printf '%s  ┃%s        %s\n' "$_col" "$C_RESET" "$_line"
+                    fi
+                done
+            }
+            ;;
+        *) printf '%s  ┃%s %s%s%s %s\n' "$_col" "$C_RESET" "$_col" "$_lbl" "$C_RESET" "$*" ;;
+    esac
 }
 
 msg()  { printf '%s\n' "$*"; }
@@ -77,16 +107,17 @@ blank() { printf '\n'; }
 hr()   { printf '  %s\n' "────────────────────────────────────────"; }
 title() { blank; printf '  %s%s%s\n' "$C_BOLD" "$*" "$C_RESET"; hr; }
 
+# ---------- §2 输入 / 菜单 ----------
 # 读取一行到 REPLY；EOF 返回 1
 ask() {
-    _prompt="$1"; _def="${2:-}"
+    _prompt=$1; _def=${2:-}
     if [ -n "$_def" ]; then
         printf '  %s%s%s [%s]: ' "$C_DIM" "$_prompt" "$C_RESET" "$_def" >&2
     else
         printf '  %s%s%s: ' "$C_DIM" "$_prompt" "$C_RESET" >&2
     fi
     if IFS= read -r REPLY; then
-        [ -z "$REPLY" ] && REPLY="$_def"
+        [ -z "$REPLY" ] && REPLY=$_def
         return 0
     fi
     printf '\n' >&2
@@ -95,9 +126,9 @@ ask() {
 }
 
 confirm() {
-    _prompt="$1"; _def="${2:-n}"
+    _prompt=$1; _def=${2:-n}
     while :; do
-        if [ "$_def" = "y" ]; then
+        if [ "$_def" = y ]; then
             printf '  %s%s%s [Y/n]: ' "$C_DIM" "$_prompt" "$C_RESET" >&2
         else
             printf '  %s%s%s [y/N]: ' "$C_DIM" "$_prompt" "$C_RESET" >&2
@@ -107,7 +138,7 @@ confirm() {
             return 1
         fi
         case "$_ans" in
-            "") [ "$_def" = "y" ] && return 0 || return 1 ;;
+            "") [ "$_def" = y ] && return 0 || return 1 ;;
             y|Y|yes|YES) return 0 ;;
             n|N|no|NO) return 1 ;;
             *) callout warning "请输入 y/n。" ;;
@@ -120,10 +151,70 @@ pause() {
     IFS= read -r _ || true
 }
 
-# ---------- 工具 ----------
+# menu <0项文字> <默认序号> <条目...>；成功时 REPLY=1..n
+menu() {
+    _m_zero=$1; _m_def=$2; shift 2
+    _m_n=$#; _m_i=0
+    for _m_item in "$@"; do
+        _m_i=$((_m_i + 1))
+        printf '    %d) %s\n' "$_m_i" "$_m_item"
+    done
+    printf '    0) %s\n' "$_m_zero"
+    while :; do
+        ask "请选择" "$_m_def" || return 1
+        case "$REPLY" in
+            0) return 1 ;;
+            ''|*[!0-9]*) callout warning "请输入 0-$_m_n。"; continue ;;
+        esac
+        [ "$REPLY" -ge 1 ] && [ "$REPLY" -le "$_m_n" ] && return 0
+        callout warning "请输入 0-$_m_n。"
+    done
+}
+
+# pick_from <默认序号> "value|label" ...；成功时 REPLY=value，0 返回 1
+pick_from() {
+    _p_def=$1; shift
+    _p_n=$#; _p_i=0
+    for _p_pair in "$@"; do
+        _p_i=$((_p_i + 1))
+        printf '    %d) %s\n' "$_p_i" "${_p_pair#*|}"
+    done
+    printf '    0) 返回\n'
+    while :; do
+        ask "请选择" "$_p_def" || return 1
+        case "$REPLY" in
+            0) return 1 ;;
+            ''|*[!0-9]*) callout warning "无效选择。"; continue ;;
+        esac
+        if [ "$REPLY" -lt 1 ] || [ "$REPLY" -gt "$_p_n" ]; then
+            callout warning "无效选择。"
+            continue
+        fi
+        shift $((REPLY - 1))
+        REPLY=${1%%|*}
+        return 0
+    done
+}
+
+# pick_lines <默认> <producer>：producer 每行输出 "value|label"
+pick_lines() {
+    _pl_def=$1
+    _pl_out=$($2) || return 1
+    [ -n "$_pl_out" ] || return 1
+    set -f
+    _pl_ifs=$IFS
+    IFS='
+'
+    # shellcheck disable=SC2086
+    set -- $_pl_out
+    IFS=$_pl_ifs
+    set +f
+    pick_from "$_pl_def" "$@"
+}
+
+# ---------- §3 环境探测 ----------
 have_cmd() { command -v "$1" >/dev/null 2>&1; }
 is_root() { [ "$(id -u)" = "0" ]; }
-trim() { printf '%s' "$1" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//'; }
 
 detect_init() {
     if have_cmd systemctl && [ -d /run/systemd/system ]; then
@@ -137,7 +228,7 @@ detect_init() {
     fi
 }
 
-detect_asset() {
+asset_name() {
     case "$(uname -m)" in
         x86_64|amd64)        printf '64' ;;
         aarch64|arm64)       printf 'arm64-v8a' ;;
@@ -152,64 +243,15 @@ detect_asset() {
     esac
 }
 
-sha256_of() {
-    if have_cmd sha256sum; then
-        sha256sum "$1" | awk '{print $1}'
-    elif have_cmd shasum; then
-        shasum -a 256 "$1" | awk '{print $1}'
-    elif have_cmd openssl; then
-        openssl dgst -sha256 "$1" | sed 's/.*= //'
-    else
-        return 1
-    fi
-}
-
-# download <url> <输出文件> [超时秒]
-download() {
-    _url="$1"; _out="$2"; _to="${3:-60}"
-    rm -f "$_out"
-    mkdir -p "$STAGE_DIR"
-    _errf="$STAGE_DIR/download.err.$$"
-    if have_cmd curl; then
-        curl -fL --connect-timeout 15 --max-time "$_to" -A "xray-manager/$VERSION" -o "$_out" "$_url" 2>"$_errf"
-        _rc=$?
-    elif have_cmd wget; then
-        wget -q -T "$_to" -O "$_out" "$_url" 2>"$_errf"
-        _rc=$?
-    else
-        callout danger "缺少 curl 或 wget。"
-        return 1
-    fi
-    if [ "$_rc" -ne 0 ]; then
-        callout warning "下载失败：$(tail -3 "$_errf" 2>/dev/null)"
-        rm -f "$_errf"
-        return 1
-    fi
-    rm -f "$_errf"
-}
-
-fetch_latest_tag() {
-    _tmp="$STAGE_DIR/.latest.$$"
-    mkdir -p "$STAGE_DIR"
-    if ! download "$API_URL" "$_tmp" 30; then
-        rm -f "$_tmp"
-        return 1
-    fi
-    _tag=$(sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$_tmp" | head -1)
-    if [ -z "$_tag" ]; then
-        _msg=$(sed -n 's/.*"message"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$_tmp" | head -1)
-        [ -n "$_msg" ] && callout warning "GitHub API 返回：$_msg"
-        rm -f "$_tmp"
-        return 1
-    fi
-    rm -f "$_tmp"
-    printf '%s' "$_tag"
+probe_all() {
+    INIT_SYS=$(detect_init)
+    ARCH=$(asset_name 2>/dev/null)
 }
 
 # 指定地址族查询公网 IP；该族不可用时返回空
-_ip_of() {
-    _fam="$1"; _ip=""
-    if [ "$_fam" = "4" ]; then
+ip_probe() {
+    _fam=$1; _ip=""
+    if [ "$_fam" = 4 ]; then
         _urls="https://api.ipify.org https://ipv4.icanhazip.com https://ifconfig.me/ip"
     else
         _urls="https://api6.ipify.org https://ipv6.icanhazip.com https://ifconfig.me/ip"
@@ -220,44 +262,81 @@ _ip_of() {
         elif have_cmd wget; then
             _ip=$(wget -"$_fam" -q -T 10 -O - "$_u" 2>/dev/null | head -1 | tr -d '[:space:]')
         fi
-        if [ "$_fam" = "4" ]; then
-            case "$_ip" in
-                *[0-9].[0-9]*) break ;;
-                *) _ip="" ;;
-            esac
-        else
-            case "$_ip" in
-                *:*) break ;;
-                *) _ip="" ;;
-            esac
-        fi
+        case "$_fam:$_ip" in
+            4:*[0-9].[0-9]*) break ;;
+            6:*:*) break ;;
+            *) _ip="" ;;
+        esac
     done
     [ -n "$_ip" ] && printf '%s' "$_ip"
 }
 
-public_ip() {
-    _ip=$(_ip_of 4)
-    [ -n "$_ip" ] || _ip=$(_ip_of 6)
-    [ -n "$_ip" ] && printf '%s' "$_ip"
+# 输出全部可用直连地址：TLS 有域名时仅域名，否则 IPv4 与 IPv6 各一条
+link_hosts() {
+    if [ -n "${DOMAIN:-}" ] && [ "$SEC" = tls ]; then
+        printf '%s\n' "$DOMAIN"
+        return 0
+    fi
+    _v4=$(ip_probe 4)
+    _v6=$(ip_probe 6)
+    if [ -z "$_v4" ] && [ -z "$_v6" ]; then
+        ask "无法自动获取公网 IP，请手动输入服务器地址" "" || return 1
+        printf '%s\n' "$(trim "$REPLY")"
+        return 0
+    fi
+    [ -n "$_v4" ] && printf '%s\n' "$_v4"
+    [ -n "$_v6" ] && printf '%s\n' "$_v6"
+    return 0
+}
+
+# ---------- §4 编解码 ----------
+trim() {
+    _t=$1
+    _t=${_t#"${_t%%[![:space:]]*}"}
+    _t=${_t%"${_t##*[![:space:]]}"}
+    printf '%s' "$_t"
+}
+
+has_ctrl() {
+    case "$1" in
+        *[[:cntrl:]]*) return 0 ;;
+        *) return 1 ;;
+    esac
 }
 
 json_escape() {
-    printf '%s' "$1" | awk 'BEGIN{ORS=""} { gsub(/\\/,"\\\\"); gsub(/"/,"\\\""); gsub(/\t/,"\\t"); gsub(/\r/,""); print }'
+    printf '%s' "$1" | awk 'BEGIN { ORS = "" }
+        {
+            gsub(/\\/, "\\\\"); gsub(/"/, "\\\""); gsub(/\t/, "\\t"); gsub(/\r/, "")
+            out = ""
+            n = length($0)
+            for (i = 1; i <= n; i++) {
+                c = substr($0, i, 1)
+                if (c ~ /[\001-\037]/) { out = out sprintf("\\u%04x", index("\001\002\003\004\005\006\007\010\t\n\013\014\r\016\017\020\021\022\023\024\025\026\027\030\031\032\033\034\035\036\037", c)) }
+                else { out = out c }
+            }
+            print out
+        }'
 }
 
 # URL 编码（按字节，LC_ALL=C 保证 UTF-8 正确处理）
 urlencode() {
     printf '%s' "$1" | LC_ALL=C awk '
-        BEGIN { for (i=1;i<256;i++) { c=sprintf("%c",i); if (c !~ /[A-Za-z0-9._~-]/) T[c]=sprintf("%%%02X",i) } }
-        { n=length($0); for (i=1;i<=n;i++) { c=substr($0,i,1); printf "%s", (c in T) ? T[c] : c } }
+        BEGIN { for (i = 1; i < 256; i++) { c = sprintf("%c", i); if (c !~ /[A-Za-z0-9._~-]/) T[c] = sprintf("%%%02X", i) } }
+        { n = length($0); for (i = 1; i <= n; i++) { c = substr($0, i, 1); printf "%s", (c in T) ? T[c] : c } }
     '
 }
+
+# 查询串累积：q_add <key> <value>；q_render 一次编码
+q_add() {
+    QUERY="${QUERY:+$QUERY&}$1=$(urlencode "$2")"
+}
+
+q_render() { printf '%s' "$QUERY"; }
 
 b64url() {
     printf '%s' "$1" | base64 | tr -d '\r\n' | tr '+/' '-_' | sed 's/=*$//'
 }
-
-has_ctrl() { printf '%s' "$1" | LC_ALL=C grep -q '[[:cntrl:]]' 2>/dev/null; }
 
 port_valid() {
     case "$1" in ''|*[!0-9]*) return 1 ;; esac
@@ -265,12 +344,12 @@ port_valid() {
 }
 
 port_in_use() {
-    _pf="$1"; _flag="-ltn"
-    [ "${2:-tcp}" = "udp" ] && _flag="-lun"
+    _pf=$1; _flag=-ltn
+    [ "${2:-tcp}" = udp ] && _flag=-lun
     if have_cmd ss; then
-        ss "$_flag" 2>/dev/null | awk -v p=":$_pf" '$4 ~ p"$" {f=1} END{exit !f}'
+        ss "$_flag" 2>/dev/null | awk -v p=":$_pf" '$4 ~ p"$" {f = 1} END {exit !f}'
     elif have_cmd netstat; then
-        netstat "$_flag" 2>/dev/null | awk -v p=":$_pf" '$4 ~ p"$" {f=1} END{exit !f}'
+        netstat "$_flag" 2>/dev/null | awk -v p=":$_pf" '$4 ~ p"$" {f = 1} END {exit !f}'
     else
         return 1
     fi
@@ -283,36 +362,21 @@ ip_authority() {
     esac
 }
 
+# 主机名校验（SNI / 域名 / REALITY target 主机部分）
+# 带冒号的 IPv6 字面量不作为主机名接受（REALITY target 与 SNI 都不需要）
+host_valid() {
+    case "$1" in
+        ''|*[[:space:]]*|*'/'*|*'#'*|*'?'*|*'@'*|*'['*|*']'*|*:*|*'|'*|*'"'*|*"'"*) return 1 ;;
+    esac
+    [ "${#1}" -le 253 ]
+}
+
 hex_shortid() { head -c 8 /dev/urandom | od -An -tx1 | tr -d ' \n'; }
 rand_ss_key() { head -c "$1" /dev/urandom | base64 | tr -d '\r\n'; }
 rand_token()  { head -c "${1:-18}" /dev/urandom | base64 | tr -d '\r\n+/=' | cut -c1-24; }
 rand_xhex()   { head -c "$1" /dev/urandom | od -An -tx1 | tr -d ' \n'; }
 
-# ---------- 元数据 ----------
-META_KEYS="TAG PROTO PORT LISTEN TRANSPORT SS_METHOD SS_PASS SS_NETWORK SEC SNI DOMAIN XHTTP_PATH XHTTP_HOST XHTTP_MODE ALPN_H3 UUID FLOW ENC_MODE ENC_DEC ENC_ENC REALITY_TARGET REALITY_SID REALITY_PRIV REALITY_PUB CERT_MODE CERT_PATH KEY_PATH REMARK HY_AUTH HY_UDP_IDLE HY_MASQ"
-
-meta_get() {
-    [ -f "${2:-$META_FILE}" ] || return 0
-    awk -v k="$1" -F= '$1 == k { sub(/^[^=]*=/, ""); print; exit }' "${2:-$META_FILE}"
-}
-
-meta_exists() { [ -f "$META_FILE" ] && [ -n "$(meta_get TAG)" ]; }
-
-meta_set_all() {
-    : > "$1"
-    for _k in $META_KEYS; do
-        eval "_v=\${$_k:-}"
-        printf '%s=%s\n' "$_k" "$_v" >> "$1"
-    done
-}
-
-meta_load() {
-    [ -f "$META_FILE" ] || return 1
-    for _k in $META_KEYS; do eval "$_k=\$(meta_get '$_k')"; done
-    LISTEN="${LISTEN:-::}"; HY_UDP_IDLE="${HY_UDP_IDLE:-60}"; HY_MASQ="${HY_MASQ:-404}"
-}
-
-# ---------- 密钥 ----------
+# ---------- §4b 密钥（依赖 xray 二进制） ----------
 gen_uuid() { "$XRAY_BIN" uuid 2>/dev/null | head -1; }
 
 gen_x25519() {
@@ -325,10 +389,10 @@ gen_x25519() {
 
 gen_vlessenc() {
     printf '%s\n' "$("$XRAY_BIN" vlessenc 2>/dev/null)" | awk '
-        /^Authentication: X25519/ { x=1 }
-        /^Authentication: ML-KEM-768/ { x=0 }
-        x && /"decryption":/ { s=$0; sub(/.*"decryption":[[:space:]]*"/, "", s); sub(/".*/, "", s); dec=s }
-        x && /"encryption":/ { s=$0; sub(/.*"encryption":[[:space:]]*"/, "", s); sub(/".*/, "", s); enc=s }
+        /^Authentication: X25519/ { x = 1 }
+        /^Authentication: ML-KEM-768/ { x = 0 }
+        x && /"decryption":/ { s = $0; sub(/.*"decryption":[[:space:]]*"/, "", s); sub(/".*/, "", s); dec = s }
+        x && /"encryption":/ { s = $0; sub(/.*"encryption":[[:space:]]*"/, "", s); sub(/".*/, "", s); enc = s }
         END { if (dec != "" && enc != "") printf "%s %s", dec, enc; else exit 1 }
     '
 }
@@ -340,65 +404,439 @@ new_ss_key_for() {
     esac
 }
 
-# ---------- JSON 片段 ----------
-cert_settings_json() {
-    _cs="{\"certificateFile\":\"$(json_escape "$CERT_PATH")\",\"keyFile\":\"$(json_escape "$KEY_PATH")\"}"
-    [ "$1" = "h3" ] && _alpn='["h3"]' || _alpn='["h2","http/1.1"]'
-    printf '"tlsSettings":{"certificates":[%s],"alpn":%s}' "$_cs" "$_alpn"
+# ---------- §5 持久化 ----------
+kv_get() {
+    [ -f "$1" ] || return 0
+    awk -v k="$2" -F= '$1 == k { sub(/^[^=]*=/, ""); print; exit }' "$1"
 }
 
-xhttp_json() {
-    printf '"xhttpSettings":{%s"path":"%s","mode":"%s"}' \
-        "$( [ -n "$XHTTP_HOST" ] && printf '"host":"%s",' "$(json_escape "$XHTTP_HOST")" )" \
-        "$(json_escape "$XHTTP_PATH")" "$(json_escape "$XHTTP_MODE")"
+meta_has() { [ -s "$META_FILE" ] && [ -n "$(kv_get "$META_FILE" TAG)" ]; }
+
+meta_reset() {
+    TAG=""; PROTO=""; PORT=""; LISTEN="::"; TRANSPORT=""
+    SS_METHOD=""; SS_PASS=""; SS_NETWORK="tcp,udp"
+    SEC=""; SNI=""; DOMAIN=""; XHTTP_PATH="/"; XHTTP_HOST=""; XHTTP_MODE="auto"; ALPN_H3="0"
+    UUID=""; FLOW=""; ENC_MODE=""; ENC_DEC=""; ENC_ENC=""
+    REALITY_TARGET=""; REALITY_SID=""; REALITY_PRIV=""; REALITY_PUB=""
+    CERT_MODE=""; CERT_PATH=""; KEY_PATH=""; REMARK=""
+    HY_AUTH=""; HY_UDP_IDLE="60"; HY_MASQ="404"
 }
 
-reality_json() {
-    printf '"realitySettings":{"target":"%s","serverNames":["%s"],"privateKey":"%s","shortIds":["%s"],"xver":0}' \
+# 单遍读取；白名单赋值，值不参与二次求值
+meta_load() {
+    [ -s "$META_FILE" ] || return 1
+    meta_reset
+    while IFS= read -r _l || [ -n "$_l" ]; do
+        _k=${_l%%=*}; _v=${_l#*=}
+        case " $META_KEYS " in
+            *" $_k "*) eval "$_k=\$_v" ;;
+        esac
+    done < "$META_FILE"
+    : "${LISTEN:=::}"
+    : "${HY_UDP_IDLE:=60}"
+    : "${HY_MASQ:=404}"
+    return 0
+}
+
+meta_write() {
+    _out=${1:-$META_FILE}
+    : > "$_out" || return 1
+    for _k in $META_KEYS; do
+        eval "_v=\${$_k-}"
+        printf '%s=%s\n' "$_k" "$_v" >> "$_out"
+    done
+}
+
+# 状态行用：一次 awk 取 PROTO:PORT
+meta_inbound_id() {
+    [ -s "$META_FILE" ] || return 1
+    awk -F= '
+        $1 == "PROTO" { p = $2 }
+        $1 == "PORT"  { o = $2 }
+        $1 == "TAG"   { t = 1 }
+        END { if (!t || p == "") exit 1; printf "%s:%s", p, o }
+    ' "$META_FILE"
+}
+
+state_load() {
+    [ -f "$STATE_FILE" ] || return 1
+    while IFS= read -r _l || [ -n "$_l" ]; do
+        _k=${_l%%=*}; _v=${_l#*=}
+        case "$_k" in
+            XRAY_VERSION) XRAY_VERSION_DISPLAY=$_v ;;
+            ASSET)        : ;;
+            INIT_SYS)     : ;;   # 以 probe_all 现场探测为准
+            CERT_MODE)    CERT_MODE=$_v ;;
+            CERT_PATH)    CERT_PATH=$_v ;;
+            KEY_PATH)     KEY_PATH=$_v ;;
+        esac
+    done < "$STATE_FILE"
+    return 0
+}
+
+state_write() {
+    _out=${1:-$STATE_FILE}
+    {
+        printf 'XRAY_VERSION=%s\n' "${XRAY_VERSION_DISPLAY:-$XRAY_VER}"
+        printf 'ASSET=%s\n' "${ARCH:-}"
+        printf 'INIT_SYS=%s\n' "${INIT_SYS:-}"
+        printf 'CERT_MODE=%s\n' "${CERT_MODE:-}"
+        printf 'CERT_PATH=%s\n' "${CERT_PATH:-}"
+        printf 'KEY_PATH=%s\n' "${KEY_PATH:-}"
+    } > "$_out" || return 1
+    chmod 600 "$_out" 2>/dev/null
+}
+
+# ---------- §6 表单状态 ----------
+form_reset() {
+    meta_reset
+    FLOW=""; ENC_MODE=""
+}
+
+form_defaults() {
+    SEC=$(proto_sec_default "$PROTO")
+    TRANSPORT=$(proto_transport_default "$PROTO")
+    ALPN_H3=$(proto_h3_default "$PROTO")
+    : "${LISTEN:=::}"
+}
+
+# 端口默认值：VLESS + XHTTP + TLS 用 2053，其余按协议
+form_default_port() {
+    if [ "$PROTO" = vless ] && [ "$TRANSPORT" = xhttp ] && [ "$SEC" = tls ]; then
+        printf '2053'
+    else
+        proto_default_port "$PROTO"
+    fi
+}
+
+proto_default_tag() {
+    case "$PROTO" in
+        ss)       printf 'SS-%s' "$PORT" ;;
+        vless)    case "$SEC" in
+                      reality) printf 'vless-reality-%s' "$PORT" ;;
+                      tls)     printf 'vless-tls-%s' "$PORT" ;;
+                      *)       printf 'vless-enc-%s' "$PORT" ;;
+                  esac ;;
+        hysteria) printf 'hysteria-%s' "$PORT" ;;
+    esac
+}
+
+# ---------- §7 协议描述 ----------
+proto_ids() {
+    printf '%s\n' \
+        'ss|Shadowsocks（SS2022）' \
+        'vless|VLESS（RAW / XHTTP）' \
+        'hysteria|Hysteria v2'
+}
+
+proto_label() {
+    case "$1" in
+        ss)       printf 'Shadowsocks（SS2022）' ;;
+        vless)    printf 'VLESS' ;;
+        hysteria) printf 'Hysteria v2' ;;
+        *) return 1 ;;
+    esac
+}
+
+proto_wire() {
+    case "$1" in
+        ss) printf 'shadowsocks' ;;
+        *)  printf '%s' "$1" ;;
+    esac
+}
+
+proto_default_port() {
+    case "$1" in
+        ss)       printf '8388' ;;
+        hysteria) printf '8443' ;;
+        *)        printf '443' ;;
+    esac
+}
+
+proto_socket() {
+    case "$1" in
+        hysteria) printf 'udp' ;;
+        *)        printf 'tcp' ;;
+    esac
+}
+
+proto_sec_default() {
+    case "$1" in
+        vless)    printf 'reality' ;;
+        hysteria) printf 'tls' ;;
+        *)        printf 'none' ;;
+    esac
+}
+
+proto_transport_default() { printf 'raw'; }
+proto_h3_default() { [ "$1" = hysteria ] && printf '1' || printf '0'; }
+
+transport_choices() {
+    case "$PROTO" in
+        vless) printf '%s\n' 'raw|RAW（TCP）' 'xhttp|XHTTP（含 HTTP/3）' ;;
+        *) return 1 ;;
+    esac
+}
+
+sec_choices() {
+    case "$PROTO" in
+        vless) printf '%s\n' \
+                   'reality|REALITY（无需域名，推荐）' \
+                   'tls|TLS（证书）' \
+                   'enc|VLESS Encryption（ENC）' ;;
+        hysteria) printf '%s\n' 'tls|TLS（证书）' ;;
+        *) return 1 ;;
+    esac
+}
+
+cert_needed() { [ "$PROTO" = hysteria ] || [ "$SEC" = tls ]; }
+
+# 组合规则的唯一实现；失败时 printf 原因并返回 1
+combo_check() {
+    case "$PROTO" in
+        ss) return 0 ;;
+        hysteria)
+            [ "$SEC" = tls ] || { printf 'Hysteria 必须使用 TLS'; return 1; }
+            [ "$ALPN_H3" = 1 ] || { printf 'Hysteria 必须启用 HTTP/3'; return 1; }
+            return 0 ;;
+        vless) ;;
+        *) printf '协议类型无效'; return 1 ;;
+    esac
+    [ "$SEC" = none ] && [ -z "$ENC_DEC" ] && { printf 'VLESS 必须选择 REALITY、TLS 或 ENC'; return 1; }
+    [ -n "$ENC_DEC" ] && [ "$SEC" = reality ] && { printf 'VLESS Encryption 不能与 REALITY 同时使用'; return 1; }
+    [ "$TRANSPORT" = xhttp ] && [ -n "$FLOW" ] && { printf 'XHTTP 传输不支持 XTLS Vision'; return 1; }
+    [ "$SEC" = reality ] && [ "$ALPN_H3" = 1 ] && { printf 'REALITY 不支持 HTTP/3'; return 1; }
+    return 0
+}
+
+# 入站详情中协议相关字段
+proto_view_body() {
+    case "$PROTO" in
+        ss)
+            row "加密" "$SS_METHOD"
+            row "密码" "$SS_PASS"
+            ;;
+        vless)
+            row "传输" "$TRANSPORT"
+            row "安全" "$SEC"
+            row "UUID" "$UUID"
+            [ -n "$FLOW" ] && row "流控" "$FLOW"
+            if [ "$SEC" = reality ]; then
+                row "目标" "$REALITY_TARGET"
+                row "SNI" "$SNI"
+                row "公钥" "$REALITY_PUB"
+                row "ShortId" "$REALITY_SID"
+            fi
+            if [ -n "$ENC_DEC" ]; then
+                row "ENC 模式" "${ENC_MODE:-x25519}"
+                row "ENC 加密串" "$ENC_ENC"
+            fi
+            [ -n "$CERT_PATH" ] && [ "$SEC" = tls ] && row "证书" "$CERT_PATH"
+            if [ "$TRANSPORT" = xhttp ]; then
+                row "路径" "$XHTTP_PATH"
+                [ -n "$XHTTP_HOST" ] && row "Host" "$XHTTP_HOST"
+                row "模式" "$XHTTP_MODE"
+                [ "$ALPN_H3" = 1 ] && row "HTTP/3" "已启用（UDP）"
+            fi
+            ;;
+        hysteria)
+            row "认证码" "$HY_AUTH"
+            row "证书" "$CERT_PATH"
+            row "SNI" "$SNI"
+            ;;
+    esac
+}
+
+# ---------- §8 JSON ----------
+json_cert_pair() {
+    printf '"certificates":[{"certificateFile":"%s","keyFile":"%s"}]' \
+        "$(json_escape "$CERT_PATH")" "$(json_escape "$KEY_PATH")"
+}
+
+# json_sec_tls [h3]：不传参数时按 ALPN_H3 决定；hysteria 恒用 h3
+json_sec_tls() {
+    _h3=${1:-${ALPN_H3:-0}}
+    if [ "$_h3" = 1 ]; then
+        _alpn='"h3"'
+    else
+        _alpn='"h2","http/1.1"'
+    fi
+    printf ',"tlsSettings":{%s,"alpn":[%s]}' "$(json_cert_pair)" "$_alpn"
+}
+
+json_sec_reality() {
+    printf ',"realitySettings":{"target":"%s","serverNames":["%s"],"privateKey":"%s","shortIds":["%s"],"xver":0}' \
         "$(json_escape "$REALITY_TARGET")" "$(json_escape "$SNI")" \
         "$(json_escape "$REALITY_PRIV")" "$(json_escape "$REALITY_SID")"
 }
 
-build_inbound_json() {
-    _tag="$(json_escape "$TAG")"; _listen="$(json_escape "$LISTEN")"
+json_transport_xhttp() {
+    _h=""
+    [ -n "$XHTTP_HOST" ] && _h="\"host\":\"$(json_escape "$XHTTP_HOST")\","
+    printf ',"xhttpSettings":{%s"path":"%s","mode":"%s"}' \
+        "$_h" "$(json_escape "$XHTTP_PATH")" "$(json_escape "$XHTTP_MODE")"
+}
+
+json_proto_settings() {
     case "$PROTO" in
         ss)
-            printf '{"tag":"%s","listen":"%s","port":%s,"protocol":"shadowsocks","settings":{"method":"%s","password":"%s","network":"%s"}}' \
-                "$_tag" "$_listen" "$PORT" "$(json_escape "$SS_METHOD")" "$(json_escape "$SS_PASS")" "$(json_escape "$SS_NETWORK")"
+            printf ',"settings":{"method":"%s","password":"%s","network":"%s"}' \
+                "$(json_escape "$SS_METHOD")" "$(json_escape "$SS_PASS")" "$(json_escape "$SS_NETWORK")"
             ;;
         vless)
-            _clients="{\"id\":\"$(json_escape "$UUID")\""
-            [ -n "$FLOW" ] && _clients="$_clients,\"flow\":\"$(json_escape "$FLOW")\""
-            _clients="$_clients}"
-            printf '{"tag":"%s","listen":"%s","port":%s,"protocol":"vless","settings":{"decryption":"%s","clients":[%s]}' \
-                "$_tag" "$_listen" "$PORT" "$(json_escape "${ENC_DEC:-none}")" "$_clients"
-            _ss="\"network\":\"$TRANSPORT\",\"security\":\"$SEC\""
-            case "$SEC" in
-                reality) _ss="$_ss,$(reality_json)" ;;
-                tls)     [ "${ALPN_H3:-0}" = "1" ] && _ss="$_ss,$(cert_settings_json h3)" || _ss="$_ss,$(cert_settings_json http)" ;;
-            esac
-            [ "$TRANSPORT" = "xhttp" ] && _ss="$_ss,$(xhttp_json)"
-            printf ',"streamSettings":{%s}}' "$_ss"
+            printf ',"settings":{"decryption":"%s","clients":[{"id":"%s"' \
+                "$(json_escape "${ENC_DEC:-none}")" "$(json_escape "$UUID")"
+            [ -n "$FLOW" ] && printf ',"flow":"%s"' "$(json_escape "$FLOW")"
+            printf '}]}'
             ;;
         hysteria)
-            # 认证必须同时出现在传输层 hysteriaSettings.auth，否则客户端返回 404
-            _hy="\"version\":2,\"auth\":\"$(json_escape "$HY_AUTH")\",\"udpIdleTimeout\":${HY_UDP_IDLE:-60}"
-            case "$HY_MASQ" in ""|404) _hy="$_hy,\"masquerade\":{\"type\":\"404\"}" ;; esac
-            printf '{"tag":"%s","listen":"%s","port":%s,"protocol":"hysteria","settings":{"version":2,"users":[{"auth":"%s","email":"user@xray"}]}' \
-                "$_tag" "$_listen" "$PORT" "$(json_escape "$HY_AUTH")"
-            printf ',"streamSettings":{"method":"hysteria","security":"tls",%s,"hysteriaSettings":{%s}}}' \
-                "$(cert_settings_json h3)" "$_hy"
+            printf ',"settings":{"version":2,"users":[{"auth":"%s","email":"user@xray"}]}' \
+                "$(json_escape "$HY_AUTH")"
             ;;
         *) return 1 ;;
     esac
 }
 
-empty_config_json() {
+json_stream() {
+    [ "$PROTO" = ss ] && return 0
+    if [ "$PROTO" = hysteria ]; then
+        # 认证必须同时出现在 hysteriaSettings.auth，否则客户端返回 404
+        printf ',"streamSettings":{"method":"hysteria","security":"tls"%s,"hysteriaSettings":{"version":2,"auth":"%s","udpIdleTimeout":%s' \
+            "$(json_sec_tls 1)" "$(json_escape "$HY_AUTH")" "${HY_UDP_IDLE:-60}"
+        case "${HY_MASQ:-404}" in
+            ""|404) printf ',"masquerade":{"type":"404"}' ;;
+        esac
+        printf '}}'
+        return 0
+    fi
+    printf ',"streamSettings":{"network":"%s","security":"%s"' "$TRANSPORT" "$SEC"
+    case "$SEC" in
+        reality) json_sec_reality ;;
+        tls)     json_sec_tls ;;
+    esac
+    [ "$TRANSPORT" = xhttp ] && json_transport_xhttp
+    printf '}'
+}
+
+build_inbound_json() {
+    case "$PROTO" in ss|vless|hysteria) ;; *) return 1 ;; esac
+    printf '{"tag":"%s","listen":"%s","port":%s,"protocol":"%s"' \
+        "$(json_escape "$TAG")" "$(json_escape "$LISTEN")" "$PORT" "$(proto_wire "$PROTO")"
+    json_proto_settings || return 1
+    json_stream
+    printf '}'
+}
+
+empty_config() {
     printf '{"log":{"loglevel":"warning","error":"%s/xray.log"},\n"inbounds":[],\n"outbounds":[{"protocol":"freedom"}]}\n' "$LOG_DIR"
 }
 
-# 应用前二次校验
-validate_meta_vars() {
+# build_config <输出文件>
+build_config() {
+    _inb=$(build_inbound_json) || return 1
+    {
+        printf '{"log":{"loglevel":"warning","error":"%s/xray.log"},\n' "$LOG_DIR"
+        printf '"inbounds":[%s],\n' "$_inb"
+        printf '"outbounds":[{"protocol":"freedom"}]}\n'
+    } > "$1"
+}
+
+# ---------- §9 分享链接 ----------
+# 证书 DER 的 SHA-256（小写十六进制）
+cert_pin() {
+    _c=$1
+    [ -f "$_c" ] || return 1
+    if [ "$_c" = "${CERT_PIN_PATH:-}" ]; then
+        printf '%s' "$CERT_PIN"
+        return 0
+    fi
+    _h=$("$XRAY_BIN" tls hash --cert "$_c" 2>/dev/null | sed -n 's/^Leaf SHA256:[[:space:]]*//p' | head -1 | tr -d ' ')
+    if [ -z "$_h" ]; then
+        _pem=$(sed -n '/-----BEGIN CERTIFICATE-----/,/-----END CERTIFICATE-----/p' "$_c" | sed '1d;$d' | tr -d '\r\n')
+        if have_cmd sha256sum; then
+            _h=$(printf '%s' "$_pem" | base64 -d 2>/dev/null | sha256sum | awk '{print $1}')
+        elif have_cmd shasum; then
+            _h=$(printf '%s' "$_pem" | base64 -d 2>/dev/null | shasum -a 256 | awk '{print $1}')
+        elif have_cmd openssl; then
+            _h=$(openssl x509 -in "$_c" -outform der 2>/dev/null | openssl dgst -sha256 2>/dev/null | sed 's/.*= //')
+        fi
+    fi
+    [ -n "$_h" ] || return 1
+    CERT_PIN=$_h
+    CERT_PIN_PATH=$_c
+    printf '%s' "$_h"
+}
+
+link_vless() {
+    QUERY=""
+    q_add encryption "${ENC_ENC:-none}"
+    if [ "$TRANSPORT" = xhttp ]; then
+        q_add type xhttp
+    else
+        q_add type tcp
+    fi
+    case "$SEC" in
+        reality)
+            q_add security reality
+            q_add sni "$SNI"
+            q_add fp chrome
+            q_add pbk "$REALITY_PUB"
+            q_add sid "$REALITY_SID"
+            ;;
+        tls)
+            q_add security tls
+            q_add sni "${SNI:-$1}"
+            if [ "$ALPN_H3" = 1 ]; then
+                q_add alpn h3
+            else
+                q_add alpn 'h2,http/1.1'
+            fi
+            _pin=$(cert_pin "$CERT_PATH") && [ -n "$_pin" ] && q_add pcs "$_pin"
+            ;;
+        *) q_add security none ;;
+    esac
+    [ -n "$FLOW" ] && q_add flow "$FLOW"
+    if [ "$TRANSPORT" = xhttp ]; then
+        q_add path "$XHTTP_PATH"
+        q_add mode "$XHTTP_MODE"
+        [ -n "$XHTTP_HOST" ] && q_add host "$XHTTP_HOST"
+    fi
+    printf 'vless://%s@%s:%s?%s#%s\n' "$UUID" "$(ip_authority "$1")" "$PORT" "$(q_render)" "$(urlencode "$REMARK")"
+}
+
+link_ss() {
+    printf 'ss://%s@%s:%s#%s\n' "$(b64url "$SS_METHOD:$SS_PASS")" "$(ip_authority "$1")" "$PORT" "$(urlencode "$REMARK")"
+}
+
+link_hy2() {
+    QUERY=""
+    q_add sni "${SNI:-$1}"
+    q_add insecure 1
+    case "$CERT_MODE" in
+        selfsigned)
+            _pin=$(cert_pin "$CERT_PATH") && [ -n "$_pin" ] && q_add pinSHA256 "$_pin"
+            ;;
+    esac
+    printf 'hysteria2://%s@%s:%s/?%s#%s\n' "$(urlencode "$HY_AUTH")" "$(ip_authority "$1")" "$PORT" "$(q_render)" "$(urlencode "$REMARK")"
+}
+
+print_links() {
+    _hosts=$(link_hosts) || return 1
+    blank
+    callout tip "分享链接"
+    for _h in $_hosts; do
+        case "$PROTO" in
+            vless)    printf '  %s\n' "$(link_vless "$_h")" ;;
+            ss)       printf '  %s\n' "$(link_ss "$_h")" ;;
+            hysteria) printf '  %s\n' "$(link_hy2 "$_h")" ;;
+            *) continue ;;
+        esac
+    done
+    blank
+}
+
+# ---------- §10 校验 ----------
+validate_form() {
     _err=""
     case "$PROTO" in ss|vless|hysteria) ;; *) _err="协议类型无效" ;; esac
     port_valid "$PORT" || _err="端口无效"
@@ -416,54 +854,65 @@ validate_meta_vars() {
             [ -n "$UUID" ] || _err="UUID 为空"
             case "$TRANSPORT" in raw|xhttp) ;; *) _err="传输类型无效" ;; esac
             case "$SEC" in none|tls|reality) ;; *) _err="安全类型无效" ;; esac
-            [ -n "$ENC_DEC" ] && [ "$SEC" = "reality" ] && _err="VLESS Encryption 不能与 REALITY 同时使用"
-            [ "$SEC" = "none" ] && [ -z "$ENC_DEC" ] && _err="VLESS 必须选择 REALITY、TLS 或 ENC"
-            [ "$TRANSPORT" = "xhttp" ] && [ -n "$FLOW" ] && _err="XHTTP 传输不支持 XTLS Vision"
-            if [ "$SEC" = "reality" ]; then
-                [ -n "$REALITY_TARGET" ] || _err="REALITY target 为空"
-                [ -n "$SNI" ] || _err="REALITY SNI 为空"
+            if [ "$SEC" = reality ]; then
                 [ -n "$REALITY_PRIV" ] || _err="REALITY 私钥为空"
-                case "$REALITY_TARGET" in *:*) ;; *) _err="REALITY target 必须为 host:port" ;; esac
+                _tgt_host=${REALITY_TARGET%:*}
+                _tgt_port=${REALITY_TARGET##*:}
+                host_valid "$_tgt_host" || _err="REALITY 目标主机无效"
+                port_valid "$_tgt_port" || _err="REALITY 目标端口无效"
+                host_valid "$SNI" || _err="REALITY SNI 无效"
                 case "$REALITY_SID" in
                     ''|*[!0-9a-fA-F]*) _err="REALITY shortId 必须为十六进制" ;;
                     *[0-9a-fA-F][0-9a-fA-F]) ;;
                     *) _err="REALITY shortId 长度必须为偶数" ;;
                 esac
                 [ "${#REALITY_SID}" -le 16 ] || _err="REALITY shortId 过长"
-                [ "$ALPN_H3" = "1" ] && _err="REALITY 不支持 HTTP/3"
             fi
-            if [ "$SEC" = "tls" ]; then
+            if [ "$SEC" = tls ]; then
+                host_valid "$SNI" || _err="TLS 域名无效"
                 [ -n "$CERT_PATH" ] && [ -n "$KEY_PATH" ] || _err="TLS 证书路径为空"
                 [ -f "$CERT_PATH" ] || _err="证书文件不存在: $CERT_PATH"
                 [ -f "$KEY_PATH" ] || _err="私钥文件不存在: $KEY_PATH"
             fi
-            if [ "$TRANSPORT" = "xhttp" ]; then
+            if [ "$TRANSPORT" = xhttp ]; then
                 case "$XHTTP_MODE" in auto|packet-up|stream-up|stream-one) ;; *) _err="XHTTP 模式无效" ;; esac
                 case "$XHTTP_PATH" in /*) ;; *) _err="XHTTP path 必须以 / 开头" ;; esac
+                if [ -n "$XHTTP_HOST" ]; then
+                    host_valid "$XHTTP_HOST" || _err="XHTTP Host 无效"
+                fi
             fi
             ;;
         hysteria)
             [ -n "$HY_AUTH" ] || _err="Hysteria 认证码为空"
-            [ "$SEC" = "tls" ] || _err="Hysteria 必须使用 TLS"
+            host_valid "$SNI" || _err="Hysteria 域名无效"
             [ -n "$CERT_PATH" ] && [ -n "$KEY_PATH" ] || _err="Hysteria 证书路径为空"
             [ -f "$CERT_PATH" ] || _err="证书文件不存在: $CERT_PATH"
             [ -f "$KEY_PATH" ] || _err="私钥文件不存在: $KEY_PATH"
             ;;
     esac
+    if [ -z "$_err" ]; then
+        _combo=$(combo_check) || _err=$_combo
+    fi
     [ -n "$_err" ] && { callout danger "$_err"; return 1; }
     return 0
 }
 
-# ---------- 服务 ----------
-INIT_SYS="${INIT_SYS:-}"
-_init() {
-    [ -z "$INIT_SYS" ] && INIT_SYS=$(detect_init)
-    printf '%s' "$INIT_SYS"
+# ---------- §11 服务 ----------
+# systemd 是否支持 StandardOutput=append:（需 >= 240）
+systemd_append_ok() {
+    _v=$(systemctl --version 2>/dev/null | awk 'NR == 1 { print $2 }')
+    case "$_v" in ''|*[!0-9]*) return 1 ;; esac
+    [ "$_v" -ge 240 ]
 }
 
 svc_install() {
-    case "$(_init)" in
+    case "$INIT_SYS" in
         systemd)
+            _stdout=""; _stderr=""
+            if systemd_append_ok; then
+                _stdout="StandardOutput=append:$LOG_DIR/stdout.log"
+                _stderr="StandardError=append:$LOG_DIR/stderr.log"
+            fi
             cat > "$SYSTEMD_UNIT" <<UNIT
 [Unit]
 Description=Xray Service
@@ -476,8 +925,8 @@ Restart=on-failure
 RestartSec=3
 LimitNOFILE=1000000
 NoNewPrivileges=true
-StandardOutput=append:$LOG_DIR/stdout.log
-StandardError=append:$LOG_DIR/stderr.log
+${_stdout}
+${_stderr}
 
 [Install]
 WantedBy=multi-user.target
@@ -509,14 +958,52 @@ INIT
     esac
 }
 
-svc_start()   { case "$(_init)" in systemd) systemctl start "$SVC_NAME" ;; openrc) rc-service "$SVC_NAME" start ;; esac; }
-svc_stop()    { case "$(_init)" in systemd) systemctl stop "$SVC_NAME" ;; openrc) rc-service "$SVC_NAME" stop ;; esac; }
-svc_restart() { case "$(_init)" in systemd) systemctl restart "$SVC_NAME" ;; openrc) rc-service "$SVC_NAME" restart ;; esac; }
-svc_enable()  { case "$(_init)" in systemd) systemctl enable "$SVC_NAME" >/dev/null 2>&1 ;; openrc) rc-update add "$SVC_NAME" default >/dev/null 2>&1 ;; esac; }
-svc_is_active() { case "$(_init)" in systemd) systemctl is-active --quiet "$SVC_NAME" ;; openrc) rc-service "$SVC_NAME" status >/dev/null 2>&1 ;; esac; }
+# 服务定义缺失时补写（例如手工放置二进制、未走过安装流程）
+svc_ensure() {
+    case "$INIT_SYS" in
+        systemd) [ -f "$SYSTEMD_UNIT" ] && return 0 ;;
+        openrc)  [ -f "$OPENRC_INIT" ] && return 0 ;;
+        *) return 1 ;;
+    esac
+    svc_install || return 1
+    svc_enable
+}
+
+svc_start()   { case "$INIT_SYS" in systemd) systemctl start "$SVC_NAME" ;; openrc) rc-service "$SVC_NAME" start ;; esac; }
+svc_stop()    { case "$INIT_SYS" in systemd) systemctl stop "$SVC_NAME" ;; openrc) rc-service "$SVC_NAME" stop ;; esac; }
+svc_restart() { case "$INIT_SYS" in systemd) systemctl restart "$SVC_NAME" ;; openrc) rc-service "$SVC_NAME" restart ;; esac; }
+svc_enable()  { case "$INIT_SYS" in systemd) systemctl enable "$SVC_NAME" >/dev/null 2>&1 ;; openrc) rc-update add "$SVC_NAME" default >/dev/null 2>&1 ;; esac; }
+svc_disable() { case "$INIT_SYS" in systemd) systemctl disable "$SVC_NAME" >/dev/null 2>&1 ;; openrc) rc-update del "$SVC_NAME" default >/dev/null 2>&1 ;; esac; }
+svc_is_active() { case "$INIT_SYS" in systemd) systemctl is-active --quiet "$SVC_NAME" ;; openrc) rc-service "$SVC_NAME" status >/dev/null 2>&1 ;; esac; }
+
+svc_pid() {
+    case "$INIT_SYS" in
+        systemd) systemctl show -p MainPID "$SVC_NAME" 2>/dev/null | sed -n 's/^MainPID=//p' ;;
+        openrc)  cat "/run/$SVC_NAME.pid" 2>/dev/null ;;
+    esac
+}
+
+# 连续 3 次采样 active 且 PID 相同；最多轮询 $1 秒
+svc_wait_stable() {
+    _left=$1; _prev=""; _same=0
+    while [ "$_left" -gt 0 ]; do
+        if ! svc_is_active; then return 1; fi
+        _p=$(svc_pid)
+        case "$_p" in ''|0) return 1 ;; esac
+        if [ "$_p" = "$_prev" ]; then
+            _same=$((_same + 1))
+        else
+            _same=1; _prev=$_p
+        fi
+        [ "$_same" -ge 3 ] && return 0
+        _left=$((_left - 1))
+        sleep 1
+    done
+    return 1
+}
 
 svc_status_text() {
-    case "$(_init)" in
+    case "$INIT_SYS" in
         systemd) systemctl status "$SVC_NAME" --no-pager 2>&1 | head -15 ;;
         openrc)  rc-service "$SVC_NAME" status 2>&1 ;;
     esac
@@ -531,8 +1018,8 @@ svc_logs() {
             _found=1
         fi
     done
-    if [ "$_found" = "0" ]; then
-        case "$(_init)" in
+    if [ "$_found" = 0 ]; then
+        case "$INIT_SYS" in
             systemd) journalctl -u "$SVC_NAME" -n 80 --no-pager 2>&1 ;;
             openrc)  callout warning "日志文件不存在：$LOG_DIR" ;;
         esac
@@ -540,7 +1027,7 @@ svc_logs() {
 }
 
 svc_uninstall() {
-    case "$(_init)" in
+    case "$INIT_SYS" in
         systemd)
             systemctl stop "$SVC_NAME" >/dev/null 2>&1
             systemctl disable "$SVC_NAME" >/dev/null 2>&1
@@ -555,102 +1042,250 @@ svc_uninstall() {
     esac
 }
 
-# ---------- 配置应用 ----------
+# ---------- §12 锁 / 事务 ----------
 lock_acquire() {
+    [ "$LOCK_HELD" = 1 ] && return 0
     mkdir -p "$CONF_DIR"
     if have_cmd flock; then
-        exec 9>"$CONF_DIR/.lockfile"
-        flock -n 9 && return 0
+        exec 9>"$CONF_DIR/.lockfile" || return 1
+        if flock -n 9; then
+            LOCK_HELD=1
+            return 0
+        fi
         callout warning "另一个实例正在修改配置。"
+        exec 9>&- 2>/dev/null
         return 1
     fi
-    if ! mkdir "$LOCK_DIR" 2>/dev/null; then
-        _pid=$(cat "$LOCK_DIR/pid" 2>/dev/null)
-        if [ -n "$_pid" ] && kill -0 "$_pid" 2>/dev/null; then
-            callout warning "另一个实例（PID $_pid）正在修改配置。"
-            return 1
-        fi
-        rm -rf "$LOCK_DIR"
-        mkdir "$LOCK_DIR" 2>/dev/null || return 1
+    if mkdir "$LOCK_DIR" 2>/dev/null; then
+        printf '%s' "$$" > "$LOCK_DIR/pid"
+        LOCK_HELD=1
+        return 0
     fi
+    _pid=$(cat "$LOCK_DIR/pid" 2>/dev/null)
+    if [ -n "$_pid" ] && kill -0 "$_pid" 2>/dev/null; then
+        callout warning "另一个实例（PID $_pid）正在修改配置。"
+        return 1
+    fi
+    rm -rf -- "$LOCK_DIR"
+    mkdir "$LOCK_DIR" 2>/dev/null || return 1
     printf '%s' "$$" > "$LOCK_DIR/pid"
+    LOCK_HELD=1
 }
 
 lock_release() {
+    [ "$LOCK_HELD" = 1 ] || return 0
+    LOCK_HELD=0
     if have_cmd flock; then
         exec 9>&- 2>/dev/null
     else
-        rm -rf "$LOCK_DIR"
+        rm -rf -- "$LOCK_DIR"
     fi
 }
 
-# 写入候选文件并执行 xray -test
-stage_candidate() {
-    mkdir -p "$STAGE_DIR"
-    CAN_META="$STAGE_DIR/inbound.meta.$$"
-    CAN_CONF="$STAGE_DIR/config.$$.json"
-    CAN_TEST="$STAGE_DIR/test.$$.json"
-    meta_set_all "$CAN_META"
-    if ! _inb=$(build_inbound_json); then
-        callout danger "生成入站配置失败。"
-        return 1
-    fi
-    printf '{"log":{"loglevel":"warning","error":"%s/xray.log"},\n"inbounds":[%s],\n"outbounds":[{"protocol":"freedom"}]}\n' \
-        "$LOG_DIR" "$_inb" > "$CAN_TEST"
-    if ! "$XRAY_BIN" run -test -c "$CAN_TEST" >"$STAGE_DIR/test.out.$$" 2>&1; then
-        callout danger "配置校验失败，未应用更改。"
-        tail -n 8 "$STAGE_DIR/test.out.$$" | while IFS= read -r _l; do printf '  %s\n' "$_l"; done
-        rm -f "$CAN_META" "$CAN_CONF" "$CAN_TEST" "$STAGE_DIR/test.out.$$"
-        return 1
-    fi
-    mv -f "$CAN_TEST" "$CAN_CONF"
-    rm -f "$STAGE_DIR/test.out.$$"
+tx_begin() {
+    RUN_DIR="$STAGE_DIR/run.$$"
+    rm -rf -- "$RUN_DIR"
+    mkdir -p "$RUN_DIR" && chmod 700 "$RUN_DIR" || return 1
+    TX_DIR="$RUN_DIR/tx"
+    mkdir -p "$TX_DIR"
 }
 
-# 原子替换并重启；启动失败则回滚
-commit_candidate() {
-    _was_active=0
-    svc_is_active && _was_active=1
-    _bak_meta="$STAGE_DIR/meta.bak.$$"
-    _bak_conf="$STAGE_DIR/conf.bak.$$"
-    [ -f "$META_FILE" ] && cp -f "$META_FILE" "$_bak_meta"
-    [ -f "$CONF_FILE" ] && cp -f "$CONF_FILE" "$_bak_conf"
+tx_cleanup() {
+    [ -n "${TX_BIN_NEW:-}" ] && rm -f -- "$TX_BIN_NEW"
+    [ -n "${TX_BIN_BAK:-}" ] && rm -f -- "$TX_BIN_BAK"
+    case "${RUN_DIR:-}" in
+        "$STAGE_DIR"/run.*) rm -rf -- "$RUN_DIR" ;;
+    esac
+    RUN_DIR=""; TX_DIR=""; TX_BIN_NEW=""; TX_BIN_BAK=""
+}
 
-    mv -f "$CAN_META" "$META_FILE"
-    mv -f "$CAN_CONF" "$CONF_FILE"
-    chmod 600 "$META_FILE" "$CONF_FILE" 2>/dev/null
+tx_abort() { lock_release; tx_cleanup; }
 
-    if [ "$_was_active" = "1" ]; then
-        svc_restart >/dev/null 2>&1
-        sleep 3
-        if ! svc_is_active; then
+tx_backup() {
+    [ -f "$CONF_FILE" ]  && cp -p "$CONF_FILE"  "$TX_DIR/config.bak"
+    [ -f "$META_FILE" ]  && cp -p "$META_FILE"  "$TX_DIR/meta.bak"
+    [ -f "$STATE_FILE" ] && cp -p "$STATE_FILE" "$TX_DIR/state.bak"
+    case "$TX_OP" in
+        install|update|uninstall)
+            if [ -f "$XRAY_BIN" ]; then
+                TX_BIN_BAK="$XRAY_BIN.bak.$$"
+                cp -p "$XRAY_BIN" "$TX_BIN_BAK"
+            fi
+            ;;
+    esac
+    return 0
+}
+
+tx_stage() {
+    case "$TX_OP" in
+        create)
+            meta_write "$TX_DIR/inbound.meta" || return 1
+            build_config "$TX_DIR/config.json" || return 1
+            state_write "$TX_DIR/state.env" || return 1
+            TX_CONFIG_CHANGED=1
+            ;;
+        delete)
+            empty_config > "$TX_DIR/config.json" || return 1
+            TX_DEL_META=1
+            TX_CONFIG_CHANGED=1
+            ;;
+        cert)
+            # 新证书已在全局 CERT_* 中；载入入站字段后再写回，避免被 meta 旧值覆盖
+            if meta_has; then
+                _new_mode=$CERT_MODE; _new_cert=$CERT_PATH; _new_key=$KEY_PATH
+                meta_load
+                CERT_MODE=$_new_mode; CERT_PATH=$_new_cert; KEY_PATH=$_new_key
+                if cert_needed; then
+                    meta_write "$TX_DIR/inbound.meta" || return 1
+                    build_config "$TX_DIR/config.json" || return 1
+                    TX_CONFIG_CHANGED=1
+                fi
+            fi
+            state_write "$TX_DIR/state.env" || return 1
+            ;;
+        install|update)
+            stage_binary "$XRAY_VERSION_DISPLAY" || return 1
+            state_write "$TX_DIR/state.env" || return 1
+            # 把现有配置（或空配置）交给 tx_validate 用新二进制校验
+            if [ -f "$CONF_FILE" ]; then
+                cp -p "$CONF_FILE" "$TX_DIR/config.json"
+            else
+                empty_config > "$TX_DIR/config.json" || return 1
+                TX_CONFIG_CHANGED=1
+            fi
+            ;;
+        uninstall)
+            ;;
+        *) return 1 ;;
+    esac
+}
+
+tx_validate() {
+    [ -f "$TX_DIR/config.json" ] || return 0
+    _bin=$XRAY_BIN
+    [ -n "$TX_BIN_NEW" ] && _bin=$TX_BIN_NEW
+    [ -x "$_bin" ] || { callout danger "xray 二进制不可用。"; return 1; }
+    _log="$RUN_DIR/test.out"
+    if ! "$_bin" run -test -c "$TX_DIR/config.json" >"$_log" 2>&1; then
+        callout danger "配置校验失败："
+        sed -n '1,8p' "$_log" | sed 's/^/  /'
+        return 1
+    fi
+    return 0
+}
+
+tx_commit() {
+    if [ "$TX_DEL_META" = 1 ]; then
+        mv -f "$TX_DIR/config.json" "$CONF_FILE" || return 1
+        rm -f -- "$META_FILE"
+    else
+        if [ -f "$TX_DIR/inbound.meta" ]; then
+            mv -f "$TX_DIR/inbound.meta" "$META_FILE" || return 1
+        fi
+        if [ -f "$TX_DIR/config.json" ]; then
+            mv -f "$TX_DIR/config.json" "$CONF_FILE" || return 1
+        fi
+    fi
+    [ -f "$TX_DIR/state.env" ] && { mv -f "$TX_DIR/state.env" "$STATE_FILE" || return 1; }
+    chmod 600 "$CONF_FILE" 2>/dev/null
+    [ -f "$META_FILE" ] && chmod 600 "$META_FILE" 2>/dev/null
+    [ -f "$STATE_FILE" ] && chmod 600 "$STATE_FILE" 2>/dev/null
+    if [ -n "$TX_BIN_NEW" ]; then
+        mv -f "$TX_BIN_NEW" "$XRAY_BIN" || return 1
+        TX_BIN_NEW=""
+        XRAY_VER=""
+        TX_CONFIG_CHANGED=1
+        svc_install || return 1
+        svc_enable
+    fi
+    return 0
+}
+
+tx_rollback() {
+    if [ -f "$TX_DIR/meta.bak" ]; then
+        cp -p "$TX_DIR/meta.bak" "$META_FILE"
+    else
+        rm -f "$META_FILE"
+    fi
+    if [ -f "$TX_DIR/config.bak" ]; then
+        cp -p "$TX_DIR/config.bak" "$CONF_FILE"
+    else
+        rm -f "$CONF_FILE"
+    fi
+    [ -f "$TX_DIR/state.bak" ] && cp -p "$TX_DIR/state.bak" "$STATE_FILE"
+    if [ -n "$TX_BIN_BAK" ]; then
+        mv -f "$TX_BIN_BAK" "$XRAY_BIN"
+        TX_BIN_BAK=""
+        XRAY_VER=""
+    fi
+    TX_CONFIG_CHANGED=1
+}
+
+tx_restart() {
+    case "$TX_OP" in
+        uninstall) svc_stop >/dev/null 2>&1; return 0 ;;
+    esac
+    if [ "$TX_WAS_ACTIVE" = 1 ]; then
+        svc_restart >/dev/null 2>&1 || return 1
+        svc_wait_stable 5
+    elif [ "$TX_START_NEW" = 1 ]; then
+        svc_start >/dev/null 2>&1 || return 1
+        svc_wait_stable 5
+    else
+        return 0
+    fi
+}
+
+tx_restart_old() {
+    [ "$TX_WAS_ACTIVE" = 1 ] || return 0
+    svc_restart >/dev/null 2>&1 && svc_wait_stable 5
+}
+
+tx_finish() { return 0; }
+
+# apply_change <create|delete|cert|install|update|uninstall>
+apply_change() {
+    TX_OP=$1
+    TX_CONFIG_CHANGED=0
+    TX_DEL_META=0
+    TX_BIN_NEW=""
+    TX_BIN_BAK=""
+    tx_begin || { callout danger "无法创建暂存目录。"; return 1; }
+    lock_acquire || { tx_cleanup; return 1; }
+    TX_WAS_ACTIVE=0
+    svc_is_active && TX_WAS_ACTIVE=1
+    tx_backup
+    if ! tx_stage; then
+        callout danger "生成候选配置失败。"
+        tx_abort
+        return 1
+    fi
+    if ! tx_validate; then
+        callout danger "未应用任何更改。"
+        tx_abort
+        return 1
+    fi
+    if ! tx_commit; then
+        callout danger "写入失败，正在回滚。"
+        tx_rollback
+        tx_abort
+        return 1
+    fi
+    if [ "$TX_CONFIG_CHANGED" = 1 ]; then
+        if ! tx_restart; then
             callout danger "服务启动失败，正在回滚。"
-            if [ -f "$_bak_meta" ]; then cp -f "$_bak_meta" "$META_FILE"; else rm -f "$META_FILE"; fi
-            if [ -f "$_bak_conf" ]; then cp -f "$_bak_conf" "$CONF_FILE"; else rm -f "$CONF_FILE"; fi
-            svc_restart >/dev/null 2>&1
-            rm -f "$_bak_meta" "$_bak_conf"
+            tx_rollback
+            tx_restart_old || callout danger "回滚后服务仍未启动，请查看日志。"
+            tx_abort
             return 1
         fi
     fi
-    rm -f "$_bak_meta" "$_bak_conf"
+    tx_finish
+    tx_abort
+    return 0
 }
 
-apply_meta() {
-    validate_meta_vars || return 1
-    lock_acquire || return 1
-    if ! stage_candidate; then lock_release; return 1; fi
-    if ! commit_candidate; then lock_release; return 1; fi
-    lock_release
-}
-
-apply_empty_config() {
-    mkdir -p "$STAGE_DIR"
-    empty_config_json > "$STAGE_DIR/empty.$$"
-    mv -f "$STAGE_DIR/empty.$$" "$CONF_FILE"
-    chmod 600 "$CONF_FILE"
-}
-
-# ---------- 证书 ----------
+# ---------- §13 证书 ----------
 cert_selfsigned() {
     mkdir -p "$CERT_DIR"
     chmod 700 "$CERT_DIR"
@@ -659,28 +1294,11 @@ cert_selfsigned() {
         return 1
     fi
     chmod 600 "$CERT_DIR/selfsigned.key"
-    CERT_MODE="selfsigned"
+    CERT_MODE=selfsigned
     CERT_PATH="$CERT_DIR/selfsigned.crt"
     KEY_PATH="$CERT_DIR/selfsigned.key"
+    CERT_PIN=""; CERT_PIN_PATH=""
     callout tip "自签名证书已生成：$CERT_PATH"
-}
-
-# 证书 DER 的 SHA-256（小写十六进制）
-cert_pin() {
-    _c="$1"
-    [ -f "$_c" ] || return 1
-    _h=$("$XRAY_BIN" tls hash --cert "$_c" 2>/dev/null | sed -n 's/^Leaf SHA256:[[:space:]]*//p' | head -1 | tr -d ' ')
-    if [ -z "$_h" ]; then
-        _pem=$(sed -n '/-----BEGIN CERTIFICATE-----/,/-----END CERTIFICATE-----/p' "$_c" | sed '1d;$d' | tr -d '\r\n')
-        if have_cmd sha256sum; then
-            _h=$(printf '%s' "$_pem" | base64 -d 2>/dev/null | sha256sum | awk '{print $1}')
-        elif have_cmd shasum; then
-            _h=$(printf '%s' "$_pem" | base64 -d 2>/dev/null | shasum -a 256 | awk '{print $1}')
-        elif have_cmd openssl; then
-            _h=$(openssl x509 -in "$_c" -outform der 2>/dev/null | openssl dgst -sha256 2>/dev/null | sed 's/.*= //')
-        fi
-    fi
-    [ -n "$_h" ] && printf '%s' "$_h"
 }
 
 cert_custom() {
@@ -700,81 +1318,107 @@ cert_custom() {
         return 1
     fi
     rm -f "$_t"
-    CERT_MODE="custom"
+    CERT_MODE=custom
     CERT_PATH="$_crt"
     KEY_PATH="$_key"
+    CERT_PIN=""; CERT_PIN_PATH=""
     callout tip "自定义证书已启用：$CERT_PATH"
 }
 
-# ---------- 分享链接 ----------
-# 输出全部可用直连地址：TLS 有域名时仅域名，否则 IPv4 与 IPv6 各一条
-link_addresses() {
-    if [ -n "${DOMAIN:-}" ] && [ "$SEC" = "tls" ]; then
-        printf '%s\n' "$DOMAIN"
-        return 0
-    fi
-    _v4=$(_ip_of 4)
-    _v6=$(_ip_of 6)
-    if [ -z "$_v4" ] && [ -z "$_v6" ]; then
-        ask "无法自动获取公网 IP，请手动输入服务器地址" "" || return 1
-        printf '%s\n' "$(trim "$REPLY")"
-        return 0
-    fi
-    [ -n "$_v4" ] && printf '%s\n' "$_v4"
-    [ -n "$_v6" ] && printf '%s\n' "$_v6"
-    return 0
-}
-
-link_vless() {
-    _q="encryption=$(urlencode "${ENC_ENC:-none}")&type=$( [ "$TRANSPORT" = xhttp ] && printf xhttp || printf tcp )"
-    case "$SEC" in
-        reality) _q="$_q&security=reality&sni=$(urlencode "$SNI")&fp=chrome&pbk=$(urlencode "$REALITY_PUB")&sid=$(urlencode "$REALITY_SID")" ;;
-        tls)
-            _q="$_q&security=tls&sni=$(urlencode "${SNI:-$1}")&alpn=$(urlencode "$( [ "$ALPN_H3" = 1 ] && printf h3 || printf 'h2,http/1.1' )")"
-            _pin=$(cert_pin "$CERT_PATH")
-            [ -n "$_pin" ] && _q="$_q&pcs=$_pin"
-            ;;
-        *) _q="$_q&security=none" ;;
-    esac
-    [ -n "$FLOW" ] && _q="$_q&flow=$(urlencode "$FLOW")"
-    if [ "$TRANSPORT" = "xhttp" ]; then
-        _q="$_q&path=$(urlencode "$XHTTP_PATH")&mode=$(urlencode "$XHTTP_MODE")"
-        [ -n "$XHTTP_HOST" ] && _q="$_q&host=$(urlencode "$XHTTP_HOST")"
-    fi
-    printf 'vless://%s@%s:%s?%s#%s\n' "$UUID" "$(ip_authority "$1")" "$PORT" "$_q" "$(urlencode "$REMARK")"
-}
-
-link_ss() {
-    printf 'ss://%s@%s:%s#%s\n' "$(b64url "$SS_METHOD:$SS_PASS")" "$(ip_authority "$1")" "$PORT" "$(urlencode "$REMARK")"
-}
-
-link_hy2() {
-    _q="sni=$(urlencode "${SNI:-$1}")"
-    _pin=$(cert_pin "$CERT_PATH")
-    case "$CERT_MODE" in
-        selfsigned) _q="$_q&insecure=1"; [ -n "$_pin" ] && _q="$_q&pinSHA256=$_pin" ;;
-        *) _q="$_q&insecure=1" ;;
-    esac
-    printf 'hysteria2://%s@%s:%s/?%s#%s\n' "$(urlencode "$HY_AUTH")" "$(ip_authority "$1")" "$PORT" "$_q" "$(urlencode "$REMARK")"
-}
-
-print_links() {
-    _addrs=$(link_addresses) || return 1
-    blank
-    callout tip "分享链接"
-    printf '%s\n' "$_addrs" | while IFS= read -r _a; do
-        [ -n "$_a" ] || continue
-        case "$PROTO" in
-            vless)    _lnk=$(link_vless "$_a") ;;
-            ss)       _lnk=$(link_ss "$_a") ;;
-            hysteria) _lnk=$(link_hy2 "$_a") ;;
-        esac
-        printf '  %s\n' "$_lnk"
+# 统一证书识别：state.env 记录 → certs/ 目录扫描
+cert_resolve() {
+    [ -n "${CERT_PATH:-}" ] && [ -f "$CERT_PATH" ] && [ -f "${KEY_PATH:-}" ] && return 0
+    CERT_MODE=$(kv_get "$STATE_FILE" CERT_MODE)
+    CERT_PATH=$(kv_get "$STATE_FILE" CERT_PATH)
+    KEY_PATH=$(kv_get "$STATE_FILE" KEY_PATH)
+    [ -n "$CERT_PATH" ] && [ -f "$CERT_PATH" ] && [ -f "$KEY_PATH" ] && return 0
+    CERT_MODE=""; CERT_PATH=""; KEY_PATH=""
+    for _c in fullchain.pem cert.pem; do
+        if [ -f "$CERT_DIR/$_c" ] && [ -f "$CERT_DIR/key.pem" ]; then
+            CERT_MODE=external; CERT_PATH="$CERT_DIR/$_c"; KEY_PATH="$CERT_DIR/key.pem"
+            return 0
+        fi
     done
-    blank
+    if [ -f "$CERT_DIR/selfsigned.crt" ] && [ -f "$CERT_DIR/selfsigned.key" ]; then
+        CERT_MODE=selfsigned; CERT_PATH="$CERT_DIR/selfsigned.crt"; KEY_PATH="$CERT_DIR/selfsigned.key"
+        return 0
+    fi
+    return 1
 }
 
-# ---------- 安装/更新 ----------
+view_cert() {
+    title "当前证书"
+    if ! cert_resolve; then
+        callout info "尚无证书。"
+        return 1
+    fi
+    row "模式" "${CERT_MODE:-无}"
+    row "证书" "$CERT_PATH"
+    row "私钥" "$KEY_PATH"
+    if [ -f "$CERT_PATH" ] && have_cmd openssl; then
+        openssl x509 -in "$CERT_PATH" -noout -subject -dates 2>/dev/null | sed 's/^/  /'
+        blank
+    fi
+    _pin=$(cert_pin "$CERT_PATH")
+    [ -n "$_pin" ] && row "指纹" "$_pin"
+}
+
+# ---------- §14 安装 ----------
+sha256_of() {
+    if have_cmd sha256sum; then
+        sha256sum "$1" | awk '{print $1}'
+    elif have_cmd shasum; then
+        shasum -a 256 "$1" | awk '{print $1}'
+    elif have_cmd openssl; then
+        openssl dgst -sha256 "$1" | sed 's/.*= //'
+    else
+        return 1
+    fi
+}
+
+# download <url> <输出文件> [超时秒]
+download() {
+    _url=$1; _out=$2; _to=${3:-60}
+    rm -f "$_out"
+    mkdir -p "$STAGE_DIR"
+    _errf="$RUN_DIR/download.err"
+    [ -n "$RUN_DIR" ] || _errf="$STAGE_DIR/download.err.$$"
+    if have_cmd curl; then
+        curl -fL --connect-timeout 15 --max-time "$_to" -A "xray-manager/$VERSION" -o "$_out" "$_url" 2>"$_errf"
+        _rc=$?
+    elif have_cmd wget; then
+        wget -q -T "$_to" -O "$_out" "$_url" 2>"$_errf"
+        _rc=$?
+    else
+        callout danger "缺少 curl 或 wget。"
+        return 1
+    fi
+    if [ "$_rc" -ne 0 ]; then
+        callout warning "下载失败：$(tail -3 "$_errf" 2>/dev/null)"
+        rm -f "$_errf"
+        return 1
+    fi
+    rm -f "$_errf"
+}
+
+fetch_latest_tag() {
+    _tmp="$RUN_DIR/latest.json"
+    [ -n "$RUN_DIR" ] || _tmp="$STAGE_DIR/.latest.$$"
+    if ! download "$API_URL" "$_tmp" 30; then
+        rm -f "$_tmp"
+        return 1
+    fi
+    _tag=$(sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$_tmp" | head -1)
+    if [ -z "$_tag" ]; then
+        _msg=$(sed -n 's/.*"message"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$_tmp" | head -1)
+        [ -n "$_msg" ] && callout warning "GitHub API 返回：$_msg"
+        rm -f "$_tmp"
+        return 1
+    fi
+    rm -f "$_tmp"
+    printf '%s' "$_tag"
+}
+
 ensure_unzip() {
     have_cmd unzip && return 0
     if have_cmd busybox && busybox --list 2>/dev/null | grep -qx unzip; then
@@ -796,436 +1440,315 @@ ensure_unzip() {
     have_cmd unzip || { callout danger "unzip 仍不可用。"; return 1; }
 }
 
-install_binary() {
-    _tag="$1"
-    _suffix=$(detect_asset) || { callout danger "不支持的架构：$(uname -m)"; return 1; }
-    _asset="Xray-linux-$_suffix.zip"
+# 下载、校验、解压到 $TX_BIN_NEW（目标同目录，rename 原子）
+stage_binary() {
+    _tag=$1
+    [ -n "$ARCH" ] || { callout danger "不支持的架构：$(uname -m)"; return 1; }
+    _asset="Xray-linux-$ARCH.zip"
     _url="$DL_BASE/$_tag/$_asset"
-    mkdir -p "$STAGE_DIR"
-    chmod 700 "$CONF_DIR" "$STAGE_DIR" 2>/dev/null
 
     callout info "正在下载 $_tag ..."
-    download "$_url" "$STAGE_DIR/$_asset" 300 || return 1
-    download "$_url.dgst" "$STAGE_DIR/$_asset.dgst" 60 || {
+    download "$_url" "$RUN_DIR/$_asset" 300 || return 1
+    download "$_url.dgst" "$RUN_DIR/$_asset.dgst" 60 || {
         callout danger "校验文件获取失败，已中止。"
         return 1
     }
 
-    _want=$(sed -n 's/^SHA2-256=[[:space:]]*//p' "$STAGE_DIR/$_asset.dgst" | head -1 | tr -d ' \r\n')
+    _want=$(sed -n 's/^SHA2-256=[[:space:]]*//p' "$RUN_DIR/$_asset.dgst" | head -1 | tr -d ' \r\n')
     [ -n "$_want" ] || { callout danger "校验文件缺少 SHA2-256，已中止。"; return 1; }
-    _got=$(sha256_of "$STAGE_DIR/$_asset") || { callout danger "缺少 sha256 工具。"; return 1; }
+    _got=$(sha256_of "$RUN_DIR/$_asset") || { callout danger "缺少 sha256 工具。"; return 1; }
     if [ "$_got" != "$_want" ]; then
         callout danger "SHA-256 校验失败，已中止。"
-        callout warning "期望: $_want / 实际: $_got"
         return 1
     fi
     callout tip "SHA-256 校验通过。"
 
     ensure_unzip || return 1
-    _xdir="$STAGE_DIR/extract.$$"
+    _xdir="$RUN_DIR/extract"
     rm -rf "$_xdir"; mkdir -p "$_xdir"
-    if ! unzip -q -o "$STAGE_DIR/$_asset" -d "$_xdir" 2>/dev/null || [ ! -f "$_xdir/xray" ]; then
+    if ! unzip -q -o "$RUN_DIR/$_asset" xray -d "$_xdir" 2>/dev/null || [ ! -f "$_xdir/xray" ]; then
         callout danger "解压失败或缺少 xray。"
-        rm -rf "$_xdir"
         return 1
     fi
     chmod 755 "$_xdir/xray"
     if ! "$_xdir/xray" version >/dev/null 2>&1; then
         callout danger "xray 无法运行（架构不匹配？）。"
-        rm -rf "$_xdir"
         return 1
     fi
-
-    [ -f "$XRAY_BIN" ] && cp -f "$XRAY_BIN" "$STAGE_DIR/xray.old.$$" 2>/dev/null
     mkdir -p "$(dirname "$XRAY_BIN")"
-    cp -f "$_xdir/xray" "$STAGE_DIR/xray.new.$$"
-    chmod 755 "$STAGE_DIR/xray.new.$$"
-    mv -f "$STAGE_DIR/xray.new.$$" "$XRAY_BIN"
-
-    rm -rf "$_xdir"
-    rm -f "$STAGE_DIR/$_asset" "$STAGE_DIR/$_asset.dgst"
+    TX_BIN_NEW="$XRAY_BIN.new.$$"
+    cp -f "$_xdir/xray" "$TX_BIN_NEW" || return 1
+    chmod 755 "$TX_BIN_NEW"
+    return 0
 }
 
-state_write() {
-    mkdir -p "$CONF_DIR" "$STAGE_DIR"
-    _tmp="$STAGE_DIR/state.$$"
-    {
-        printf 'XRAY_VERSION=%s\n' "${XRAY_VERSION_DISPLAY:-$(meta_get XRAY_VERSION "$STATE_FILE")}"
-        printf 'ASSET=%s\n' "$(detect_asset 2>/dev/null)"
-        printf 'INIT_SYS=%s\n' "$(_init)"
-        printf 'CERT_MODE=%s\n' "${CERT_MODE:-$(meta_get CERT_MODE "$STATE_FILE")}"
-        printf 'CERT_PATH=%s\n' "${CERT_PATH:-$(meta_get CERT_PATH "$STATE_FILE")}"
-        printf 'KEY_PATH=%s\n' "${KEY_PATH:-$(meta_get KEY_PATH "$STATE_FILE")}"
-    } > "$_tmp"
-    mv -f "$_tmp" "$STATE_FILE"
-    chmod 600 "$STATE_FILE"
-}
-
-install_state_load() {
-    [ -f "$STATE_FILE" ] || return 1
-    INIT_SYS=$(meta_get INIT_SYS "$STATE_FILE")
-    XRAY_VERSION_DISPLAY=$(meta_get XRAY_VERSION "$STATE_FILE")
-    # 恢复证书记录，否则重建入站时“使用已配置的证书”会找不到
-    CERT_MODE=$(meta_get CERT_MODE "$STATE_FILE")
-    CERT_PATH=$(meta_get CERT_PATH "$STATE_FILE")
-    KEY_PATH=$(meta_get KEY_PATH "$STATE_FILE")
-    # state.env 无记录时，自动识别证书目录中的常见文件（含外部工具部署的证书）
-    if [ -z "$CERT_PATH" ]; then
-        for _p in fullchain.pem cert.pem; do
-            if [ -f "$CERT_DIR/$_p" ] && [ -f "$CERT_DIR/key.pem" ]; then
-                CERT_MODE="external"; CERT_PATH="$CERT_DIR/$_p"; KEY_PATH="$CERT_DIR/key.pem"
-                break
-            fi
-        done
-    fi
-    if [ -z "$CERT_PATH" ] && [ -f "$CERT_DIR/selfsigned.crt" ]; then
-        CERT_MODE="selfsigned"; CERT_PATH="$CERT_DIR/selfsigned.crt"; KEY_PATH="$CERT_DIR/selfsigned.key"
-    fi
-}
-
-# 二进制回滚
-rollback_bin() {
-    [ -f "$1" ] || return 0
-    cp -f "$1" "$XRAY_BIN"
-    rm -f "$1"
-}
-
-install_or_update_xray() {
-    _mode="$1"
-    mkdir -p "$CONF_DIR" "$STAGE_DIR"
-    title "安装 Xray-core"
-    if ! have_cmd curl && ! have_cmd wget; then
-        callout danger "缺少 curl 与 wget。"
-        return 1
-    fi
-    ensure_unzip || return 1
-
-    callout info "正在查询最新版本..."
+release_resolve() {
     _tag=$(fetch_latest_tag)
     if [ -z "$_tag" ]; then
         callout warning "无法获取最新版本（网络或限流）。"
         ask "请输入版本号（如 v26.11.9）" "" || return 1
         [ -z "$REPLY" ] && return 1
-        _tag="$REPLY"
+        _tag=$REPLY
     fi
     _tag=$(printf '%s' "$_tag" | tr -d '[:space:]')
     case "$_tag" in v*) ;; *) _tag="v$_tag" ;; esac
-    XRAY_VERSION_DISPLAY="$_tag"
-
-    if [ "$_mode" = "update" ] && [ -f "$XRAY_BIN" ]; then
-        _cur=$("$XRAY_BIN" version 2>/dev/null | head -1 | sed 's/^Xray \([^ ]*\).*/\1/')
-        if [ "$_cur" = "${_tag#v}" ]; then
-            callout tip "已是最新版本（$_cur）。"
-            confirm "是否强制重新安装？" n || return 0
-        fi
-    fi
-
-    confirm "确认下载并安装 Xray $_tag ？" y || return 1
-    _svc_was_active=0
-    svc_is_active && _svc_was_active=1
-
-    if ! install_binary "$_tag"; then
-        rollback_bin "$STAGE_DIR/xray.old.$$"
-        return 1
-    fi
-    _old_bin="$STAGE_DIR/xray.rollback.$$"
-    [ -f "$STAGE_DIR/xray.old.$$" ] && mv -f "$STAGE_DIR/xray.old.$$" "$_old_bin"
-
-    state_write
-    if ! svc_install; then
-        rollback_bin "$_old_bin"
-        return 1
-    fi
-    svc_enable
-
-    if [ -f "$CONF_FILE" ]; then
-        if ! "$XRAY_BIN" run -test -c "$CONF_FILE" >/dev/null 2>&1; then
-            callout danger "配置与新版本不兼容，已回滚。"
-            rollback_bin "$_old_bin"
-            return 1
-        fi
-    else
-        apply_empty_config
-    fi
-
-    if [ "$_svc_was_active" = "1" ]; then
-        svc_restart >/dev/null 2>&1
-        sleep 3
-        if ! svc_is_active; then
-            callout danger "新版本启动失败，已回滚。"
-            rollback_bin "$_old_bin"
-            svc_restart >/dev/null 2>&1
-            return 1
-        fi
-        callout tip "已在新版本上重启。"
-    fi
-    rm -f "$_old_bin"
-
-    callout tip "安装完成：$("$XRAY_BIN" version 2>/dev/null | head -1)"
-    [ "$_mode" = "install" ] && [ -z "$(meta_get TAG)" ] && \
-        callout info "没有入站，服务不会自动启动。"
-    return 0
+    printf '%s' "$_tag"
 }
 
-uninstall_all() {
-    title "卸载"
-    callout danger "将停止服务并删除二进制与服务定义。"
-    confirm "确认继续卸载？" n || return 1
-    _keep=0
-    confirm "是否保留配置与证书（$CONF_DIR）？" n && _keep=1
-
-    svc_uninstall
-    rm -f "$XRAY_BIN"
-    if [ "$_keep" = "1" ]; then
-        callout tip "已保留：$CONF_DIR"
-        confirm "是否删除日志目录（$LOG_DIR）？" n && rm -rf "$LOG_DIR"
-    else
-        rm -rf "$CONF_DIR"
-        callout tip "已删除：$CONF_DIR"
-    fi
-    callout tip "卸载完成。"
-}
-
-# ---------- 入站创建 ----------
-reset_meta_vars() {
-    for _k in $META_KEYS; do eval "$_k=''"; done
-    LISTEN="::"; HY_UDP_IDLE="60"; HY_MASQ="404"
-    ALPN_H3="0"; XHTTP_PATH="/"; XHTTP_MODE="auto"
-    SS_NETWORK="tcp,udp"; ENC_MODE=""
-}
-
+# ---------- §15 向导 ----------
 ask_port() {
-    _proto="$1"
+    _sock=$(proto_socket "$PROTO")
     while :; do
-        ask "端口（$_proto）" "$2" || return 1
-        if ! port_valid "$REPLY"; then
-            callout warning "端口无效（1-65535）。"
-            continue
-        fi
-        if port_in_use "$REPLY" "$_proto"; then
+        ask "端口（$_sock）" "$PORT" || return 1
+        port_valid "$REPLY" || { callout warning "端口无效（1-65535）。"; continue; }
+        if port_in_use "$REPLY" "$_sock"; then
             # 当前入站自身占用该端口时允许沿用（替换场景）
-            if meta_exists && [ "$(meta_get PORT)" = "$REPLY" ] && svc_is_active; then
-                PORT="$REPLY"
+            if [ "$SELF_ACTIVE" = 1 ] && [ "$SELF_PORT" = "$REPLY" ]; then
+                PORT=$REPLY
                 return 0
             fi
-            callout danger "端口 $REPLY/$_proto 已被占用。"
+            callout danger "端口 $REPLY/$_sock 已被占用。"
             continue
         fi
-        PORT="$REPLY"
+        PORT=$REPLY
         return 0
     done
 }
 
 ask_listen() {
     msg "  监听地址："
-    msg "  1) 全部（IPv4 + IPv6）"
-    msg "  2) 仅 IPv4（0.0.0.0）"
-    msg "  3) 仅 IPv6（::）"
-    msg "  0) 返回"
+    msg "    1) 全部（IPv4 + IPv6）"
+    msg "    2) 仅 IPv4（0.0.0.0）"
+    msg "    0) 返回"
     ask "请选择" "1" || return 1
     case "$REPLY" in
         0) return 1 ;;
         2) LISTEN="0.0.0.0" ;;
-        1|3) LISTEN="::" ;;
+        1) LISTEN="::" ;;
         *) callout warning "无效选择，已用全部。"; LISTEN="::" ;;
     esac
 }
 
-
 ask_remark() {
     while :; do
         ask "备注" "$1" || return 1
-        has_ctrl "$REPLY" || { REMARK="$REPLY"; return 0; }
+        has_ctrl "$REPLY" || { REMARK=$REPLY; return 0; }
         callout warning "备注不能包含控制字符。"
     done
 }
 
-ask_domain_or_sni() {
+ask_domain() {
     while :; do
         ask "$1" "$2" || return 1
         _v=$(trim "$REPLY")
-        case "$_v" in
-            ''|*[[:space:]]*) callout warning "不能为空或含空格。" ;;
-            *) SNI="$_v"; DOMAIN="$_v"; return 0 ;;
-        esac
+        if host_valid "$_v"; then
+            SNI=$_v; DOMAIN=$_v
+            return 0
+        fi
+        callout warning "域名无效。"
     done
 }
 
-choose_cert_for_inbound() {
-    _hint="${1:-}"
-    msg "  证书来源："
-    msg "  1) 使用已配置的证书"
-    msg "  2) 生成自签名证书"
-    msg "  3) 使用自定义证书"
-    ask "请选择" "1" || return 1
-    case "$REPLY" in
-        1)
-            # 重新加载，包含对 certs/ 目录的自动识别
-            CERT_PATH=""; KEY_PATH=""; CERT_MODE=""
-            install_state_load
-            [ -n "$CERT_PATH" ] && [ -f "$CERT_PATH" ] && [ -f "$KEY_PATH" ] && return 0
-            callout warning "没有可用的现有证书。"
-            choose_cert_for_inbound "$_hint"
-            return
-            ;;
-        2)
-            ask "证书域名" "${_hint:-cloudflare.com}" || return 1
-            cert_selfsigned "$(trim "$REPLY")" || return 1
-            ;;
-        3)
-            cert_custom || return 1
-            ;;
-        *) callout warning "无效选择。"; return 1 ;;
-    esac
-    state_write
+step_proto() {
+    pick_lines 1 proto_ids || return 1
+    _chosen=$REPLY
+    form_reset
+    PROTO=$_chosen
+    form_defaults
+    return 0
 }
 
-create_ss() {
-    title "新建 Shadowsocks"
-    msg "  加密方式："
-    msg "  1) 2022-blake3-aes-128-gcm（推荐）"
-    msg "  2) 2022-blake3-aes-256-gcm"
-    msg "  3) 2022-blake3-chacha20-poly1305"
-    ask "请选择" "1" || return 1
-    case "$REPLY" in
-        1) SS_METHOD="2022-blake3-aes-128-gcm" ;;
-        2) SS_METHOD="2022-blake3-aes-256-gcm" ;;
-        3) SS_METHOD="2022-blake3-chacha20-poly1305" ;;
-        *) callout warning "无效选择。"; return 1 ;;
-    esac
-    ask_port tcp 8388 || return 1
-    ask_listen || return 1
+step_ss_method() {
+    [ "$PROTO" = ss ] || return 0
+    pick_from 1 \
+        '2022-blake3-aes-128-gcm|2022-blake3-aes-128-gcm（推荐）' \
+        '2022-blake3-aes-256-gcm|2022-blake3-aes-256-gcm' \
+        '2022-blake3-chacha20-poly1305|2022-blake3-chacha20-poly1305' || return 1
+    SS_METHOD=$REPLY
     SS_PASS=$(new_ss_key_for "$SS_METHOD")
-    PROTO="ss"; TAG="ss-$PORT"
-    ask_remark "SS-$PORT" || return 1
-    callout warning "Shadowsocks 无前向保密，上游已弃用，建议优先 VLESS。"
-    apply_meta
+    [ -n "$SS_PASS" ] || { callout danger "生成 Shadowsocks 密码失败。"; return 1; }
+    return 0
 }
 
-create_vless() {
-    title "新建 VLESS"
-    msg "  传输方式："
-    msg "  1) RAW（TCP）"
-    msg "  2) XHTTP"
-    ask "请选择" "1" || return 1
-    case "$REPLY" in
-        1) TRANSPORT="raw" ;;
-        2) TRANSPORT="xhttp" ;;
-        *) callout warning "无效选择。"; return 1 ;;
-    esac
-    msg "  安全 / 加密："
-    msg "  1) REALITY（无需域名，推荐）"
-    msg "  2) TLS（证书）"
-    msg "  3) VLESS Encryption（ENC）"
-    ask "请选择" "1" || return 1
-    case "$REPLY" in
-        1) SEC="reality" ;;
-        2) SEC="tls" ;;
-        3) SEC="none"; ENC_MODE="x25519" ;;
-        *) callout warning "无效选择。"; return 1 ;;
-    esac
+step_transport() {
+    [ "$PROTO" = vless ] || return 0
+    pick_lines 1 transport_choices || return 1
+    TRANSPORT=$REPLY
+    return 0
+}
 
+step_sec() {
+    [ "$PROTO" = vless ] || return 0
+    pick_lines 1 sec_choices || return 1
+    SEC=$REPLY
+    if [ "$SEC" = enc ]; then
+        SEC=none
+        ENC_MODE=x25519
+    fi
+    return 0
+}
+
+step_vless_secret() {
+    [ "$PROTO" = vless ] || return 0
     UUID=$(gen_uuid)
     [ -n "$UUID" ] || { callout danger "生成 UUID 失败。"; return 1; }
-
     case "$SEC" in
         reality)
             ask "REALITY 目标（host:port）" "www.cloudflare.com:443" || return 1
             REALITY_TARGET=$(trim "$REPLY")
-            case "$REALITY_TARGET" in
-                *:*) ;;
-                *) callout warning "格式应为 host:port，已用默认值。"; REALITY_TARGET="www.cloudflare.com:443" ;;
-            esac
+            _tgt_host=${REALITY_TARGET%:*}
+            _tgt_port=${REALITY_TARGET##*:}
+            if ! host_valid "$_tgt_host" || ! port_valid "$_tgt_port"; then
+                callout warning "格式应为 host:port，已用默认值。"
+                REALITY_TARGET="www.cloudflare.com:443"
+            fi
             ask "SNI" "${REALITY_TARGET%:*}" || return 1
             SNI=$(trim "$REPLY")
-            [ -z "$SNI" ] && SNI="${REALITY_TARGET%:*}"
+            host_valid "$SNI" || SNI="${REALITY_TARGET%:*}"
             _keys=$(gen_x25519) || { callout danger "生成 X25519 密钥失败。"; return 1; }
-            REALITY_PRIV="${_keys% *}"
-            REALITY_PUB="${_keys#* }"
+            REALITY_PRIV=${_keys% *}
+            REALITY_PUB=${_keys#* }
             REALITY_SID=$(hex_shortid)
             # XTLS Vision 仅适用于 RAW
-            [ "$TRANSPORT" = "raw" ] && FLOW="xtls-rprx-vision"
+            [ "$TRANSPORT" = raw ] && FLOW="xtls-rprx-vision"
             ;;
         tls)
-            ask_domain_or_sni "TLS 域名（SNI）" "" || return 1
-            choose_cert_for_inbound "$SNI" || return 1
+            ask_domain "TLS 域名（SNI）" "" || return 1
             ;;
         none)
             callout info "正在生成 VLESS Encryption 密钥..."
             _enc=$(gen_vlessenc) || { callout danger "生成 VLESS Encryption 密钥失败。"; return 1; }
-            ENC_DEC="${_enc% *}"
-            ENC_ENC="${_enc#* }"
+            ENC_DEC=${_enc% *}
+            ENC_ENC=${_enc#* }
             ;;
     esac
-
-    _def_port=443
-    [ "$TRANSPORT" = "xhttp" ] && [ "$SEC" = "tls" ] && _def_port=2053
-    ask_port tcp "$_def_port" || return 1
-    if [ "$TRANSPORT" = "xhttp" ]; then
-        ask "XHTTP 路径" "/$(rand_xhex 6)" || return 1
-        XHTTP_PATH=$(trim "$REPLY")
-        case "$XHTTP_PATH" in /*) ;; *) XHTTP_PATH="/$XHTTP_PATH" ;; esac
-        ask "XHTTP Host（留空不校验）" "${SNI:-}" || return 1
-        XHTTP_HOST=$(trim "$REPLY")
-        msg "  XHTTP 模式："
-        msg "  1) auto   2) packet-up   3) stream-up   4) stream-one"
-        ask "请选择" "1" || return 1
-        case "$REPLY" in
-            2) XHTTP_MODE="packet-up" ;;
-            3) XHTTP_MODE="stream-up" ;;
-            4) XHTTP_MODE="stream-one" ;;
-            *) XHTTP_MODE="auto" ;;
-        esac
-        if [ "$SEC" = "tls" ] && confirm "启用 HTTP/3（QUIC，UDP）？" n; then
-            ALPN_H3="1"
-            callout warning "HTTP/3 监听 UDP $PORT，请放行防火墙。"
-        fi
-    fi
-    ask_listen || return 1
-    PROTO="vless"
-    case "$SEC" in
-        reality) TAG="vless-reality-$PORT" ;;
-        tls)     TAG="vless-tls-$PORT" ;;
-        *)       [ -n "$ENC_MODE" ] && TAG="vless-enc-$PORT" || TAG="vless-$PORT" ;;
-    esac
-    ask_remark "$TAG" || return 1
-    apply_meta
+    return 0
 }
 
-create_hysteria() {
-    title "新建 Hysteria v2"
-    callout important "Hysteria v2 固定使用 TLS + HTTP/3（UDP）。"
-    ask_port udp 8443 || return 1
-    ask_listen || return 1
-    ask_domain_or_sni "TLS 域名（SNI）" "" || return 1
-    choose_cert_for_inbound "$SNI" || return 1
-    HY_AUTH=$(rand_token 18)
-    PROTO="hysteria"; SEC="tls"; TAG="hysteria-$PORT"
-    ask_remark "$TAG" || return 1
-    apply_meta
-}
-
-create_inbound_menu() {
+# 证书选择：while 重试，替代原递归
+step_cert() {
+    cert_needed || return 0
     while :; do
-        title "新建入站"
-        msg "  1) Shadowsocks（SS2022）"
-        msg "  2) VLESS（RAW / XHTTP + REALITY / TLS / ENC）"
-        msg "  3) Hysteria v2（TLS + HTTP/3）"
-        msg "  0) 返回"
-        ask "请选择" "0" || return 1
+        _cert_now=""
+        CERT_PATH=""; KEY_PATH=""; CERT_MODE=""
+        cert_resolve && [ -n "$CERT_PATH" ] && {
+            _cert_now="1|使用已配置证书（$CERT_MODE）"
+        }
+        msg "  证书来源："
+        if [ -n "$_cert_now" ]; then
+            set -- "existing|使用已配置证书（$CERT_MODE）" \
+                   "selfsigned|生成自签名证书" \
+                   "custom|使用自定义证书"
+        else
+            set -- "selfsigned|生成自签名证书" \
+                   "custom|使用自定义证书"
+        fi
+        pick_from 1 "$@" || return 1
         case "$REPLY" in
-            0) return 1 ;;
-            1) reset_meta_vars; create_ss; return $? ;;
-            2) reset_meta_vars; create_vless; return $? ;;
-            3) reset_meta_vars; create_hysteria; return $? ;;
-            *) callout warning "无效选择。" ;;
+            existing)
+                cert_resolve && return 0
+                callout warning "没有可用的现有证书。"
+                ;;
+            selfsigned)
+                ask "证书域名" "${SNI:-cloudflare.com}" || return 1
+                cert_selfsigned "$(trim "$REPLY")" && return 0
+                ;;
+            custom)
+                cert_custom && return 0
+                ;;
         esac
+        callout warning "证书不可用，请重新选择。"
     done
 }
 
-# ---------- 入站管理 ----------
-show_inbound() {
-    if ! meta_exists; then
+step_port() {
+    PORT=$(form_default_port)
+    ask_port || return 1
+    return 0
+}
+
+step_xhttp() {
+    [ "$TRANSPORT" = xhttp ] || return 0
+    ask "XHTTP 路径" "/$(rand_xhex 6)" || return 1
+    XHTTP_PATH=$(trim "$REPLY")
+    case "$XHTTP_PATH" in /*) ;; *) XHTTP_PATH="/$XHTTP_PATH" ;; esac
+    ask "XHTTP Host（留空不校验）" "${SNI:-}" || return 1
+    XHTTP_HOST=$(trim "$REPLY")
+    msg "  XHTTP 模式："
+    pick_from 1 'auto|auto' 'packet-up|packet-up' 'stream-up|stream-up' 'stream-one|stream-one' || return 1
+    XHTTP_MODE=$REPLY
+    if [ "$SEC" = tls ] && confirm "启用 HTTP/3（QUIC，UDP）？" n; then
+        ALPN_H3=1
+        callout warning "HTTP/3 监听 UDP $PORT，请放行防火墙。"
+    fi
+    return 0
+}
+
+step_listen() { ask_listen; }
+
+step_remark() {
+    TAG=$(proto_default_tag)
+    ask_remark "$TAG" || return 1
+}
+
+step_hysteria_domain() {
+    [ "$PROTO" = hysteria ] || return 0
+    ALPN_H3=1
+    ask_domain "TLS 域名（SNI）" "" || return 1
+    return 0
+}
+
+step_hysteria_auth() {
+    [ "$PROTO" = hysteria ] || return 0
+    HY_AUTH=$(rand_token 18)
+    return 0
+}
+
+form_summary() {
+    title "配置确认"
+    row "协议" "$(proto_label "$PROTO")"
+    [ "$PROTO" != ss ] && row "传输" "$TRANSPORT"
+    [ "$PROTO" != ss ] && row "安全" "$SEC"
+    row "监听" "$(ip_authority "$LISTEN"):$PORT"
+    case "$PROTO" in
+        ss)    row "加密" "$SS_METHOD" ;;
+        vless) [ -n "$ENC_DEC" ] && row "ENC" "${ENC_MODE:-x25519}" ;;
+    esac
+    cert_needed && row "证书" "${CERT_MODE:-无}"
+    row "备注" "$REMARK"
+    return 0
+}
+
+wizard_run() {
+    for _w_step in "$@"; do
+        "$_w_step" || return 1
+    done
+    form_summary || return 1
+    confirm "确认应用以上配置？" y || return 1
+    apply_change create
+}
+
+menu_inbound_create() {
+    title "新建入站"
+    step_proto || return 0
+    SELF_PORT=""
+    SELF_ACTIVE=0
+    if meta_has; then
+        SELF_PORT=$(kv_get "$META_FILE" PORT)
+        svc_is_active && SELF_ACTIVE=1
+    fi
+    case "$PROTO" in
+        ss)       wizard_run step_ss_method step_listen step_port step_remark ;;
+        vless)    wizard_run step_transport step_sec step_vless_secret step_cert \
+                               step_port step_xhttp step_listen step_remark ;;
+        hysteria) wizard_run step_hysteria_domain step_cert \
+                               step_listen step_port step_hysteria_auth step_remark ;;
+    esac
+}
+
+# ---------- §16 视图 ----------
+view_inbound() {
+    if ! meta_has; then
         callout info "当前没有入站。"
         return 1
     fi
@@ -1234,132 +1757,130 @@ show_inbound() {
     row "协议" "$PROTO"
     row "标签" "$TAG"
     row "监听" "$(ip_authority "$LISTEN"):$PORT"
-    case "$PROTO" in
-        ss)
-            row "加密" "$SS_METHOD"
-            row "密码" "$SS_PASS"
-            ;;
-        vless)
-            row "传输" "$TRANSPORT"
-            row "安全" "$SEC"
-            row "UUID" "$UUID"
-            [ -n "$FLOW" ] && row "流控" "$FLOW"
-            if [ "$SEC" = "reality" ]; then
-                row "目标" "$REALITY_TARGET"
-                row "SNI" "$SNI"
-                row "公钥" "$REALITY_PUB"
-                row "ShortId" "$REALITY_SID"
-            fi
-            if [ -n "$ENC_DEC" ]; then
-                row "ENC 模式" "${ENC_MODE:-x25519}"
-                row "ENC 加密串" "$ENC_ENC"
-            fi
-            [ -n "$CERT_PATH" ] && [ "$SEC" = "tls" ] && row "证书" "$CERT_PATH"
-            if [ "$TRANSPORT" = "xhttp" ]; then
-                row "路径" "$XHTTP_PATH"
-                [ -n "$XHTTP_HOST" ] && row "Host" "$XHTTP_HOST"
-                row "模式" "$XHTTP_MODE"
-                [ "$ALPN_H3" = "1" ] && row "HTTP/3" "已启用（UDP）"
-            fi
-            ;;
-        hysteria)
-            row "认证码" "$HY_AUTH"
-            row "证书" "$CERT_PATH"
-            row "SNI" "$SNI"
-            ;;
-    esac
+    proto_view_body
     hr
     row "备注" "$REMARK"
     print_links
 }
 
-delete_inbound() {
-    if ! meta_exists; then
-        callout info "当前没有入站。"
-        return 1
-    fi
-    meta_load
-    callout warning "即将删除：$TAG（$PROTO $(ip_authority "$LISTEN"):$PORT）"
-    confirm "确认删除？" n || return 1
-    rm -f "$META_FILE"
-    apply_empty_config
-    svc_is_active && svc_restart >/dev/null 2>&1
-    callout tip "入站已删除。"
+# ---------- §17 菜单 ----------
+menu_install() {
+    while :; do
+        title "安装 / 更新"
+        if [ -x "$XRAY_BIN" ]; then
+            row "当前版本" "$(xray_version)"
+        else
+            row "当前版本" "未安装"
+        fi
+        menu "返回" 0 "安装 / 重装 Xray-core" "更新 Xray-core" || return 0
+        case "$REPLY" in
+            1) do_install install; pause ;;
+            2) do_install update; pause ;;
+        esac
+    done
 }
 
-# ---------- 菜单 ----------
-cert_menu() {
+menu_inbound() {
+    while :; do
+        title "入站管理"
+        if meta_has; then
+            row "当前" "$(kv_get "$META_FILE" TAG)（$(meta_inbound_id)）"
+        else
+            row "当前" "无入站"
+        fi
+        menu "返回" 0 "新建入站（替换现有）" "查看入站与分享链接" "删除入站" || return 0
+        case "$REPLY" in
+            1)
+                if ! [ -x "$XRAY_BIN" ]; then
+                    callout warning "尚未安装 Xray-core。"
+                    pause; continue
+                fi
+                if meta_has && ! confirm "单入站模式：新建将替换现有入站（$(kv_get "$META_FILE" TAG)），继续？" n; then
+                    continue
+                fi
+                if menu_inbound_create && meta_has; then
+                    if ! svc_is_active; then
+                        callout info "入站已创建，服务尚未启动。"
+                        if confirm "启动服务？" y; then
+                            svc_ensure
+                            svc_start
+                            if svc_wait_stable 5; then
+                                callout tip "服务已启动。"
+                            else
+                                callout danger "服务启动失败，请查看日志。"
+                            fi
+                        fi
+                    fi
+                    view_inbound
+                fi
+                pause
+                ;;
+            2) view_inbound; pause ;;
+            3) delete_inbound; pause ;;
+        esac
+    done
+}
+
+menu_cert() {
     while :; do
         title "证书管理"
-        msg "  1) 生成自签名证书"
-        msg "  2) 使用自定义证书"
-        msg "  3) 查看当前证书"
-        msg "  0) 返回"
-        ask "请选择" "0" || return 0
+        menu "返回" 0 "生成自签名证书" "使用自定义证书" "查看当前证书" || return 0
         case "$REPLY" in
-            0) return 0 ;;
             1)
                 ask "证书域名（可填 IP）" "cloudflare.com" || { pause; continue; }
-                cert_selfsigned "$(trim "$REPLY")" && state_write
+                _dv=$(trim "$REPLY")
+                if cert_selfsigned "$_dv"; then
+                    apply_change cert || true
+                fi
                 ;;
-            2) cert_custom && state_write ;;
-            3) cert_show ;;
-            *) callout warning "无效选择。" ;;
+            2)
+                if cert_custom; then
+                    apply_change cert || true
+                fi
+                ;;
+            3) view_cert ;;
         esac
         pause
     done
 }
 
-cert_show() {
-    [ -f "$STATE_FILE" ] || { callout info "尚无证书。"; return 1; }
-    _cert=$(meta_get CERT_PATH "$STATE_FILE")
-    _key=$(meta_get KEY_PATH "$STATE_FILE")
-    title "当前证书"
-    row "模式" "$(meta_get CERT_MODE "$STATE_FILE" | sed 's/^$/无/')"
-    [ -n "$_cert" ] && row "证书" "$_cert"
-    [ -n "$_key" ] && row "私钥" "$_key"
-    if [ -n "$_cert" ] && [ -f "$_cert" ] && have_cmd openssl; then
-        openssl x509 -in "$_cert" -noout -subject -dates 2>/dev/null | sed 's/^/  /'
-        blank
-    fi
-    _pin=$(cert_pin "$_cert")
-    [ -n "$_pin" ] && row "指纹" "$_pin"
-}
-
-service_menu() {
+menu_service() {
     while :; do
         title "服务控制"
-        msg "  1) 启动"
-        msg "  2) 停止"
-        msg "  3) 重启"
-        msg "  4) 状态"
-        msg "  5) 日志"
-        msg "  0) 返回"
-        ask "请选择" "0" || return 0
+        _st="未运行"; svc_is_active && _st="运行中"
+        row "状态" "$_st"
+        menu "返回" 0 "启动" "停止" "重启" "状态" "日志" || return 0
         case "$REPLY" in
-            0) return 0 ;;
-            1) svc_start; pause ;;
+            1) svc_ensure; svc_start; pause ;;
             2) svc_stop; pause ;;
-            3) svc_restart; pause ;;
+            3) svc_ensure; svc_restart; pause ;;
             4) svc_status_text; pause ;;
             5) svc_logs; pause ;;
-            *) callout warning "无效选择。" ;;
         esac
     done
 }
 
-status_line() {
-    if [ -x "$XRAY_BIN" ]; then
-        _v=$("$XRAY_BIN" version 2>/dev/null | head -1 | sed 's/^Xray \([^ ]*\).*/\1/')
-        _st="未运行"; svc_is_active && _st="运行中"
-        _inb="无"
-        if meta_exists; then
-            _inb="$(meta_get PROTO):$(meta_get PORT)"
-        fi
-        printf '%s  核心 %s   服务 %s   入站 %s%s\n' "$C_DIM" "${_v:-未知}" "$_st" "$_inb" "$C_RESET"
-    else
-        printf '%s  未安装 Xray-core%s\n' "$C_DIM" "$C_RESET"
+menu_uninstall() {
+    title "卸载"
+    [ -x "$XRAY_BIN" ] || { callout warning "尚未安装 Xray-core。"; return 0; }
+    if ! confirm "确定要卸载 Xray-core 吗？" n; then
+        return 0
     fi
+    callout danger "将停止服务并删除二进制与服务定义。"
+    _keep=0
+    confirm "是否保留配置与证书（$CONF_DIR）？" y && _keep=1
+    apply_change uninstall || return 0
+    svc_uninstall
+    rm -f "$XRAY_BIN"
+    if [ "$_keep" = 1 ]; then
+        callout tip "已保留：$CONF_DIR"
+        confirm "是否删除日志目录（$LOG_DIR）？" n && rm -rf "$LOG_DIR"
+    else
+        rm -rf "$CONF_DIR"
+        callout tip "已删除：$CONF_DIR"
+    fi
+    XRAY_VER=""
+    callout tip "卸载完成。"
 }
 
 main_menu() {
@@ -1367,67 +1888,85 @@ main_menu() {
         title "Xray-core 管理脚本 v$VERSION"
         status_line
         hr
-        msg "  1) 安装 / 重装 Xray-core"
-        msg "  2) 更新 Xray-core"
-        msg "  3) 新建入站"
-        msg "  4) 查看入站与分享链接"
-        msg "  5) 删除入站"
-        msg "  6) 证书管理"
-        msg "  7) 服务控制"
-        msg "  8) 卸载"
-        msg "  0) 退出"
-        ask "请选择" "0" || exit 0
+        menu "退出" 0 "安装 / 更新 Xray-core" "入站管理" "证书管理" "服务控制" "卸载" || exit 0
         case "$REPLY" in
-            0) exit 0 ;;
-            1|2|3|5|6|8)
-                if ! is_root; then callout danger "需要 root 权限。"; continue; fi
-                ;;
-        esac
-        case "$REPLY" in
-            0) exit 0 ;;
-            1) install_or_update_xray install; pause ;;
-            2)
-                if [ ! -x "$XRAY_BIN" ]; then callout warning "尚未安装 Xray-core。"; pause; continue; fi
-                install_or_update_xray update; pause
-                ;;
-            3)
-                if [ ! -x "$XRAY_BIN" ]; then
-                    callout warning "尚未安装 Xray-core。"
-                    pause; continue
-                fi
-                if meta_exists && ! confirm "单入站模式：新建将替换现有入站（$(meta_get TAG)），继续？" n; then
-                    pause; continue
-                fi
-                if create_inbound_menu; then
-                    if ! svc_is_active; then
-                        callout info "入站已创建，服务尚未启动。"
-                        if confirm "启动服务？" y; then
-                            svc_start
-                            sleep 1
-                            if svc_is_active; then
-                                callout tip "服务已启动。"
-                            else
-                                callout danger "服务启动失败，请查看日志。"
-                            fi
-                        fi
-                    fi
-                    show_inbound
-                fi
-                pause
-                ;;
-            4) show_inbound; pause ;;
-            5) delete_inbound; pause ;;
-            6) cert_menu ;;
-            7) service_menu ;;
-            8)
-                if confirm "确定要卸载 Xray-core 吗？" n; then
-                    uninstall_all
-                    pause
-                fi
-                ;;
-            *) callout warning "无效选择。" ;;
+            1) menu_install ;;
+            2) menu_inbound ;;
+            3) menu_cert ;;
+            4) menu_service ;;
+            5) menu_uninstall; pause ;;
         esac
     done
+}
+
+status_line() {
+    if [ -x "$XRAY_BIN" ]; then
+        _st="未运行"; svc_is_active && _st="运行中"
+        _inb=$(meta_inbound_id) || _inb="无"
+        printf '%s  核心 %s   服务 %s   入站 %s%s\n' "$C_DIM" "$(xray_version)" "$_st" "$_inb" "$C_RESET"
+    else
+        printf '%s  未安装 Xray-core%s\n' "$C_DIM" "$C_RESET"
+    fi
+}
+
+xray_version() {
+    if [ -z "$XRAY_VER" ] && [ -x "$XRAY_BIN" ]; then
+        XRAY_VER=$("$XRAY_BIN" version 2>/dev/null | head -1 | sed 's/^Xray \([^ ]*\).*/\1/')
+        [ -n "$XRAY_VER" ] || XRAY_VER="未知"
+    fi
+    printf '%s' "${XRAY_VER:-未知}"
+}
+
+delete_inbound() {
+    if ! meta_has; then
+        callout info "当前没有入站。"
+        return 1
+    fi
+    callout warning "即将删除：$(kv_get "$META_FILE" TAG)"
+    confirm "确认删除？" n || return 1
+    apply_change delete || return 1
+    callout tip "入站已删除。"
+}
+
+# 安装 / 更新
+do_install() {
+    _mode=$1
+    title "安装 Xray-core"
+    if ! have_cmd curl && ! have_cmd wget; then
+        callout danger "缺少 curl 与 wget。"
+        return 1
+    fi
+    callout info "正在查询最新版本..."
+    _tag=$(release_resolve) || return 1
+    XRAY_VERSION_DISPLAY=$_tag
+
+    if [ "$_mode" = update ] && [ -x "$XRAY_BIN" ]; then
+        _cur=$(xray_version)
+        if [ "$_cur" = "${_tag#v}" ]; then
+            callout tip "已是最新版本（$_cur）。"
+            confirm "是否强制重新安装？" n || return 0
+        fi
+    fi
+
+    confirm "确认下载并安装 Xray $_tag ？" y || return 1
+    # 已有入站且服务在跑时，新二进制需在事务内重启验证
+    TX_START_NEW=0
+    if meta_has && ! svc_is_active; then
+        TX_START_NEW=0
+    fi
+    apply_change "$_mode" || return 1
+    XRAY_VER=""
+    callout tip "安装完成：$("$XRAY_BIN" version 2>/dev/null | head -1)"
+    if [ "$_mode" = install ] && ! meta_has; then
+        callout info "没有入站，服务不会自动启动。"
+    fi
+    return 0
+}
+
+# ---------- §18 引导 ----------
+on_exit() {
+    tx_cleanup
+    lock_release
 }
 
 main() {
@@ -1437,9 +1976,12 @@ main() {
     fi
     mkdir -p "$CONF_DIR" "$STAGE_DIR" "$LOG_DIR"
     chmod 700 "$CONF_DIR" "$STAGE_DIR" 2>/dev/null
-    install_state_load || true
-    INIT_SYS=$(detect_init)
-    trap 'lock_release; rm -rf "$STAGE_DIR"/.latest.$$ "$STAGE_DIR"/extract.$$ 2>/dev/null' EXIT INT TERM
+    probe_all
+    state_load || true
+    cert_resolve || true
+    trap on_exit EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
     main_menu
 }
 
