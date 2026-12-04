@@ -10,6 +10,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/xpeb/vps-tools/main/vps.sh)
 
 POSIX sh 单文件、纯交互式 Xray-core 管理器，兼容 Debian/Ubuntu (systemd) 与 Alpine (OpenRC)。
 入站 Shadowsocks / VLESS / Hysteria v2；传输 RAW / XHTTP（含 HTTP/3）；安全 REALITY / TLS / VLESS Encryption。
+监听地址可选双栈 / 仅 IPv4 / 仅 IPv6，分享链接自动识别公网 IPv4 或 IPv6。
 
 ```bash
 sh <(curl -fsSL https://raw.githubusercontent.com/xpeb/tools/main/xray.sh)

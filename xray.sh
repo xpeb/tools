@@ -206,19 +206,38 @@ fetch_latest_tag() {
     printf '%s' "$_tag"
 }
 
-public_ip() {
-    _ip=""
-    for _u in "https://api.ipify.org" "https://ipv4.icanhazip.com" "https://ifconfig.me/ip"; do
+# 指定地址族查询公网 IP；该族不可用时返回空
+_ip_of() {
+    _fam="$1"; _ip=""
+    if [ "$_fam" = "4" ]; then
+        _urls="https://api.ipify.org https://ipv4.icanhazip.com https://ifconfig.me/ip"
+    else
+        _urls="https://api6.ipify.org https://ipv6.icanhazip.com https://ifconfig.me/ip"
+    fi
+    for _u in $_urls; do
         if have_cmd curl; then
-            _ip=$(curl -4 -fsS --connect-timeout 6 --max-time 10 "$_u" 2>/dev/null | head -1 | tr -d '[:space:]')
+            _ip=$(curl -"$_fam" -fsS --connect-timeout 6 --max-time 10 "$_u" 2>/dev/null | head -1 | tr -d '[:space:]')
         elif have_cmd wget; then
-            _ip=$(wget -4 -q -T 10 -O - "$_u" 2>/dev/null | head -1 | tr -d '[:space:]')
+            _ip=$(wget -"$_fam" -q -T 10 -O - "$_u" 2>/dev/null | head -1 | tr -d '[:space:]')
         fi
-        case "$_ip" in
-            *[0-9].[0-9]*) break ;;
-            *) _ip="" ;;
-        esac
+        if [ "$_fam" = "4" ]; then
+            case "$_ip" in
+                *[0-9].[0-9]*) break ;;
+                *) _ip="" ;;
+            esac
+        else
+            case "$_ip" in
+                *:*) break ;;
+                *) _ip="" ;;
+            esac
+        fi
     done
+    [ -n "$_ip" ] && printf '%s' "$_ip"
+}
+
+public_ip() {
+    _ip=$(_ip_of 4)
+    [ -n "$_ip" ] || _ip=$(_ip_of 6)
     [ -n "$_ip" ] && printf '%s' "$_ip"
 }
 
@@ -290,7 +309,7 @@ meta_set_all() {
 meta_load() {
     [ -f "$META_FILE" ] || return 1
     for _k in $META_KEYS; do eval "$_k=\$(meta_get '$_k')"; done
-    LISTEN="${LISTEN:-0.0.0.0}"; HY_UDP_IDLE="${HY_UDP_IDLE:-60}"; HY_MASQ="${HY_MASQ:-404}"
+    LISTEN="${LISTEN:-::}"; HY_UDP_IDLE="${HY_UDP_IDLE:-60}"; HY_MASQ="${HY_MASQ:-404}"
 }
 
 # ---------- 密钥 ----------
@@ -968,7 +987,7 @@ uninstall_all() {
 # ---------- 入站创建 ----------
 reset_meta_vars() {
     for _k in $META_KEYS; do eval "$_k=''"; done
-    LISTEN="0.0.0.0"; HY_UDP_IDLE="60"; HY_MASQ="404"
+    LISTEN="::"; HY_UDP_IDLE="60"; HY_MASQ="404"
     ALPN_H3="0"; XHTTP_PATH="/"; XHTTP_MODE="auto"
     SS_NETWORK="tcp,udp"; ENC_MODE=""
 }
@@ -996,10 +1015,17 @@ ask_port() {
 }
 
 ask_listen() {
-    ask "监听地址" "0.0.0.0" || return 1
+    msg "  监听地址："
+    msg "  1) 全部（IPv4 + IPv6）"
+    msg "  2) 仅 IPv4（0.0.0.0）"
+    msg "  3) 仅 IPv6（::）"
+    msg "  0) 返回"
+    ask "请选择" "1" || return 1
     case "$REPLY" in
-        0.0.0.0|::) LISTEN="$REPLY" ;;
-        *) callout warning "仅支持 0.0.0.0 或 ::，已用 0.0.0.0。"; LISTEN="0.0.0.0" ;;
+        0) return 1 ;;
+        2) LISTEN="0.0.0.0" ;;
+        1|3) LISTEN="::" ;;
+        *) callout warning "无效选择，已用全部。"; LISTEN="::" ;;
     esac
 }
 
@@ -1026,9 +1052,9 @@ ask_domain_or_sni() {
 choose_cert_for_inbound() {
     _hint="${1:-}"
     msg "  证书来源："
-    msg "    1) 使用已配置的证书"
-    msg "    2) 生成自签名证书"
-    msg "    3) 使用自定义证书"
+    msg "  1) 使用已配置的证书"
+    msg "  2) 生成自签名证书"
+    msg "  3) 使用自定义证书"
     ask "请选择" "1" || return 1
     case "$REPLY" in
         1)
@@ -1055,9 +1081,9 @@ choose_cert_for_inbound() {
 create_ss() {
     title "新建 Shadowsocks"
     msg "  加密方式："
-    msg "    1) 2022-blake3-aes-128-gcm（推荐）"
-    msg "    2) 2022-blake3-aes-256-gcm"
-    msg "    3) 2022-blake3-chacha20-poly1305"
+    msg "  1) 2022-blake3-aes-128-gcm（推荐）"
+    msg "  2) 2022-blake3-aes-256-gcm"
+    msg "  3) 2022-blake3-chacha20-poly1305"
     ask "请选择" "1" || return 1
     case "$REPLY" in
         1) SS_METHOD="2022-blake3-aes-128-gcm" ;;
@@ -1077,8 +1103,8 @@ create_ss() {
 create_vless() {
     title "新建 VLESS"
     msg "  传输方式："
-    msg "    1) RAW（TCP）"
-    msg "    2) XHTTP"
+    msg "  1) RAW（TCP）"
+    msg "  2) XHTTP"
     ask "请选择" "1" || return 1
     case "$REPLY" in
         1) TRANSPORT="raw" ;;
@@ -1086,10 +1112,10 @@ create_vless() {
         *) callout warning "无效选择。"; return 1 ;;
     esac
     msg "  安全 / 加密："
-    msg "    1) REALITY（无需域名，推荐）"
-    msg "    2) TLS（证书）"
-    msg "    3) VLESS Encryption（ENC）"
-    msg "    4) 无（仅限内网）"
+    msg "  1) REALITY（无需域名，推荐）"
+    msg "  2) TLS（证书）"
+    msg "  3) VLESS Encryption（ENC）"
+    msg "  4) 无（仅限内网）"
     ask "请选择" "1" || return 1
     case "$REPLY" in
         1) SEC="reality" ;;
@@ -1137,7 +1163,9 @@ create_vless() {
             ;;
     esac
 
-    ask_port tcp 443 || return 1
+    _def_port=443
+    [ "$TRANSPORT" = "xhttp" ] && [ "$SEC" = "tls" ] && _def_port=2053
+    ask_port tcp "$_def_port" || return 1
     if [ "$TRANSPORT" = "xhttp" ]; then
         ask "XHTTP 路径" "/$(rand_xhex 6)" || return 1
         XHTTP_PATH=$(trim "$REPLY")
@@ -1145,7 +1173,7 @@ create_vless() {
         ask "XHTTP Host（留空不校验）" "${SNI:-}" || return 1
         XHTTP_HOST=$(trim "$REPLY")
         msg "  XHTTP 模式："
-        msg "    1) auto   2) packet-up   3) stream-up   4) stream-one"
+        msg "  1) auto   2) packet-up   3) stream-up   4) stream-one"
         ask "请选择" "1" || return 1
         case "$REPLY" in
             2) XHTTP_MODE="packet-up" ;;
@@ -1185,10 +1213,10 @@ create_hysteria() {
 create_inbound_menu() {
     while :; do
         title "新建入站"
-        msg "    1) Shadowsocks（SS2022）"
-        msg "    2) VLESS（RAW / XHTTP + REALITY / TLS / ENC）"
-        msg "    3) Hysteria v2（TLS + HTTP/3）"
-        msg "    0) 返回"
+        msg "  1) Shadowsocks（SS2022）"
+        msg "  2) VLESS（RAW / XHTTP + REALITY / TLS / ENC）"
+        msg "  3) Hysteria v2（TLS + HTTP/3）"
+        msg "  0) 返回"
         ask "请选择" "0" || return 1
         case "$REPLY" in
             0) return 1 ;;
@@ -1210,7 +1238,7 @@ show_inbound() {
     title "当前入站"
     row "协议" "$PROTO"
     row "标签" "$TAG"
-    row "监听" "$LISTEN:$PORT"
+    row "监听" "$(ip_authority "$LISTEN"):$PORT"
     case "$PROTO" in
         ss)
             row "加密" "$SS_METHOD"
@@ -1256,7 +1284,7 @@ delete_inbound() {
         return 1
     fi
     meta_load
-    callout warning "即将删除：$TAG（$PROTO $LISTEN:$PORT）"
+    callout warning "即将删除：$TAG（$PROTO $(ip_authority "$LISTEN"):$PORT）"
     confirm "确认删除？" n || return 1
     rm -f "$META_FILE"
     apply_empty_config
@@ -1268,10 +1296,10 @@ delete_inbound() {
 cert_menu() {
     while :; do
         title "证书管理"
-        msg "    1) 生成自签名证书"
-        msg "    2) 使用自定义证书"
-        msg "    3) 查看当前证书"
-        msg "    0) 返回"
+        msg "  1) 生成自签名证书"
+        msg "  2) 使用自定义证书"
+        msg "  3) 查看当前证书"
+        msg "  0) 返回"
         ask "请选择" "0" || return 0
         case "$REPLY" in
             0) return 0 ;;
@@ -1306,12 +1334,12 @@ cert_show() {
 service_menu() {
     while :; do
         title "服务控制"
-        msg "    1) 启动"
-        msg "    2) 停止"
-        msg "    3) 重启"
-        msg "    4) 状态"
-        msg "    5) 日志"
-        msg "    0) 返回"
+        msg "  1) 启动"
+        msg "  2) 停止"
+        msg "  3) 重启"
+        msg "  4) 状态"
+        msg "  5) 日志"
+        msg "  0) 返回"
         ask "请选择" "0" || return 0
         case "$REPLY" in
             0) return 0 ;;
@@ -1344,15 +1372,15 @@ main_menu() {
         title "Xray-core 管理脚本 v$VERSION"
         status_line
         hr
-        msg "    1) 安装 / 重装 Xray-core"
-        msg "    2) 更新 Xray-core"
-        msg "    3) 新建入站"
-        msg "    4) 查看入站与分享链接"
-        msg "    5) 删除入站"
-        msg "    6) 证书管理"
-        msg "    7) 服务控制"
-        msg "    8) 卸载"
-        msg "    0) 退出"
+        msg "  1) 安装 / 重装 Xray-core"
+        msg "  2) 更新 Xray-core"
+        msg "  3) 新建入站"
+        msg "  4) 查看入站与分享链接"
+        msg "  5) 删除入站"
+        msg "  6) 证书管理"
+        msg "  7) 服务控制"
+        msg "  8) 卸载"
+        msg "  0) 退出"
         ask "请选择" "0" || exit 0
         case "$REPLY" in
             0) exit 0 ;;
