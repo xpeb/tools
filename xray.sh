@@ -108,6 +108,17 @@ blank() { printf '\n'; }
 hr()   { printf '  %s\n' "────────────────────────────────────────"; }
 title() { blank; printf '  %s%s%s\n' "$C_BOLD" "$*" "$C_RESET"; hr; }
 
+# 重绘面板：清屏后由调用方重新输出标题/状态/菜单。
+# 仅对交互终端生效；非 tty（管道/日志）保持顺序追加，不产生转义序列
+redraw() {
+    [ -t 1 ] || return 0
+    if have_cmd clear; then
+        clear 2>/dev/null
+    else
+        printf '\033[H\033[2J'
+    fi
+}
+
 # ---------- §2 输入 / 菜单 ----------
 # 读取一行到 REPLY；EOF 返回 1
 ask() {
@@ -1860,6 +1871,7 @@ view_inbound() {
 # ---------- §17 菜单 ----------
 menu_install() {
     while :; do
+        redraw
         title "安装 / 更新"
         if [ -x "$XRAY_BIN" ]; then
             xray_version_load
@@ -1877,6 +1889,7 @@ menu_install() {
 
 menu_inbound() {
     while :; do
+        redraw
         title "入站管理"
         if meta_has; then
             row "当前" "$(kv_get "$META_FILE" TAG)（$(meta_inbound_id)）"
@@ -1918,6 +1931,7 @@ menu_inbound() {
 
 menu_cert() {
     while :; do
+        redraw
         title "证书管理"
         menu "返回" 0 "生成自签名证书" "使用自定义证书" "查看当前证书" || return 0
         case "$REPLY" in
@@ -1938,6 +1952,7 @@ menu_cert() {
 
 menu_service() {
     while :; do
+        redraw
         title "服务控制"
         _st="未运行"; svc_is_active && _st="运行中"
         row "状态" "$_st"
@@ -2006,6 +2021,7 @@ menu_uninstall() {
 
 main_menu() {
     while :; do
+        redraw
         title "Xray-core 管理脚本 v$VERSION"
         status_line
         hr
