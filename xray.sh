@@ -417,6 +417,7 @@ validate_meta_vars() {
             case "$TRANSPORT" in raw|xhttp) ;; *) _err="传输类型无效" ;; esac
             case "$SEC" in none|tls|reality) ;; *) _err="安全类型无效" ;; esac
             [ -n "$ENC_DEC" ] && [ "$SEC" = "reality" ] && _err="VLESS Encryption 不能与 REALITY 同时使用"
+            [ "$SEC" = "none" ] && [ -z "$ENC_DEC" ] && _err="VLESS 必须选择 REALITY、TLS 或 ENC"
             [ "$TRANSPORT" = "xhttp" ] && [ -n "$FLOW" ] && _err="XHTTP 传输不支持 XTLS Vision"
             if [ "$SEC" = "reality" ]; then
                 [ -n "$REALITY_TARGET" ] || _err="REALITY target 为空"
@@ -706,28 +707,30 @@ cert_custom() {
 }
 
 # ---------- 分享链接 ----------
-link_address() {
-    # 仅 TLS 可用域名直连；REALITY 的 SNI 是伪装域名，必须用服务器 IP
+# 输出全部可用直连地址：TLS 有域名时仅域名，否则 IPv4 与 IPv6 各一条
+link_addresses() {
     if [ -n "${DOMAIN:-}" ] && [ "$SEC" = "tls" ]; then
-        printf '%s' "$DOMAIN"
+        printf '%s\n' "$DOMAIN"
         return 0
     fi
-    _ip=$(public_ip)
-    if [ -z "$_ip" ]; then
+    _v4=$(_ip_of 4)
+    _v6=$(_ip_of 6)
+    if [ -z "$_v4" ] && [ -z "$_v6" ]; then
         ask "无法自动获取公网 IP，请手动输入服务器地址" "" || return 1
-        _ip=$(trim "$REPLY")
+        printf '%s\n' "$(trim "$REPLY")"
+        return 0
     fi
-    printf '%s' "$_ip"
+    [ -n "$_v4" ] && printf '%s\n' "$_v4"
+    [ -n "$_v6" ] && printf '%s\n' "$_v6"
+    return 0
 }
 
 link_vless() {
-    _addr=$(link_address) || return 1
-    _auth=$(ip_authority "$_addr")
     _q="encryption=$(urlencode "${ENC_ENC:-none}")&type=$( [ "$TRANSPORT" = xhttp ] && printf xhttp || printf tcp )"
     case "$SEC" in
         reality) _q="$_q&security=reality&sni=$(urlencode "$SNI")&fp=chrome&pbk=$(urlencode "$REALITY_PUB")&sid=$(urlencode "$REALITY_SID")" ;;
         tls)
-            _q="$_q&security=tls&sni=$(urlencode "${SNI:-$_addr}")&alpn=$(urlencode "$( [ "$ALPN_H3" = 1 ] && printf h3 || printf 'h2,http/1.1' )")"
+            _q="$_q&security=tls&sni=$(urlencode "${SNI:-$1}")&alpn=$(urlencode "$( [ "$ALPN_H3" = 1 ] && printf h3 || printf 'h2,http/1.1' )")"
             _pin=$(cert_pin "$CERT_PATH")
             [ -n "$_pin" ] && _q="$_q&pcs=$_pin"
             ;;
@@ -738,37 +741,36 @@ link_vless() {
         _q="$_q&path=$(urlencode "$XHTTP_PATH")&mode=$(urlencode "$XHTTP_MODE")"
         [ -n "$XHTTP_HOST" ] && _q="$_q&host=$(urlencode "$XHTTP_HOST")"
     fi
-    printf 'vless://%s@%s:%s?%s#%s\n' "$UUID" "$_auth" "$PORT" "$_q" "$(urlencode "$REMARK")"
+    printf 'vless://%s@%s:%s?%s#%s\n' "$UUID" "$(ip_authority "$1")" "$PORT" "$_q" "$(urlencode "$REMARK")"
 }
 
 link_ss() {
-    _addr=$(link_address) || return 1
-    printf 'ss://%s@%s:%s#%s\n' "$(b64url "$SS_METHOD:$SS_PASS")" "$(ip_authority "$_addr")" "$PORT" "$(urlencode "$REMARK")"
+    printf 'ss://%s@%s:%s#%s\n' "$(b64url "$SS_METHOD:$SS_PASS")" "$(ip_authority "$1")" "$PORT" "$(urlencode "$REMARK")"
 }
 
 link_hy2() {
-    _addr=$(link_address) || return 1
-    _q="sni=$(urlencode "${SNI:-$_addr}")"
+    _q="sni=$(urlencode "${SNI:-$1}")"
+    _pin=$(cert_pin "$CERT_PATH")
     case "$CERT_MODE" in
-        selfsigned)
-            _q="$_q&insecure=1"
-            _pin=$(cert_pin "$CERT_PATH")
-            [ -n "$_pin" ] && _q="$_q&pinSHA256=$_pin"
-            ;;
+        selfsigned) _q="$_q&insecure=1"; [ -n "$_pin" ] && _q="$_q&pinSHA256=$_pin" ;;
         *) _q="$_q&insecure=1" ;;
     esac
-    printf 'hysteria2://%s@%s:%s/?%s#%s\n' "$(urlencode "$HY_AUTH")" "$(ip_authority "$_addr")" "$PORT" "$_q" "$(urlencode "$REMARK")"
+    printf 'hysteria2://%s@%s:%s/?%s#%s\n' "$(urlencode "$HY_AUTH")" "$(ip_authority "$1")" "$PORT" "$_q" "$(urlencode "$REMARK")"
 }
 
 print_links() {
-    case "$PROTO" in
-        vless)    _lnk=$(link_vless) ;;
-        ss)       _lnk=$(link_ss) ;;
-        hysteria) _lnk=$(link_hy2) ;;
-    esac
+    _addrs=$(link_addresses) || return 1
     blank
     callout tip "分享链接"
-    printf '  %s\n' "$_lnk"
+    printf '%s\n' "$_addrs" | while IFS= read -r _a; do
+        [ -n "$_a" ] || continue
+        case "$PROTO" in
+            vless)    _lnk=$(link_vless "$_a") ;;
+            ss)       _lnk=$(link_ss "$_a") ;;
+            hysteria) _lnk=$(link_hy2 "$_a") ;;
+        esac
+        printf '  %s\n' "$_lnk"
+    done
     blank
 }
 
@@ -1115,13 +1117,11 @@ create_vless() {
     msg "  1) REALITY（无需域名，推荐）"
     msg "  2) TLS（证书）"
     msg "  3) VLESS Encryption（ENC）"
-    msg "  4) 无（仅限内网）"
     ask "请选择" "1" || return 1
     case "$REPLY" in
         1) SEC="reality" ;;
         2) SEC="tls" ;;
         3) SEC="none"; ENC_MODE="x25519" ;;
-        4) SEC="none" ;;
         *) callout warning "无效选择。"; return 1 ;;
     esac
 
@@ -1151,15 +1151,10 @@ create_vless() {
             choose_cert_for_inbound "$SNI" || return 1
             ;;
         none)
-            if [ -n "$ENC_MODE" ]; then
-                callout info "正在生成 VLESS Encryption 密钥..."
-                _enc=$(gen_vlessenc) || { callout danger "生成 VLESS Encryption 密钥失败。"; return 1; }
-                ENC_DEC="${_enc% *}"
-                ENC_ENC="${_enc#* }"
-            else
-                callout danger "无加密 VLESS 仅限可信内网。"
-                confirm "仍要继续？" n || return 1
-            fi
+            callout info "正在生成 VLESS Encryption 密钥..."
+            _enc=$(gen_vlessenc) || { callout danger "生成 VLESS Encryption 密钥失败。"; return 1; }
+            ENC_DEC="${_enc% *}"
+            ENC_ENC="${_enc#* }"
             ;;
     esac
 
