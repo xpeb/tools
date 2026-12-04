@@ -152,14 +152,15 @@ pause() {
 }
 
 # menu <0项文字> <默认序号> <条目...>；成功时 REPLY=1..n
+# 菜单项与状态行「核心」同列（2 空格），保持整屏左对齐
 menu() {
     _m_zero=$1; _m_def=$2; shift 2
     _m_n=$#; _m_i=0
     for _m_item in "$@"; do
         _m_i=$((_m_i + 1))
-        printf '    %d) %s\n' "$_m_i" "$_m_item"
+        printf '  %d) %s\n' "$_m_i" "$_m_item"
     done
-    printf '    0) %s\n' "$_m_zero"
+    printf '  0) %s\n' "$_m_zero"
     while :; do
         ask "请选择" "$_m_def" || return 1
         case "$REPLY" in
@@ -177,9 +178,9 @@ pick_from() {
     _p_n=$#; _p_i=0
     for _p_pair in "$@"; do
         _p_i=$((_p_i + 1))
-        printf '    %d) %s\n' "$_p_i" "${_p_pair#*|}"
+        printf '  %d) %s\n' "$_p_i" "${_p_pair#*|}"
     done
-    printf '    0) 返回\n'
+    printf '  0) 返回\n'
     while :; do
         ask "请选择" "$_p_def" || return 1
         case "$REPLY" in
@@ -1517,9 +1518,9 @@ ask_port() {
 
 ask_listen() {
     msg "  监听地址："
-    msg "    1) 全部（IPv4 + IPv6）"
-    msg "    2) 仅 IPv4（0.0.0.0）"
-    msg "    0) 返回"
+    msg "  1) 全部（IPv4 + IPv6）"
+    msg "  2) 仅 IPv4（0.0.0.0）"
+    msg "  0) 返回"
     ask "请选择" "1" || return 1
     case "$REPLY" in
         0) return 1 ;;
