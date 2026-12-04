@@ -15,7 +15,8 @@ VERSION="1.0.0"
 XRAY_BIN="${XRAY_BIN:-/usr/local/bin/xray}"
 CONF_DIR="${CONF_DIR:-/usr/local/etc/xray}"
 CONF_FILE="$CONF_DIR/config.json"
-META_FILE="$CONF_DIR/inbound.meta"
+META_FILE="$CONF_DIR/inbound.meta"        # 旧版单入站文件，仅用于一次性迁移
+INB_DIR="$CONF_DIR/inbounds"              # 多入站：每个入站一个 <id>.meta
 STATE_FILE="$CONF_DIR/state.env"
 CERT_DIR="$CONF_DIR/certs"
 STAGE_DIR="$CONF_DIR/.staging"
@@ -41,11 +42,9 @@ TX_DIR=""
 TX_OP=""
 TX_WAS_ACTIVE=0
 TX_CONFIG_CHANGED=0
-TX_DEL_META=0
+TX_INB_ID=""
 TX_BIN_NEW=""
 TX_BIN_BAK=""
-SELF_PORT=""
-SELF_ACTIVE=0
 CERT_TEST_TMP=""
 WGET_FAM=0
 CLEAR_NEXT=1
@@ -109,17 +108,22 @@ blank() { printf '\n'; }
 hr()   { printf '  %s\n' "────────────────────────────────────────"; }
 title() { blank; printf '  %s%s%s\n' "$C_BOLD" "$*" "$C_RESET"; hr; }
 
-# 重绘面板：仅在「进入/返回菜单」时清屏，操作输出保留在屏幕上。
-# CLEAR_NEXT 由菜单入口与父菜单在子菜单返回后置 1；非 tty 不清屏
-redraw() {
-    [ "$CLEAR_NEXT" = 1 ] || return 0
-    CLEAR_NEXT=0
+# 清屏原语：仅 tty 生效
+scr_clear() {
     [ -t 1 ] || return 0
     if have_cmd clear; then
         clear 2>/dev/null
     else
         printf '\033[H\033[2J'
     fi
+}
+
+# 重绘菜单面板：仅在「进入/返回菜单」时清屏，操作输出保留在屏幕上。
+# CLEAR_NEXT 由菜单入口与父菜单在子菜单返回后置 1
+redraw() {
+    [ "$CLEAR_NEXT" = 1 ] || return 0
+    CLEAR_NEXT=0
+    scr_clear
 }
 
 # ---------- §2 输入 / 菜单 ----------
@@ -473,7 +477,37 @@ kv_get() {
     awk -v k="$2" -F= '$1 == k { sub(/^[^=]*=/, ""); print; exit }' "$1"
 }
 
-meta_has() { [ -s "$META_FILE" ] && [ -n "$(kv_get "$META_FILE" TAG)" ]; }
+# 入站元数据：一个入站一个文件 $INB_DIR/<id>.meta；id 即文件名（不含 .meta）
+# 入站集合的排序即文件名字典序，保证每次渲染顺序一致
+meta_has() { [ "$(inb_count)" -gt 0 ]; }
+
+# inb_ids [目录]：列出入站 id（字典序）
+inb_ids() {
+    _dir=${1:-$INB_DIR}
+    [ -d "$_dir" ] || return 0
+    for _f in "$_dir"/*.meta; do
+        [ -f "$_f" ] || continue
+        _b=${_f##*/}
+        printf '%s\n' "${_b%.meta}"
+    done
+}
+
+inb_count() {
+    _n=0
+    for _i in $(inb_ids); do _n=$((_n + 1)); done
+    printf '%s' "$_n"
+}
+
+inb_path() { printf '%s/%s.meta' "$INB_DIR" "$1"; }
+
+inb_exists() { [ -n "${1:-}" ] && [ -s "$(inb_path "$1")" ]; }
+
+# 下一个可用入站 id：inb1、inb2……
+inb_next_id() {
+    _n=1
+    while [ -e "$(inb_path "inb$_n")" ]; do _n=$((_n + 1)); done
+    printf 'inb%s' "$_n"
+}
 
 meta_reset() {
     TAG=""; PROTO=""; PORT=""; LISTEN="::"; TRANSPORT=""
@@ -485,24 +519,26 @@ meta_reset() {
     HY_AUTH=""; HY_UDP_IDLE="60"; HY_MASQ="404"
 }
 
-# 单遍读取；白名单赋值，值不参与二次求值
+# meta_load [文件]：默认载入 $INB_ID 对应文件
 meta_load() {
-    [ -s "$META_FILE" ] || return 1
+    _src=${1:-$(inb_path "${INB_ID:-}")}
+    [ -s "$_src" ] || return 1
     meta_reset
     while IFS= read -r _l || [ -n "$_l" ]; do
         _k=${_l%%=*}; _v=${_l#*=}
         case " $META_KEYS " in
             *" $_k "*) eval "$_k=\$_v" ;;
         esac
-    done < "$META_FILE"
+    done < "$_src"
     : "${LISTEN:=::}"
     : "${HY_UDP_IDLE:=60}"
     : "${HY_MASQ:=404}"
     return 0
 }
 
+# meta_write [文件]：默认写入当前 INB_ID
 meta_write() {
-    _out=${1:-$META_FILE}
+    _out=${1:-$(inb_path "${INB_ID:-}")}
     : > "$_out" || return 1
     for _k in $META_KEYS; do
         eval "_v=\${$_k-}"
@@ -510,15 +546,27 @@ meta_write() {
     done
 }
 
-# 状态行用：一次 awk 取 PROTO:PORT
-meta_inbound_id() {
-    [ -s "$META_FILE" ] || return 1
+# 一行摘要：<tag>（proto:port）
+inb_summary() {
+    _f=$(inb_path "$1")
+    [ -s "$_f" ] || return 1
     awk -F= '
+        $1 == "TAG"   { t = $2 }
         $1 == "PROTO" { p = $2 }
         $1 == "PORT"  { o = $2 }
-        $1 == "TAG"   { t = 1 }
-        END { if (!t || p == "") exit 1; printf "%s:%s", p, o }
-    ' "$META_FILE"
+        END { if (t == "") exit 1; printf "%s（%s:%s）", t, p, o }
+    ' "$_f"
+}
+
+# 旧版单入站文件迁移为 inbounds/inb1.meta（只做一次，成功后重命名原文件）
+migrate_meta() {
+    [ -s "$META_FILE" ] || return 0
+    [ -d "$INB_DIR" ] && [ -n "$(inb_ids)" ] && return 0
+    mkdir -p "$INB_DIR" && chmod 700 "$INB_DIR" || return 1
+    cp -p "$META_FILE" "$(inb_path inb1)" || return 1
+    chmod 600 "$(inb_path inb1)" 2>/dev/null
+    mv -f "$META_FILE" "$META_FILE.migrated" 2>/dev/null || rm -f "$META_FILE"
+    return 0
 }
 
 state_load() {
@@ -653,6 +701,15 @@ sec_choices() {
 }
 
 cert_needed() { [ "$PROTO" = hysteria ] || [ "$SEC" = tls ]; }
+
+# 该入站文件是否需要证书（不改动全局表单状态）
+cert_needed_for() {
+    awk -F= '
+        $1 == "PROTO" { p = $2 }
+        $1 == "SEC"   { s = $2 }
+        END { exit !(p == "hysteria" || s == "tls") }
+    ' "$1"
+}
 
 # 组合规则的唯一实现；失败时 printf 原因并返回 1
 combo_check() {
@@ -792,18 +849,26 @@ build_inbound_json() {
     printf '}'
 }
 
-empty_config() {
-    printf '{"log":{"loglevel":"warning","error":"%s/xray.log"},\n"inbounds":[],\n"outbounds":[{"protocol":"freedom"}]}\n' "$LOG_DIR"
-}
-
-# build_config <输出文件>
+# build_config [输出文件] [入站目录]：遍历全部入站生成配置；默认 $CONF_FILE / $INB_DIR
 build_config() {
-    _inb=$(build_inbound_json) || return 1
+    _out=${1:-$CONF_FILE}
+    _src=${2:-$INB_DIR}
+    _sep=""
     {
         printf '{"log":{"loglevel":"warning","error":"%s/xray.log"},\n' "$LOG_DIR"
-        printf '"inbounds":[%s],\n' "$_inb"
-        printf '"outbounds":[{"protocol":"freedom"}]}\n'
-    } > "$1"
+        printf '"inbounds":['
+        for _id in $(inb_ids "$_src"); do
+            # 子 shell 载入，避免污染调用方的表单状态
+            _json=$(
+                meta_load "$_src/$_id.meta" || exit 1
+                build_inbound_json
+            ) || return 1
+            [ -n "$_json" ] || return 1
+            printf '%s%s' "$_sep" "$_json"
+            _sep=","
+        done
+        printf '],\n"outbounds":[{"protocol":"freedom"}]}\n'
+    } > "$_out"
 }
 
 # ---------- §9 分享链接 ----------
@@ -906,6 +971,10 @@ validate_form() {
     case "$PROTO" in ss|vless|hysteria) ;; *) _err="协议类型无效" ;; esac
     port_valid "$PORT" || _err="端口无效"
     [ -n "$TAG" ] || _err="标签为空"
+    # 与其他入站的端口冲突（同协议栈）必须在校验阶段拒绝
+    if [ -z "$_err" ] && inb_port_taken "$PORT" "$(proto_socket "$PROTO")"; then
+        _err="端口 $PORT 已被其他入站占用"
+    fi
     case "$PROTO" in
         ss)
             case "$SS_METHOD" in
@@ -1179,15 +1248,39 @@ tx_cleanup() {
     case "${RUN_DIR:-}" in
         "$STAGE_DIR"/run.*) rm -rf -- "$RUN_DIR" ;;
     esac
+    # 目录替换中断时可能残留 .new.$$ 影子目录
+    case "${INB_DIR:-}" in
+        */inbounds) rm -rf -- "$INB_DIR.new."* ;;
+    esac
     RUN_DIR=""; TX_DIR=""; TX_BIN_NEW=""; TX_BIN_BAK=""
 }
 
 tx_abort() { lock_release; tx_cleanup; }
 
+# 入站集合整体替换：先写到影子目录，校验通过后整目录换入
+inb_stage_copy() {
+    _d="$TX_DIR/inbounds"
+    rm -rf -- "$_d"
+    mkdir -p "$_d" || return 1
+    chmod 700 "$_d"
+    if [ -d "$INB_DIR" ]; then
+        for _id in $(inb_ids); do
+            cp -p "$(inb_path "$_id")" "$_d/$_id.meta" || return 1
+        done
+    fi
+}
+
 tx_backup() {
     [ -f "$CONF_FILE" ]  && cp -p "$CONF_FILE"  "$TX_DIR/config.bak"
-    [ -f "$META_FILE" ]  && cp -p "$META_FILE"  "$TX_DIR/meta.bak"
     [ -f "$STATE_FILE" ] && cp -p "$STATE_FILE" "$TX_DIR/state.bak"
+    # 入站集合整目录备份（目录不存在时留空，回滚时重建为空目录）
+    rm -rf -- "$TX_DIR/inbounds.bak"
+    mkdir -p "$TX_DIR/inbounds.bak"
+    if [ -d "$INB_DIR" ]; then
+        for _id in $(inb_ids); do
+            cp -p "$(inb_path "$_id")" "$TX_DIR/inbounds.bak/$_id.meta" || return 1
+        done
+    fi
     case "$TX_OP" in
         install|update)
             # 备份到同目录，回滚时 mv 原子；卸载不备份 35MB 二进制
@@ -1203,52 +1296,49 @@ tx_backup() {
 tx_stage() {
     case "$TX_OP" in
         create)
-            # 证书字段：入站需要证书时用表单值；否则沿用 state.env 的默认证书
-            if cert_needed; then
-                _cm=$CERT_MODE; _cc=$CERT_PATH; _ck=$KEY_PATH
-            else
-                _cm=$(kv_get "$STATE_FILE" CERT_MODE)
-                _cc=$(kv_get "$STATE_FILE" CERT_PATH)
-                _ck=$(kv_get "$STATE_FILE" KEY_PATH)
+            # 证书字段只属于需要证书的入站；SS 等入站保持为空，避免 meta 误导
+            if ! cert_needed; then
+                CERT_MODE=""; CERT_PATH=""; KEY_PATH=""
             fi
-            CERT_MODE=$_cm; CERT_PATH=$_cc; KEY_PATH=$_ck
-            meta_write "$TX_DIR/inbound.meta" || return 1
-            build_config "$TX_DIR/config.json" || return 1
+            inb_stage_copy || return 1
+            meta_write "$TX_DIR/inbounds/$TX_INB_ID.meta" || return 1
+            build_config "$TX_DIR/config.json" "$TX_DIR/inbounds" || return 1
             state_write "$TX_DIR/state.env" || return 1
             TX_CONFIG_CHANGED=1
             ;;
         delete)
-            empty_config > "$TX_DIR/config.json" || return 1
-            TX_DEL_META=1
+            inb_stage_copy || return 1
+            rm -f -- "$TX_DIR/inbounds/$TX_INB_ID.meta"
+            build_config "$TX_DIR/config.json" "$TX_DIR/inbounds" || return 1
             TX_CONFIG_CHANGED=1
             ;;
         cert)
-            # 新证书已在全局 CERT_* 中；载入入站字段后再写回，避免被 meta 旧值覆盖
+            # 新证书已在全局 CERT_* 中；为每个需要证书的入站写回新路径
             _new_mode=$CERT_MODE; _new_cert=$CERT_PATH; _new_key=$KEY_PATH
-            if meta_has; then
-                meta_load
-                # meta_load 也覆盖了 CERT_*，恢复为刚生成/选定的证书
-                CERT_MODE=$_new_mode; CERT_PATH=$_new_cert; KEY_PATH=$_new_key
-                if cert_needed; then
-                    meta_write "$TX_DIR/inbound.meta" || return 1
-                    build_config "$TX_DIR/config.json" || return 1
-                    TX_CONFIG_CHANGED=1
-                fi
-            else
-                CERT_MODE=$_new_mode; CERT_PATH=$_new_cert; KEY_PATH=$_new_key
+            inb_stage_copy || return 1
+            _touched=0
+            for _id in $(inb_ids "$TX_DIR/inbounds"); do
+                _f="$TX_DIR/inbounds/$_id.meta"
+                cert_needed_for "$_f" || continue
+                _touched=1
+                (
+                    meta_load "$_f" || exit 1
+                    CERT_MODE=$_new_mode; CERT_PATH=$_new_cert; KEY_PATH=$_new_key
+                    meta_write "$_f"
+                ) || return 1
+            done
+            CERT_MODE=$_new_mode; CERT_PATH=$_new_cert; KEY_PATH=$_new_key
+            if [ "$_touched" = 1 ]; then
+                build_config "$TX_DIR/config.json" "$TX_DIR/inbounds" || return 1
+                TX_CONFIG_CHANGED=1
             fi
             state_write "$TX_DIR/state.env" || return 1
             ;;
         install|update)
             stage_binary "$XRAY_VERSION_DISPLAY" || return 1
             state_write "$TX_DIR/state.env" || return 1
-            # 把现有配置（或空配置）交给 tx_validate 用新二进制校验
-            if [ -f "$CONF_FILE" ]; then
-                cp -p "$CONF_FILE" "$TX_DIR/config.json"
-            else
-                empty_config > "$TX_DIR/config.json" || return 1
-                TX_CONFIG_CHANGED=1
-            fi
+            # 用当前入站集合重新生成配置，交给 tx_validate 用新二进制校验
+            build_config "$TX_DIR/config.json" "$INB_DIR" || return 1
             ;;
         uninstall)
             # 只删配置与状态；二进制与服务定义由 menu_uninstall 在事务提交后清理
@@ -1271,21 +1361,27 @@ tx_validate() {
     return 0
 }
 
+# 原子替换整个入站目录：新目录 rename 到位后删旧目录
+inb_commit() {
+    [ -d "$TX_DIR/inbounds" ] || return 0
+    rm -rf -- "$INB_DIR.new.$$"
+    mv "$TX_DIR/inbounds" "$INB_DIR.new.$$" || return 1
+    rm -rf -- "$INB_DIR"
+    mv "$INB_DIR.new.$$" "$INB_DIR" || return 1
+    chmod 700 "$INB_DIR" 2>/dev/null
+    for _f in "$INB_DIR"/*.meta; do
+        [ -f "$_f" ] && chmod 600 "$_f" 2>/dev/null
+    done
+    return 0
+}
+
 tx_commit() {
-    if [ "$TX_DEL_META" = 1 ]; then
+    if [ -f "$TX_DIR/config.json" ]; then
         mv -f "$TX_DIR/config.json" "$CONF_FILE" || return 1
-        rm -f -- "$META_FILE"
-    else
-        if [ -f "$TX_DIR/inbound.meta" ]; then
-            mv -f "$TX_DIR/inbound.meta" "$META_FILE" || return 1
-        fi
-        if [ -f "$TX_DIR/config.json" ]; then
-            mv -f "$TX_DIR/config.json" "$CONF_FILE" || return 1
-        fi
     fi
+    inb_commit || return 1
     [ -f "$TX_DIR/state.env" ] && { mv -f "$TX_DIR/state.env" "$STATE_FILE" || return 1; }
     chmod 600 "$CONF_FILE" 2>/dev/null
-    [ -f "$META_FILE" ] && chmod 600 "$META_FILE" 2>/dev/null
     [ -f "$STATE_FILE" ] && chmod 600 "$STATE_FILE" 2>/dev/null
     if [ -n "$TX_BIN_NEW" ]; then
         mv -f "$TX_BIN_NEW" "$XRAY_BIN" || return 1
@@ -1299,10 +1395,9 @@ tx_commit() {
 }
 
 tx_rollback() {
-    if [ -f "$TX_DIR/meta.bak" ]; then
-        cp -p "$TX_DIR/meta.bak" "$META_FILE"
-    else
-        rm -f "$META_FILE"
+    rm -rf -- "$INB_DIR"
+    if [ -d "$TX_DIR/inbounds.bak" ]; then
+        cp -a "$TX_DIR/inbounds.bak" "$INB_DIR" 2>/dev/null || mkdir -p "$INB_DIR"
     fi
     if [ -f "$TX_DIR/config.bak" ]; then
         cp -p "$TX_DIR/config.bak" "$CONF_FILE"
@@ -1336,11 +1431,14 @@ tx_restart_old() {
 apply_change() {
     TX_OP=$1
     TX_CONFIG_CHANGED=0
-    TX_DEL_META=0
     TX_BIN_NEW=""
     TX_BIN_BAK=""
     if [ "$TX_OP" = create ]; then
         validate_form || return 1
+        TX_INB_ID=${TX_INB_ID:-$(inb_next_id)}
+    fi
+    if [ "$TX_OP" = delete ]; then
+        [ -n "${TX_INB_ID:-}" ] || { callout danger "未指定要删除的入站。"; return 1; }
     fi
     tx_begin || { callout danger "无法创建暂存目录。"; return 1; }
     lock_acquire || { tx_cleanup; return 1; }
@@ -1440,6 +1538,7 @@ cert_resolve() {
 }
 
 view_cert() {
+    scr_clear
     title "当前证书"
     if ! cert_resolve; then
         callout info "尚无证书。"
@@ -1593,6 +1692,16 @@ release_resolve() {
 }
 
 # ---------- §15 向导 ----------
+# 该端口是否已被本脚本已有的入站占用（同协议栈）
+inb_port_taken() {
+    _p=$1; _s=$2
+    for _id in $(inb_ids); do
+        [ "$(kv_get "$(inb_path "$_id")" PORT)" = "$_p" ] || continue
+        [ "$(proto_socket "$(kv_get "$(inb_path "$_id")" PROTO)")" = "$_s" ] && return 0
+    done
+    return 1
+}
+
 ask_port() {
     _sock=$(proto_socket "$PROTO")
     while :; do
@@ -1601,13 +1710,12 @@ ask_port() {
         num_norm "$REPLY" || { callout warning "端口无效（1-65535）。"; continue; }
         _np=$REPLY
         port_valid "$_np" || { callout warning "端口无效（1-65535）。"; continue; }
+        if inb_port_taken "$_np" "$_sock"; then
+            callout danger "端口 $_np/$_sock 已被本脚本的其他入站占用。"
+            continue
+        fi
         if port_in_use "$_np" "$_sock"; then
-            # 当前入站自身占用该端口时允许沿用（替换场景）
-            if [ "$SELF_ACTIVE" = 1 ] && [ "$SELF_PORT" = "$_np" ]; then
-                PORT=$_np
-                return 0
-            fi
-            callout danger "端口 $_np/$_sock 已被占用。"
+            callout danger "端口 $_np/$_sock 已被其他程序占用。"
             continue
         fi
         PORT=$_np
@@ -1641,7 +1749,20 @@ ask_domain() {
     done
 }
 
+# 向导每一步都重绘：清屏后显示「新建入站」标题与已选摘要
+wiz_head() {
+    scr_clear
+    title "新建入站"
+    [ -n "$PROTO" ] && row "协议" "$(proto_label "$PROTO")"
+    [ "$PROTO" = vless ] && [ -n "$TRANSPORT" ] && row "传输" "$TRANSPORT"
+    [ "$PROTO" = vless ] && [ -n "$SEC" ] && row "安全" "$SEC"
+    [ -n "$PORT" ] && row "端口" "$PORT"
+    [ -n "$TAG" ] && row "标签" "$TAG"
+    blank
+}
+
 step_proto() {
+    wiz_head
     pick_lines 1 proto_ids || return 1
     _chosen=$REPLY
     form_reset
@@ -1652,6 +1773,7 @@ step_proto() {
 
 step_ss_method() {
     [ "$PROTO" = ss ] || return 0
+    wiz_head
     pick_from 1 \
         '2022-blake3-aes-128-gcm|2022-blake3-aes-128-gcm（推荐）' \
         '2022-blake3-aes-256-gcm|2022-blake3-aes-256-gcm' \
@@ -1664,6 +1786,7 @@ step_ss_method() {
 
 step_transport() {
     [ "$PROTO" = vless ] || return 0
+    wiz_head
     pick_lines 1 transport_choices || return 1
     TRANSPORT=$REPLY
     return 0
@@ -1671,6 +1794,7 @@ step_transport() {
 
 step_sec() {
     [ "$PROTO" = vless ] || return 0
+    wiz_head
     pick_lines 1 sec_choices || return 1
     SEC=$REPLY
     if [ "$SEC" = enc ]; then
@@ -1682,6 +1806,7 @@ step_sec() {
 
 step_vless_secret() {
     [ "$PROTO" = vless ] || return 0
+    wiz_head
     UUID=$(gen_uuid)
     [ -n "$UUID" ] || { callout danger "生成 UUID 失败。"; return 1; }
     case "$SEC" in
@@ -1721,6 +1846,7 @@ step_vless_secret() {
 step_cert() {
     cert_needed || return 0
     while :; do
+        wiz_head
         _cert_now=""
         CERT_PATH=""; KEY_PATH=""; CERT_MODE=""
         cert_resolve && [ -n "$CERT_PATH" ] && _cert_now=1
@@ -1758,12 +1884,14 @@ step_cert() {
 
 step_port() {
     PORT=$(form_default_port)
+    wiz_head
     ask_port || return 1
     return 0
 }
 
 step_xhttp() {
     [ "$TRANSPORT" = xhttp ] || return 0
+    wiz_head
     ask "XHTTP 路径" "/$(rand_xhex 6)" || return 1
     XHTTP_PATH=$(trim "$REPLY")
     case "$XHTTP_PATH" in /*) ;; *) XHTTP_PATH="/$XHTTP_PATH" ;; esac
@@ -1784,15 +1912,17 @@ step_xhttp() {
     return 0
 }
 
-step_listen() { ask_listen; }
+step_listen() { wiz_head; ask_listen; }
 
 step_remark() {
     TAG=$(proto_default_tag)
+    wiz_head
     ask_remark "$TAG" || return 1
 }
 
 step_hysteria_domain() {
     [ "$PROTO" = hysteria ] || return 0
+    wiz_head
     ALPN_H3=1
     ask_domain "TLS 域名（SNI）" "" || return 1
     return 0
@@ -1800,6 +1930,7 @@ step_hysteria_domain() {
 
 step_hysteria_auth() {
     [ "$PROTO" = hysteria ] || return 0
+    wiz_head
     HY_AUTH=$(rand_token 18)
     return 0
 }
@@ -1830,20 +1961,18 @@ wizard_run() {
         "$_w_step" || return 1
     done
     validate_form || return 1
+    scr_clear
     form_summary || return 1
     confirm "确认应用以上配置？" y || return 1
-    apply_change create
+    apply_change create || return 1
+    INB_ID=$TX_INB_ID
+    return 0
 }
 
 menu_inbound_create() {
+    TX_INB_ID=""
     title "新建入站"
     step_proto || return 0
-    SELF_PORT=""
-    SELF_ACTIVE=0
-    if meta_has; then
-        SELF_PORT=$(kv_get "$META_FILE" PORT)
-        svc_is_active && SELF_ACTIVE=1
-    fi
     case "$PROTO" in
         ss)       wizard_run step_ss_method step_listen step_port step_remark ;;
         vless)    wizard_run step_transport step_sec step_vless_secret step_cert \
@@ -1854,13 +1983,15 @@ menu_inbound_create() {
 }
 
 # ---------- §16 视图 ----------
+# 显示当前 INB_ID 对应的入站
 view_inbound() {
-    if ! meta_has; then
+    if ! inb_exists "${INB_ID:-}"; then
         callout info "当前没有入站。"
         return 1
     fi
     meta_load
-    title "当前入站"
+    scr_clear
+    title "入站详情"
     _pl=$(proto_label "$PROTO") || _pl=$PROTO
     row "协议" "$_pl"
     row "标签" "$TAG"
@@ -1891,16 +2022,55 @@ menu_install() {
     done
 }
 
+# 列出全部入站：序号 标签（proto:port）
+inb_list() {
+    _n=0
+    for _id in $(inb_ids); do
+        _n=$((_n + 1))
+        printf '  %d) %s\n' "$_n" "$(inb_summary "$_id")"
+    done
+    [ "$_n" -gt 0 ]
+}
+
+# 按序号取入站 id 到 INB_ID
+inb_pick() {
+    _n=0
+    for _id in $(inb_ids); do
+        _n=$((_n + 1))
+        [ "$_n" -eq "$1" ] && { INB_ID=$_id; return 0; }
+    done
+    return 1
+}
+
+# 选择一个入站；成功时 INB_ID 有效
+inb_choose() {
+    _total=$(inb_count)
+    [ "$_total" -gt 0 ] || { callout info "当前没有入站。"; return 1; }
+    [ "$_total" = 1 ] && { inb_pick 1; return 0; }
+    msg "  已有入站："
+    inb_list
+    while :; do
+        ask "请选择" "1" || return 1
+        num_norm "$REPLY" || { callout warning "请输入 1-$_total。"; continue; }
+        if [ "$REPLY" -lt 1 ] || [ "$REPLY" -gt "$_total" ]; then
+            callout warning "请输入 1-$_total。"
+            continue
+        fi
+        inb_pick "$REPLY"
+        return 0
+    done
+}
+
 menu_inbound() {
     while :; do
         redraw
         title "入站管理"
-        if meta_has; then
-            row "当前" "$(kv_get "$META_FILE" TAG)（$(meta_inbound_id)）"
-        else
-            row "当前" "无入站"
+        _cnt=$(inb_count)
+        row "入站" "$_cnt 个"
+        if [ "$_cnt" -gt 0 ]; then
+            inb_list
         fi
-        menu "返回" 0 "新建入站（替换现有）" "查看入站与分享链接" "删除入站" || { CLEAR_NEXT=1; return 0; }
+        menu "返回" 0 "新建入站" "查看入站与分享链接" "删除入站" || { CLEAR_NEXT=1; return 0; }
         CLEAR_NEXT=0
         case "$REPLY" in
             1)
@@ -1908,10 +2078,7 @@ menu_inbound() {
                     callout warning "尚未安装 Xray-core。"
                     pause; continue
                 fi
-                if meta_has && ! confirm "单入站模式：新建将替换现有入站（$(kv_get "$META_FILE" TAG)），继续？" n; then
-                    continue
-                fi
-                if menu_inbound_create && meta_has; then
+                if menu_inbound_create; then
                     if ! svc_is_active; then
                         callout info "入站已创建，服务尚未启动。"
                         if confirm "启动服务？" y; then
@@ -1928,7 +2095,11 @@ menu_inbound() {
                 fi
                 pause
                 ;;
-            2) view_inbound; pause ;;
+            2)
+                inb_choose || { pause; continue; }
+                view_inbound
+                pause
+                ;;
             3) delete_inbound; pause ;;
         esac
     done
@@ -1995,8 +2166,8 @@ menu_service() {
                     callout danger "服务重启失败，请查看日志。"
                 fi
                 pause ;;
-            4) svc_status_text; pause ;;
-            5) svc_logs; pause ;;
+            4) scr_clear; title "服务状态"; svc_status_text; pause ;;
+            5) scr_clear; title "服务日志"; svc_logs; pause ;;
         esac
     done
 }
@@ -2046,9 +2217,8 @@ main_menu() {
 status_line() {
     if [ -x "$XRAY_BIN" ]; then
         _st="未运行"; svc_is_active && _st="运行中"
-        _inb=$(meta_inbound_id) || _inb="无"
         xray_version_load
-        printf '%s  核心 %s   服务 %s   入站 %s%s\n' "$C_DIM" "${XRAY_VER:-未知}" "$_st" "$_inb" "$C_RESET"
+        printf '%s  核心 %s   服务 %s   入站 %s 个%s\n' "$C_DIM" "${XRAY_VER:-未知}" "$_st" "$(inb_count)" "$C_RESET"
     else
         printf '%s  未安装 Xray-core%s\n' "$C_DIM" "$C_RESET"
     fi
@@ -2063,14 +2233,13 @@ xray_version_load() {
 }
 
 delete_inbound() {
-    if ! meta_has; then
-        callout info "当前没有入站。"
-        return 1
-    fi
-    callout warning "即将删除：$(kv_get "$META_FILE" TAG)"
+    inb_choose || return 1
+    TX_INB_ID=$INB_ID
+    callout warning "即将删除：$(inb_summary "$TX_INB_ID")"
     confirm "确认删除？" n || return 1
     apply_change delete || return 1
     callout tip "入站已删除。"
+    INB_ID=""
 }
 
 # 安装 / 更新
@@ -2124,6 +2293,7 @@ main() {
     mkdir -p "$CONF_DIR" "$STAGE_DIR" "$LOG_DIR"
     chmod 700 "$CONF_DIR" "$STAGE_DIR" 2>/dev/null
     probe_all
+    migrate_meta || callout warning "旧入站文件迁移失败，请检查 $CONF_DIR 权限。"
     state_load || true
     cert_resolve || true
     trap on_exit EXIT
