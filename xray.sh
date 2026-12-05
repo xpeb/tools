@@ -730,11 +730,23 @@ combo_check() {
 }
 
 # 入站详情中协议相关字段
+# 证书模式的可读名
+cert_mode_label() {
+    case "${1:-}" in
+        selfsigned) printf '自签名' ;;
+        custom)     printf '自定义' ;;
+        external)   printf '外部签发' ;;
+        '')         printf '无' ;;
+        *)          printf '%s' "$1" ;;
+    esac
+}
+
 proto_view_body() {
     case "$PROTO" in
         ss)
             row "加密" "$SS_METHOD"
             row "密码" "$SS_PASS"
+            row "网络" "${SS_NETWORK:-tcp,udp}"
             ;;
         vless)
             row "传输" "$TRANSPORT"
@@ -745,13 +757,25 @@ proto_view_body() {
                 row "目标" "$REALITY_TARGET"
                 row "SNI" "$SNI"
                 row "公钥" "$REALITY_PUB"
+                row "私钥" "$REALITY_PRIV"
                 row "ShortId" "$REALITY_SID"
             fi
             if [ -n "$ENC_DEC" ]; then
                 row "ENC 模式" "${ENC_MODE:-x25519}"
+                row "ENC 解密串" "$ENC_DEC"
                 row "ENC 加密串" "$ENC_ENC"
             fi
-            [ -n "$CERT_PATH" ] && [ "$SEC" = tls ] && row "证书" "$CERT_PATH"
+            if [ "$SEC" = tls ]; then
+                row "域名" "${SNI:-$DOMAIN}"
+                row "证书" "$(cert_mode_label "$CERT_MODE")"
+                row "证书文件" "$CERT_PATH"
+                row "私钥文件" "$KEY_PATH"
+                if [ "$ALPN_H3" = 1 ]; then
+                    row "ALPN" "h3"
+                else
+                    row "ALPN" "h2, http/1.1"
+                fi
+            fi
             if [ "$TRANSPORT" = xhttp ]; then
                 row "路径" "$XHTTP_PATH"
                 [ -n "$XHTTP_HOST" ] && row "Host" "$XHTTP_HOST"
@@ -763,8 +787,12 @@ proto_view_body() {
             row "传输" "Hysteria（HTTP/3）"
             row "安全" "tls"
             row "认证码" "$HY_AUTH"
-            row "证书" "$CERT_PATH"
-            row "SNI" "$SNI"
+            row "域名" "${SNI:-$DOMAIN}"
+            row "证书" "$(cert_mode_label "$CERT_MODE")"
+            row "证书文件" "$CERT_PATH"
+            row "私钥文件" "$KEY_PATH"
+            row "UDP 空闲" "${HY_UDP_IDLE:-60} 秒"
+            row "伪装" "${HY_MASQ:-404}（返回 404）"
             ;;
     esac
 }
@@ -850,12 +878,22 @@ build_inbound_json() {
 }
 
 # build_config [输出文件] [入站目录]：遍历全部入站生成配置；默认 $CONF_FILE / $INB_DIR
+# 全局段：日志 / DNS / 策略 / 路由（对所有入站生效）
+# 不依赖 geoip/geosite 数据文件（本脚本不安装），私网与保留地址用显式 CIDR
+build_config_common() {
+    printf '{"log":{"loglevel":"warning","error":"%s/xray.log"},\n' "$LOG_DIR"
+    printf '"dns":{"servers":["1.1.1.1","223.5.5.5"],"queryStrategy":"UseIP","disableCache":false},\n'
+    printf '"policy":{"levels":{"0":{"handshake":4,"connIdle":300,"uplinkOnly":2,"downlinkOnly":5,"bufferSize":512}},"system":{"statsInboundUplink":false,"statsInboundDownlink":false}},\n'
+    printf '"routing":{"domainStrategy":"IPIfNonMatch","rules":['
+    printf '{"type":"field","ip":["127.0.0.0/8","10.0.0.0/8","172.16.0.0/12","192.168.0.0/16","169.254.0.0/16","::1/128","fc00::/7","fe80::/10"],"outboundTag":"blocked"}]},\n'
+}
+
 build_config() {
     _out=${1:-$CONF_FILE}
     _src=${2:-$INB_DIR}
     _sep=""
     {
-        printf '{"log":{"loglevel":"warning","error":"%s/xray.log"},\n' "$LOG_DIR"
+        build_config_common
         printf '"inbounds":['
         for _id in $(inb_ids "$_src"); do
             # 子 shell 载入，避免污染调用方的表单状态
@@ -867,7 +905,8 @@ build_config() {
             printf '%s%s' "$_sep" "$_json"
             _sep=","
         done
-        printf '],\n"outbounds":[{"protocol":"freedom"}]}\n'
+        printf '],\n'
+        printf '"outbounds":[{"protocol":"freedom","tag":"direct"},{"protocol":"blackhole","tag":"blocked"}]}\n'
     } > "$_out"
 }
 
@@ -1938,20 +1977,35 @@ step_hysteria_auth() {
 form_summary() {
     title "配置确认"
     row "协议" "$(proto_label "$PROTO")"
+    row "端口" "$PORT（$(proto_socket "$PROTO")）"
+    row "监听" "$(ip_authority "$LISTEN")"
     case "$PROTO" in
+        ss)
+            row "加密" "$SS_METHOD"
+            row "网络" "${SS_NETWORK:-tcp,udp}"
+            ;;
         vless)
             row "传输" "$TRANSPORT"
             row "安全" "$SEC"
             [ -n "$ENC_DEC" ] && row "ENC" "${ENC_MODE:-x25519}"
+            if [ "$TRANSPORT" = xhttp ]; then
+                row "路径" "$XHTTP_PATH"
+                [ -n "$XHTTP_HOST" ] && row "Host" "$XHTTP_HOST"
+                row "模式" "$XHTTP_MODE"
+                [ "$ALPN_H3" = 1 ] && row "HTTP/3" "已启用（UDP）"
+            fi
             ;;
         hysteria)
             row "传输" "Hysteria（HTTP/3）"
             row "安全" "tls"
+            row "UDP 空闲" "${HY_UDP_IDLE:-60} 秒"
             ;;
     esac
-    row "监听" "$(ip_authority "$LISTEN"):$PORT"
-    [ "$PROTO" = ss ] && row "加密" "$SS_METHOD"
-    cert_needed && row "证书" "${CERT_MODE:-无}"
+    if cert_needed; then
+        row "域名" "${SNI:-$DOMAIN}"
+        row "证书" "$(cert_mode_label "$CERT_MODE")"
+    fi
+    row "标签" "$TAG"
     row "备注" "$REMARK"
     return 0
 }
@@ -1993,9 +2047,10 @@ view_inbound() {
     scr_clear
     title "入站详情"
     _pl=$(proto_label "$PROTO") || _pl=$PROTO
+    row "编号" "$INB_ID"
     row "协议" "$_pl"
     row "标签" "$TAG"
-    row "监听" "$(ip_authority "$LISTEN"):$PORT"
+    row "监听" "$(ip_authority "$LISTEN"):$PORT（$(proto_socket "$PROTO")）"
     proto_view_body
     hr
     row "备注" "$REMARK"
