@@ -1171,7 +1171,7 @@ link_of() {
       if [ "$proto" = hysteria2 ] && [ -n "$obfs_type" ]; then
         q+="&obfs=$obfs_type&obfs-password=$(urlenc "$obfs_pw")"
       fi
-      [ "$proto" = hysteria2 ] && [ -n "$hop" ] && q+="&mport=$hop"
+      [ "$proto" = hysteria2 ] && [ -n "$hop" ] && port="$port,$hop"
       echo "$proto://$(urlenc "$cred")@$uh:$port/?$q#$name" ;;
     snell)
       if [ "$snell_obfs" = http ]; then

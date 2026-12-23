@@ -429,7 +429,6 @@ meta_move() {
     && mv -f "$META.tmp" "$META"; then return 0; fi
   rm -f "$META.tmp"; return 1
 }
-host_meta() { jq -nc --arg h "$CERT_DOMAIN" '{host:$h}'; }
 
 # ── 端口 ──
 port_used() {
@@ -834,7 +833,6 @@ menu_edit() {
         new=$(jq --arg t "$tag" --arg c "$CERTS/$CERT_DOMAIN.crt" --arg k "$CERTS/$CERT_DOMAIN.key" '
           .inbounds |= map(if .tag==$t then .streamSettings.tlsSettings.certificates=[{certificateFile:$c,keyFile:$k}] else . end)' "$CFG")
         cfg_commit "$new" || continue
-        meta_edit --arg t "$tag" --arg h "$CERT_DOMAIN" '.[$t] = ((.[$t] // {}) + {host:$h})'
         ok "证书已更换"
         reload
         ;;
@@ -990,9 +988,9 @@ add_vless() {
       ib=$(jq -c --argjson t "$(tls_json '["h2","http/1.1"]' "$tlsmin")" \
         '.streamSettings.security="tls" | .streamSettings.tlsSettings=$t' <<<"$ib")
       if [ "$sec" = tlsenc ]; then
-        m=$(jq -nc --arg h "$CERT_DOMAIN" --arg e "$ENC" '{host:$h,enc:$e}')
+        m=$(jq -nc --arg e "$ENC" '{enc:$e}')
       else
-        m=$(host_meta)
+        m='{}'
       fi ;;
     enc)
       m=$(jq -nc --arg e "$ENC" '{enc:$e}') ;;
@@ -1030,7 +1028,7 @@ add_hy2() {
      streamSettings:{method:"hysteria",security:"tls",tlsSettings:$tls,
                      hysteriaSettings:{version:2}},
      sniffing:$sn}')
-  commit_inbound "$tag" "$ib" "$(host_meta)"
+  commit_inbound "$tag" "$ib" '{}'
 }
 
 menu_add() {
@@ -1052,7 +1050,9 @@ link_of() {
     | [ $i.protocol, ($i.port|tostring),
         ($u.id // $u.auth // ""), ($u.flow // ""),
         ($s.security // "none"), ($s.method // ""), ($s.xhttpSettings.path // ""),
-        ($s.realitySettings.serverNames[0] // $x.host // ""), ($s.realitySettings.shortIds[0] // ""),
+        (if ($s.security // "") == "reality" then ($s.realitySettings.serverNames[0] // "")
+          else (($s.tlsSettings.certificates[0].certificateFile // "") | split("/") | last // "" | sub("\\.crt$"; "")) end),
+        ($s.realitySettings.shortIds[0] // ""),
         ($x.pbk // ""), ($x.enc // "none"),
         ($i.settings.method // ""), ($i.settings.password // ""), ($x.hop // "") ] | .[]' "$CFG" "$META")
   [ -n "$proto" ] || return 1
@@ -1079,14 +1079,16 @@ link_of() {
         q+="&insecure=1"
         [ -n "$pin" ] && q+="&pinSHA256=$pin"
       fi
-      [ -n "$hop" ] && q+="&mport=$hop"
+      [ -n "$hop" ] && port="$port,$hop"
       echo "hysteria2://$(urlenc "$cred")@$host:$port/?$q#$name" ;;
   esac
 }
 
 show_link() {
   local tag=$1 mode desc port mh h hs=() sfx hop
-  IFS=$'\t' read -r mode desc port mh < <(jq -rs --arg t "$tag" "$LMODE_DEF"'(.[1][$t].host // "") as $h | .[0].inbounds[]|select(.tag==$t)|
+  IFS=$'\t' read -r mode desc port mh < <(jq -rs --arg t "$tag" "$LMODE_DEF"'.[0].inbounds[]|select(.tag==$t)|
+    (if (.streamSettings.security // "") == "reality" then ""
+      else ((.streamSettings.tlsSettings.certificates[0].certificateFile // "") | split("/") | last // "" | sub("\\.crt$"; "")) end) as $h |
     [ lmode,
       (if .protocol=="vless" then
          "VLESS · \((.streamSettings.method // "")|ascii_upcase) · " +
