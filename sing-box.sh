@@ -342,9 +342,13 @@ reload() {
     return 0
   fi
   svc_enable
-  svc "${1:-restart}"
-  sleep 2
-  if is_up; then ok "运行中"; else err "启动失败"; return 1; fi
+  svc "${1:-restart}" || warn "服务重启命令返回异常"
+  local i
+  for i in 1 2 3 4 5; do
+    sleep 1
+    if is_up; then ok "运行中"; return 0; fi
+  done
+  err "启动失败"; return 1
 }
 
 # ── 安装 / 配置 ──
@@ -381,7 +385,7 @@ core_install() {
   [ -n "$f" ] || { err "下载失败或无法运行"; rm -rf "$tmp"; return 1; }
   [ -n "$want" ] || warn "无官方 SHA256，跳过校验"
   mkdir -p "$DIR" "$CERTS"
-  install -m 755 "$f" "$BIN.new" && mv -f "$BIN.new" "$BIN" || { err "安装失败"; rm -rf "$tmp" "$BIN.new"; return 1; }
+  if ! { install -m 755 "$f" "$BIN.new" && mv -f "$BIN.new" "$BIN"; }; then err "安装失败"; rm -rf "$tmp" "$BIN.new"; return 1; fi
   rm -rf "$tmp"
   fix_perms; refresh_ver
   ok "已安装 v$XVER"
@@ -432,7 +436,7 @@ cfg_commit() {
 }
 
 meta_edit() {
-  if jq "$@" "$META" >"$META.tmp"; then mv -f "$META.tmp" "$META"; else rm -f "$META.tmp"; return 1; fi
+  if jq "$@" "$META" >"$META.tmp" && [ -s "$META.tmp" ]; then mv -f "$META.tmp" "$META"; else rm -f "$META.tmp"; return 1; fi
 }
 meta_set()  { meta_edit --arg t "$1" --argjson m "$2" '.[$t]=$m'; }
 meta_del()  { meta_edit --arg t "$1" 'del(.[$t])'; }
@@ -535,7 +539,7 @@ hop_conflict() {
     if [ "$p" -ge "$a" ] && [ "$p" -le "$b" ]; then bad "范围包含入站 $t 的端口 $p"; return 0; fi
   done < <(jq -r '.inbounds[] | select(.type=="hysteria2" or .type=="shadowsocks") | "\(.tag)\t\(.listen_port)"' "$CFG" 2>/dev/null)
   while IFS=$'\t' read -r t h; do
-    [ -n "$t" ] && [ -n "$h" ] || continue
+    if [ -z "$t" ] || [ -z "$h" ]; then continue; fi
     [ "$t" = "$tag" ] && continue
     if [ "$a" -le "${h#*-}" ] && [ "${h%-*}" -le "$b" ]; then bad "范围与入站 $t 的端口跳跃重叠"; return 0; fi
   done < <(jq -r 'to_entries[] | select(.value|type=="object") | "\(.key)\t\(.value.hop // "")"' "$META" 2>/dev/null)
@@ -579,7 +583,7 @@ cert_import() {
   local d c k
   ask_domain d || return 1
   ask c "证书（fullchain）" ""; ask k "私钥" ""
-  [ -f "$c" ] && [ -f "$k" ] || { err "文件不存在"; return 1; }
+  if [ ! -f "$c" ] || [ ! -f "$k" ]; then err "文件不存在"; return 1; fi
   openssl x509 -in "$c" -noout 2>/dev/null || { err "证书格式无效"; return 1; }
   openssl x509 -in "$c" -noout -checkhost "$d" >/dev/null 2>&1 || { err "证书与域名 $d 不匹配"; return 1; }
   [ "$(openssl x509 -in "$c" -noout -pubkey 2>/dev/null)" = "$(openssl pkey -in "$k" -pubout 2>/dev/null)" ] \
@@ -738,11 +742,12 @@ menu_edit() {
   pick_tag || return
   tag=$PICKED
   while :; do
-    proto=$(jq -r --arg t "$tag" '.inbounds[]|select(.tag==$t)|.type' "$CFG")
-    port=$(jq -r --arg t "$tag" '.inbounds[]|select(.tag==$t)|.listen_port' "$CFG")
-    net=$(jq -r --arg t "$tag" '.inbounds[]|select(.tag==$t)|(.transport.type // (if .type=="vless" then "tcp" else "" end))' "$CFG")
-    sec=$(jq -r --arg t "$tag" '.inbounds[]|select(.tag==$t)|(if .tls.reality.enabled==true then "reality" elif .tls.enabled==true then "tls" else "" end)' "$CFG" 2>/dev/null)
-    [ -n "$proto" ] && [ -n "$port" ] || { err "入站不存在"; return 1; }
+    local proto port net sec ver
+    IFS='|' read -r proto port net sec ver < <(jq -r --arg t "$tag" '.inbounds[]|select(.tag==$t)|[
+      .type, .listen_port, (.transport.type // (if .type=="vless" then "tcp" else "" end)),
+      (if .tls.reality.enabled==true then "reality" elif .tls.enabled==true then "tls" else "" end),
+      (.version // "")] | join("|")' "$CFG")
+    if [ -z "$proto" ] || [ -z "$port" ]; then err "入站不存在"; return 1; fi
 
     opts=("修改端口"); acts=(port)
     case $proto in
@@ -766,7 +771,7 @@ menu_edit() {
         ;;
       snell)
         opts+=("重置 PSK"); acts+=(pw)
-        if [ "$(jq -r --arg t "$tag" '.inbounds[]|select(.tag==$t)|.version // empty' "$CFG")" = 5 ]; then
+        if [ "$ver" = 5 ]; then
           opts+=("修改混淆"); acts+=(obfs)
         else
           opts+=("修改加密模式"); acts+=(mode)
@@ -928,9 +933,10 @@ menu_edit() {
             hop_conflict "$tag" "$port" "$h" && continue
             nft_install || break
           fi
-          meta_edit --arg t "$tag" --arg h "$h" '.[$t] = ((.[$t] // {}) + {hop:$h})' || break
+          prev=$(jq -c --arg t "$tag" '.[$t] // null' "$META") || break
+          meta_edit --arg t "$tag" --arg h "$h" 'if $h == "" then (del(.[$t].hop) | (if .[$t] == {} then del(.[$t]) else . end)) else (.[$t] = ((.[$t] // {}) + {hop:$h})) end' || break
           if ! relay_apply_rules; then
-            meta_edit --arg t "$tag" --arg h "$cur" 'if $h=="" then .[$t] |= del(.hop) else .[$t].hop=$h end' || true
+            meta_edit --arg t "$tag" --argjson prev "$prev" 'if $prev == null then del(.[$t]) else .[$t]=$prev end' || true
             relay_apply_rules >/dev/null 2>&1 || true
             break
           fi
@@ -1228,7 +1234,7 @@ show_link() {
     if [ "$ty" = anytls ]; then
       warn "自签证书（$mh）：仅 insecure=1"
     else
-      warn "自签证书（$mh）：已附指纹，需允许不安全连接"
+      warn "自签证书（$mh）：已附证书指纹，旧客户端不支持时开启不安全连接"
     fi
   fi
   inf "请确保防火墙已放行对应端口"
@@ -1327,7 +1333,7 @@ menu_svc() {
 }
 
 menu_update() {
-  local tag
+  local tag oldbin was_up=0
   screen "更新内核"
   tag=$(latest_tag) || { err "获取版本失败"; return; }
   refresh_ver
@@ -1335,9 +1341,18 @@ menu_update() {
     ok "已是最新版本 v$XVER"; return
   fi
   dim "v${XVER:-?} → $tag"
-  core_install "$tag" || return
-  svc_write
-  reload
+  oldbin=$DIR/.sb.prev
+  rm -f "$oldbin"
+  if [ -f "$BIN" ]; then cp -p "$BIN" "$oldbin" || { err "备份旧内核失败"; return; }; fi
+  is_up && was_up=1
+  if ! core_install "$tag"; then rm -f "$oldbin"; return; fi
+  if svc_write && reload; then
+    rm -f "$oldbin"
+  else
+    [ -s "$oldbin" ] && { mv -f "$oldbin" "$BIN"; fix_perms || true; }
+    if [ $was_up = 1 ]; then reload >/dev/null 2>&1 || warn "回退后旧内核恢复失败"; fi
+    err "更新后应用失败，已恢复原内核"
+  fi
 }
 
 acme_cron() { crontab -l 2>/dev/null | grep -qF "$ACME_HOME"; }
@@ -1723,15 +1738,27 @@ relay_del() {
   for idx in "${!arr[@]}"; do
     [ "$idx" -eq "$((c - 1))" ] || out+=("${arr[$idx]}")
   done
+  cp -f "$RELAY_CONF" "$RELAY_CONF.bak" 2>/dev/null || : > "$RELAY_CONF.bak"
   if [ ${#out[@]} -gt 0 ]; then printf '%s\n' "${out[@]}" > "$RELAY_CONF"; else : > "$RELAY_CONF"; fi
-  relay_apply_rules || return 1
+  if ! relay_apply_rules; then
+    cp -f "$RELAY_CONF.bak" "$RELAY_CONF"; rm -f "$RELAY_CONF.bak"
+    relay_apply_rules >/dev/null 2>&1 || true
+    return 1
+  fi
+  rm -f "$RELAY_CONF.bak"
   ok "已删除"
 }
 
 relay_clear() {
   yn "确认清除全部中转规则？" n || return
+  cp -f "$RELAY_CONF" "$RELAY_CONF.bak" 2>/dev/null || : > "$RELAY_CONF.bak"
   : > "$RELAY_CONF"
-  relay_apply_rules || return 1
+  if ! relay_apply_rules; then
+    cp -f "$RELAY_CONF.bak" "$RELAY_CONF"; rm -f "$RELAY_CONF.bak"
+    relay_apply_rules >/dev/null 2>&1 || true
+    return 1
+  fi
+  rm -f "$RELAY_CONF.bak"
   ok "已清除"
 }
 

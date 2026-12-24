@@ -344,9 +344,13 @@ reload() {
     return 0
   fi
   svc_enable
-  svc "${1:-restart}"
-  sleep 2
-  if is_up; then ok "运行中"; else err "启动失败"; return 1; fi
+  svc "${1:-restart}" || warn "服务重启命令返回异常"
+  local i
+  for i in 1 2 3 4 5; do
+    sleep 1
+    if is_up; then ok "运行中"; return 0; fi
+  done
+  err "启动失败"; return 1
 }
 
 # ── 安装 / 配置 ──
@@ -418,7 +422,7 @@ cfg_commit() {
 }
 
 meta_edit() {
-  if jq "$@" "$META" >"$META.tmp"; then mv -f "$META.tmp" "$META"; else rm -f "$META.tmp"; return 1; fi
+  if jq "$@" "$META" >"$META.tmp" && [ -s "$META.tmp" ]; then mv -f "$META.tmp" "$META"; else rm -f "$META.tmp"; return 1; fi
 }
 meta_set()  { meta_edit --arg t "$1" --argjson m "$2" '.[$t]=$m'; }
 meta_del()  { meta_edit --arg t "$1" 'del(.[$t])'; }
@@ -521,7 +525,7 @@ hop_conflict() {
     if [ "$p" -ge "$a" ] && [ "$p" -le "$b" ]; then bad "范围包含入站 $t 的端口 $p"; return 0; fi
   done < <(jq -r '.inbounds[] | select(.protocol=="hysteria" or .protocol=="shadowsocks") | "\(.tag)\t\(.port)"' "$CFG" 2>/dev/null)
   while IFS=$'\t' read -r t h; do
-    [ -n "$t" ] && [ -n "$h" ] || continue
+    if [ -z "$t" ] || [ -z "$h" ]; then continue; fi
     [ "$t" = "$tag" ] && continue
     if [ "$a" -le "${h#*-}" ] && [ "${h%-*}" -le "$b" ]; then bad "范围与入站 $t 的端口跳跃重叠"; return 0; fi
   done < <(jq -r 'to_entries[] | select(.value|type=="object") | "\(.key)\t\(.value.hop // "")"' "$META" 2>/dev/null)
@@ -574,7 +578,7 @@ cert_import() {
   local d c k
   ask_domain d || return 1
   ask c "证书（fullchain）" ""; ask k "私钥" ""
-  [ -f "$c" ] && [ -f "$k" ] || { err "文件不存在"; return 1; }
+  if [ ! -f "$c" ] || [ ! -f "$k" ]; then err "文件不存在"; return 1; fi
   openssl x509 -in "$c" -noout 2>/dev/null || { err "证书格式无效"; return 1; }
   openssl x509 -in "$c" -noout -checkhost "$d" >/dev/null 2>&1 || { err "证书与域名 $d 不匹配"; return 1; }
   [ "$(openssl x509 -in "$c" -noout -pubkey 2>/dev/null)" = "$(openssl pkey -in "$k" -pubout 2>/dev/null)" ] \
@@ -743,12 +747,11 @@ menu_edit() {
   pick_tag || return
   tag=$PICKED
   while :; do
-    proto=$(jq -r --arg t "$tag" '.inbounds[]|select(.tag==$t)|.protocol' "$CFG")
-    port=$(jq -r --arg t "$tag" '.inbounds[]|select(.tag==$t)|.port' "$CFG")
-    net=$(jq -r --arg t "$tag" '.inbounds[]|select(.tag==$t)|(.streamSettings.method // "")' "$CFG")
-    sec=$(jq -r --arg t "$tag" '.inbounds[]|select(.tag==$t)|(.streamSettings.security // "")' "$CFG")
-    dec=$(jq -r --arg t "$tag" '.inbounds[]|select(.tag==$t)|(.settings.decryption // "none")' "$CFG")
-    [ -n "$proto" ] && [ -n "$port" ] || { err "入站不存在"; return 1; }
+    local proto port net sec dec
+    IFS='|' read -r proto port net sec dec < <(jq -r --arg t "$tag" '.inbounds[]|select(.tag==$t)|[
+      .protocol, .port, (.streamSettings.method // ""), (.streamSettings.security // ""),
+      (.settings.decryption // "none")] | join("|")' "$CFG")
+    if [ -z "$proto" ] || [ -z "$port" ]; then err "入站不存在"; return 1; fi
 
     opts=("修改端口"); acts=(port)
     case $proto in
@@ -795,7 +798,7 @@ menu_edit() {
         new=$(jq --arg old "$tag" --arg new "$newtag" --argjson np "$newport" '
           .inbounds |= map(if .tag==$old then
             .tag=$new | .port=$np
-            | (if ((.settings.users? // null) != null) then .settings.users |= map(if ((.email? // "") == $old) then .email=$new else . end) else . end)
+            | (if ((.settings.clients? // null) != null) then .settings.clients |= map(if ((.email? // "") == $old) then .email=$new else . end) else . end)
           else . end)' "$CFG")
         cfg_commit "$new" || continue
         [ "$newtag" != "$tag" ] && meta_move "$tag" "$newtag"
@@ -847,7 +850,7 @@ menu_edit() {
         ;;
       uuid)
         id=$(cat /proc/sys/kernel/random/uuid)
-        new=$(jq --arg t "$tag" --arg v "$id" '.inbounds |= map(if .tag==$t then .settings.users[0].id=$v else . end)' "$CFG")
+        new=$(jq --arg t "$tag" --arg v "$id" '.inbounds |= map(if .tag==$t then .settings.clients[0].id=$v else . end)' "$CFG")
         cfg_commit "$new" || continue
         ok "UUID 已重置"
         reload
@@ -877,9 +880,10 @@ menu_edit() {
             hop_conflict "$tag" "$port" "$h" && continue
             nft_install || break
           fi
-          meta_edit --arg t "$tag" --arg h "$h" '.[$t] = ((.[$t] // {}) + {hop:$h})' || break
+          prev=$(jq -c --arg t "$tag" '.[$t] // null' "$META") || break
+          meta_edit --arg t "$tag" --arg h "$h" 'if $h == "" then (del(.[$t].hop) | (if .[$t] == {} then del(.[$t]) else . end)) else (.[$t] = ((.[$t] // {}) + {hop:$h})) end' || break
           if ! relay_apply_rules; then
-            meta_edit --arg t "$tag" --arg h "$cur" 'if $h=="" then .[$t] |= del(.hop) else .[$t].hop=$h end' || true
+            meta_edit --arg t "$tag" --argjson prev "$prev" 'if $prev == null then del(.[$t]) else .[$t]=$prev end' || true
             relay_apply_rules >/dev/null 2>&1 || true
             break
           fi
@@ -973,7 +977,7 @@ add_vless() {
   ib=$(jq -nc --arg tag "$tag" --argjson port "$port" --arg id "$id" --arg flow "$flow" \
         --arg dec "$dec" --arg net "$net" --argjson sn "$SNIFF" '
     {tag:$tag, port:$port, protocol:"vless",
-     settings:{users:[({id:$id,email:$tag} + (if $flow!="" then {flow:$flow} else {} end))], decryption:$dec},
+     settings:{clients:[({id:$id,email:$tag} + (if $flow!="" then {flow:$flow} else {} end))], decryption:$dec},
      streamSettings:{method:$net}, sniffing:$sn}')
   [ "$net" = xhttp ] && ib=$(jq -c --arg p "$path" '.streamSettings.xhttpSettings={path:$p,mode:"auto"}' <<<"$ib")
 
@@ -1046,7 +1050,7 @@ link_of() {
     read -r sni; read -r sid; read -r pbk; read -r enc; read -r ssm; read -r ssp; read -r hop
   } < <(jq -rs --arg t "$tag" '
     (.[0].inbounds[]|select(.tag==$t)) as $i | (.[1][$t] // {}) as $x
-    | $i.streamSettings as $s | $i.settings.users[0] as $u
+    | $i.streamSettings as $s | (if $i.protocol == "vless" then $i.settings.clients[0] else $i.settings.users[0] end) as $u
     | [ $i.protocol, ($i.port|tostring),
         ($u.id // $u.auth // ""), ($u.flow // ""),
         ($s.security // "none"), ($s.method // ""), ($s.xhttpSettings.path // ""),
@@ -1127,7 +1131,7 @@ show_link() {
     fi
     say "$(link_of "$tag" "$h" "$sfx")"
   done
-  [ -n "$mh" ] && is_self "$CERTS/$mh.crt" && warn "自签证书（$mh）：已附指纹，需允许不安全连接"
+  [ -n "$mh" ] && is_self "$CERTS/$mh.crt" && warn "自签证书（$mh）：已附证书指纹（pcs），旧客户端不支持时开启不安全连接"
   inf "请确保防火墙已放行对应端口"
 }
 
@@ -1224,7 +1228,7 @@ menu_svc() {
 }
 
 menu_update() {
-  local tag
+  local tag oldbin was_up=0
   screen "更新内核"
   tag=$(latest_tag) || { err "获取版本失败"; return; }
   refresh_ver
@@ -1232,9 +1236,18 @@ menu_update() {
     ok "已是最新版本 v$XVER"; return
   fi
   dim "v${XVER:-?} → $tag"
-  xray_install "$tag" || return
-  svc_write
-  reload
+  oldbin=$DIR/.xray.prev
+  rm -f "$oldbin"
+  if [ -f "$BIN" ]; then cp -p "$BIN" "$oldbin" || { err "备份旧内核失败"; return; }; fi
+  is_up && was_up=1
+  if ! xray_install "$tag"; then rm -f "$oldbin"; return; fi
+  if svc_write && reload; then
+    rm -f "$oldbin"
+  else
+    [ -s "$oldbin" ] && { mv -f "$oldbin" "$BIN"; fix_perms || true; }
+    if [ $was_up = 1 ]; then reload >/dev/null 2>&1 || warn "回退后旧内核恢复失败"; fi
+    err "更新后应用失败，已恢复原内核"
+  fi
 }
 
 acme_cron() { crontab -l 2>/dev/null | grep -qF "$ACME_HOME"; }
@@ -1622,15 +1635,27 @@ relay_del() {
   for idx in "${!arr[@]}"; do
     [ "$idx" -eq "$((c - 1))" ] || out+=("${arr[$idx]}")
   done
+  cp -f "$RELAY_CONF" "$RELAY_CONF.bak" 2>/dev/null || : > "$RELAY_CONF.bak"
   if [ ${#out[@]} -gt 0 ]; then printf '%s\n' "${out[@]}" > "$RELAY_CONF"; else : > "$RELAY_CONF"; fi
-  relay_apply_rules || return 1
+  if ! relay_apply_rules; then
+    cp -f "$RELAY_CONF.bak" "$RELAY_CONF"; rm -f "$RELAY_CONF.bak"
+    relay_apply_rules >/dev/null 2>&1 || true
+    return 1
+  fi
+  rm -f "$RELAY_CONF.bak"
   ok "已删除"
 }
 
 relay_clear() {
   yn "确认清除全部中转规则？" n || return
+  cp -f "$RELAY_CONF" "$RELAY_CONF.bak" 2>/dev/null || : > "$RELAY_CONF.bak"
   : > "$RELAY_CONF"
-  relay_apply_rules || return 1
+  if ! relay_apply_rules; then
+    cp -f "$RELAY_CONF.bak" "$RELAY_CONF"; rm -f "$RELAY_CONF.bak"
+    relay_apply_rules >/dev/null 2>&1 || true
+    return 1
+  fi
+  rm -f "$RELAY_CONF.bak"
   ok "已清除"
 }
 
