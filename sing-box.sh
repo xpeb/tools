@@ -41,7 +41,7 @@ else
 fi
 
 cls()  { printf '\033[H\033[2J'; }
-mkhr() { local i; HRS=; for ((i=0; i<$1; i++)); do HRS+=─; done; }
+mkhr() { printf -v HRS '%*s' "$1" ''; HRS=${HRS// /─}; }
 hr()   { printf '%s%s%s\n' "$D" "$HRS" "$N"; }
 say()  { printf '%s\n' "$*"; BUF+="$*"$'\n'; }
 rule() { say "$D$HRS$N"; }
@@ -55,14 +55,7 @@ kv()   { say "$(row "$@")"; }
 bad()  { printf '%s✗%s %s\n' "$R" "$N" "$*" >&2; }
 pipe_say() { local l; while IFS= read -r l; do say "$l"; done; }
 on_int() { echo; exit 0; }
-urlenc() {
-  local LC_ALL=C s=$1 i c o=
-  for ((i=0; i<${#s}; i++)); do
-    c=${s:i:1}
-    case $c in [A-Za-z0-9._~-]) o+=$c ;; *) printf -v c '%%%02X' "'$c"; o+=$c ;; esac
-  done
-  printf '%s' "$o"
-}
+urlenc() { jq -rn --arg s "$1" '$s|@uri'; }
 
 item() {
   if [ -n "${3:-}" ]; then printf '%s%s %s%s\n' "$3" "$1" "$2" "$N"
@@ -107,28 +100,25 @@ sel() {
 }
 
 screen() {
-  local name=sing-box ver=$XVER st cnt=0 ports='' notice=$BUF w
+  local name=sing-box ver=$XVER cnt=0 ports='' notice=$BUF hdr out
   BUF=
   cls
-  if is_up 2>/dev/null; then st="运行中"; else st="已停止"; fi
   if [ -f "$CFG" ]; then
-    cnt=$(jq -r '.inbounds|length' "$CFG" 2>/dev/null)
-    [ -n "$cnt" ] || cnt=0
-    ports=$(jq -r '[.inbounds[] | ((.listen_port|tostring) + "/" + (if .type == "hysteria2" then "udp" elif .type == "shadowsocks" then "tcp+udp" else "tcp" end))] | if length > 3 then (.[0:3]|join(",")) + ",+" + ((length - 3)|tostring) else join(",") end' "$CFG" 2>/dev/null)
+    { IFS= read -r cnt; IFS= read -r ports; } < <(jq -r '[
+      (.inbounds|length),
+      ([.inbounds[] | (if .type=="hysteria2" then (.listen_port|tostring)+"/udp" elif .type=="shadowsocks" then (.listen_port|tostring)+"/tcp+udp" else (.listen_port|tostring)+"/tcp" end)] | if length > 3 then (.[0:3]|join(",")) + ",+" + ((length - 3)|tostring) else join(",") end)
+    ] | .[]' "$CFG" 2>/dev/null)
+    [[ $cnt =~ ^[0-9]+$ ]] || cnt=0
   fi
-  w=${#name}
-  [ -n "$ver" ] && w=$((w + 2 + ${#ver}))
-  w=$((w + 9 + 8 + ${#cnt}))
-  [ -n "$ports" ] && w=$((w + 8 + ${#ports}))
-  printf '%s%s%s' "$B" "$name" "$N"
-  [ -n "$ver" ] && printf ' %sv%s%s' "$D" "$ver" "$N"
-  if [ "$st" = "运行中" ]; then printf ' %s●%s 运行中' "$G" "$N"
-  else printf ' %s○%s 已停止' "$R" "$N"; fi
-  printf ' %s· 入站 %s%s' "$D" "$cnt" "$N"
-  [ -n "$ports" ] && printf ' %s· 端口 %s%s' "$D" "$ports" "$N"
-  echo
+  hdr="$name"; out="${B}${name}${N}"
+  if [ -n "$ver" ]; then hdr+=" v$ver"; out+=" ${D}v$ver${N}"; fi
+  if is_up 2>/dev/null; then hdr+=" ● 运行中"; out+=" ${G}●${N} 运行中"
+  else hdr+=" ○ 已停止"; out+=" ${R}○${N} 已停止"; fi
+  hdr+=" · 入站 $cnt"; out+=" ${D}· 入站 $cnt${N}"
+  if [ -n "$ports" ]; then hdr+=" · 端口 $ports"; out+=" ${D}· 端口 $ports${N}"; fi
+  printf '%s\n' "$out"
   [ -n "${1:-}" ] && printf '%s› %s%s\n' "$D" "$1" "$N"
-  mkhr "$w"; hr
+  mkhr "${#hdr}"; hr
   if [ -n "$notice" ]; then printf '%s' "$notice"; hr; fi
 }
 
@@ -397,7 +387,7 @@ cfg_init() {
   if [ ! -f "$CFG" ]; then
     cat >"$CFG" <<'EOF'
 {
-  "log": { "level": "warn", "timestamp": true },
+  "log": { "level": "warn" },
   "dns": {
     "servers": [{ "type": "local", "tag": "local" }],
     "final": "local"
@@ -424,16 +414,28 @@ EOF
 n_inb() { jq '.inbounds|length' "$CFG" 2>/dev/null; }
 
 cfg_commit() {
-  local t=$DIR/new.json out
+  local t=$DIR/new.json out old
   printf '%s\n' "$1" | jq . >"$t" 2>/dev/null || { err "JSON 无效"; rm -f "$t"; return 1; }
   if ! out=$("$BIN" check -c "$t" 2>&1); then
-    err "配置校验失败"
-    printf '%s\n' "$out" | tail -n 8 | pipe_say
-    rm -f "$t"; return 1
+    err "配置校验失败"; printf '%s\n' "$out" | tail -n 8 | pipe_say; rm -f "$t"; return 1
   fi
-  mv -f "$t" "$CFG"; fix_perms
-  return 0
+  old=$(cat "$CFG" 2>/dev/null || true)
+  mv -f "$t" "$CFG" || { err "保存失败"; return 1; }
+  fix_perms
+  if ! out=$(reload 2>&1); then
+    if [ -n "$old" ]; then
+      printf '%s\n' "$old" > "$CFG"; fix_perms
+      reload >/dev/null 2>&1 || warn "原配置恢复后服务仍无法启动，请检查"
+      err "配置应用失败，已回滚"
+    else
+      err "配置应用失败"
+    fi
+    printf '%s\n' "$out" >&2
+    return 1
+  fi
 }
+
+jq_commit() { local n; n=$(jq "$@" "$CFG") || { err "配置生成失败"; return 1; }; cfg_commit "$n"; }
 
 meta_edit() {
   if jq "$@" "$META" >"$META.tmp" && [ -s "$META.tmp" ]; then mv -f "$META.tmp" "$META"; else rm -f "$META.tmp"; return 1; fi
@@ -443,9 +445,7 @@ meta_del()  { meta_edit --arg t "$1" 'del(.[$t])'; }
 meta_move() {
   [ "$1" != "$2" ] || return 0
   jq -e --arg t "$1" 'has($t)' "$META" >/dev/null 2>&1 || return 0
-  if jq --arg o "$1" --arg n "$2" 'if has($o) then .[$n]=.[$o] | del(.[$o]) else . end' "$META" >"$META.tmp" \
-    && mv -f "$META.tmp" "$META"; then return 0; fi
-  rm -f "$META.tmp"; return 1
+  meta_edit --arg o "$1" --arg n "$2" 'if has($o) then .[$n]=.[$o] | del(.[$o]) else . end'
 }
 
 # ── 端口 ──
@@ -480,35 +480,22 @@ port_busy() {
 }
 
 ask_port() {
-  local p d=$3 kl
-  case $2 in tcp) kl=TCP ;; udp) kl=UDP ;; *) kl="TCP+UDP" ;; esac
-  while port_busy "$d" "$2" q; do d=$(( RANDOM % 50000 + 10000 )); done
+  local p d=$3 cur=${4:-} kl
+  case $2 in tcp) kl=TCP ;; udp) kl=UDP ;; *) kl=TCP+UDP ;; esac
+  [ -n "$cur" ] || while port_busy "$d" "$2" q; do d=$(( RANDOM % 50000 + 10000 )); done
   while :; do
-    ask p "端口${D}（${kl}，0=返回）${N}" "$d"
+    if [ -n "$cur" ]; then ask p "端口${D}（${kl}，当前 $cur，0=返回）${N}" "$d"
+    else ask p "端口${D}（${kl}，0=返回）${N}" "$d"; fi
     [ "$p" = 0 ] && return 1
     if ! [[ $p =~ ^[0-9]{1,5}$ ]] || [ "$((10#$p))" -lt 1 ] || [ "$((10#$p))" -gt 65535 ]; then
       bad "端口需为 1-65535"; continue
     fi
     p=$((10#$p))
-    port_busy "$p" "$2" && continue
+    if [ "$p" != "$cur" ] && port_busy "$p" "$2"; then continue; fi
     printf -v "$1" '%s' "$p"; return 0
   done
 }
-
-ask_new_port() {
-  local p=$3 d=$3 k=$2 lbl
-  case $k in tcp) lbl=TCP ;; udp) lbl=UDP ;; *) lbl=TCP+UDP ;; esac
-  while :; do
-    ask p "端口${D}（${lbl}，当前 $d，0=返回）${N}" "$d"
-    [ "$p" = 0 ] && return 1
-    if ! [[ $p =~ ^[0-9]{1,5}$ ]] || [ "$((10#$p))" -lt 1 ] || [ "$((10#$p))" -gt 65535 ]; then
-      bad "端口需为 1-65535"; continue
-    fi
-    p=$((10#$p))
-    if [ "$p" != "$d" ] && port_busy "$p" "$k"; then continue; fi
-    printf -v "$1" '%s' "$p"; return 0
-  done
-}
+ask_new_port() { ask_port "$1" "$2" "$3" "$3"; }
 
 # ── 端口跳跃 ──
 valid_hop() {
@@ -668,9 +655,10 @@ cert_end() {
     awk '{printf "%s-%02d-%02d", $4, (index("JanFebMarAprMayJunJulAugSepOctNovDec",$1)+2)/3, $2}'
 }
 is_self() {
-  local i s
-  i=$(openssl x509 -in "$1" -noout -issuer 2>/dev/null | sed 's/^issuer= *//')
-  s=$(openssl x509 -in "$1" -noout -subject 2>/dev/null | sed 's/^subject= *//')
+  local o
+  o=$(openssl x509 -in "$1" -noout -issuer -subject 2>/dev/null) || return 1
+  local i=${o#issuer=}; i=${i%%$'\n'*}
+  local s=${o#*subject=}
   [ -n "$i" ] && [ "$i" = "$s" ]
 }
 
@@ -711,7 +699,6 @@ set_listen() {
   [ "$(hop_count)" -gt 0 ] && { relay_apply_rules >/dev/null 2>&1 || warn "端口跳跃规则更新失败"; }
   ok "监听：$(listen_label "$1")"
   [ "$1" = v6 ] && inf "已绑定 $L6（变更需重设）"
-  reload
 }
 
 cur_egress() {
@@ -732,17 +719,15 @@ set_egress() {
   new=$(jq --arg s "$s" '.route.default_domain_resolver = {server:"local",strategy:$s}' "$CFG") || { err "配置生成失败"; return 1; }
   cfg_commit "$new" || return 1
   ok "出口：$(egress_label "$1")"
-  reload
 }
 
 menu_edit() {
-  local tag proto port net sec cur d path gsvc new newtag newport id pw f edited=0 portk method n oc otype opw m h
+  local tag proto port net sec ver cur d path gsvc newtag newport id pw f edited=0 portk method n oc otype opw m h prev
   local -a opts acts
   screen "修改入站"
   pick_tag || return
   tag=$PICKED
   while :; do
-    local proto port net sec ver
     IFS='|' read -r proto port net sec ver < <(jq -r --arg t "$tag" '.inbounds[]|select(.tag==$t)|[
       .type, .listen_port, (.transport.type // (if .type=="vless" then "tcp" else "" end)),
       (if .tls.reality.enabled==true then "reality" elif .tls.enabled==true then "tls" else "" end),
@@ -771,11 +756,7 @@ menu_edit() {
         ;;
       snell)
         opts+=("重置 PSK"); acts+=(pw)
-        if [ "$ver" = 5 ]; then
-          opts+=("修改混淆"); acts+=(obfs)
-        else
-          opts+=("修改加密模式"); acts+=(mode)
-        fi
+        if [ "$ver" = 5 ]; then opts+=("修改混淆"); acts+=(obfs); else opts+=("修改加密模式"); acts+=(mode); fi
         ;;
     esac
 
@@ -801,19 +782,17 @@ menu_edit() {
         if [ "$newtag" != "$tag" ] && jq -e --arg t "$newtag" '.inbounds|any(.tag==$t)' "$CFG" >/dev/null 2>&1; then
           err "标签 $newtag 已存在"; continue
         fi
-        new=$(jq --arg old "$tag" --arg new "$newtag" --argjson np "$newport" '
+        jq_commit --arg old "$tag" --arg new "$newtag" --argjson np "$newport" '
           .inbounds |= map(if .tag==$old then
             .tag=$new | .listen_port=$np
             | (if ((.users? // null) != null) then .users |= map(if ((.name? // "") == $old) then .name=$new else . end) else . end)
-          else . end)' "$CFG")
-        cfg_commit "$new" || continue
+          else . end)' || continue
         [ "$newtag" != "$tag" ] && meta_move "$tag" "$newtag"
         tag=$newtag
         if [ -n "$(jq -r --arg t "$tag" '.[$t].hop // empty' "$META" 2>/dev/null)" ]; then
           relay_apply_rules >/dev/null 2>&1 || warn "端口跳跃规则更新失败"
         fi
         ok "端口已更新"
-        reload
         ;;
       path)
         cur=$(jq -r --arg t "$tag" '.inbounds[]|select(.tag==$t)|.transport.path // ""' "$CFG")
@@ -821,20 +800,16 @@ menu_edit() {
         [ "$path" = 0 ] && continue
         [[ $path == /* ]] || path=/$path
         [[ $path =~ ^/[A-Za-z0-9._~/-]*$ ]] || { err "路径含非法字符"; continue; }
-        new=$(jq --arg t "$tag" --arg p "$path" '.inbounds |= map(if .tag==$t then .transport.path=$p else . end)' "$CFG")
-        cfg_commit "$new" || continue
+        jq_commit --arg t "$tag" --arg p "$path" '.inbounds |= map(if .tag==$t then .transport.path=$p else . end)' || continue
         ok "路径已更新"
-        reload
         ;;
       gsvc)
         cur=$(jq -r --arg t "$tag" '.inbounds[]|select(.tag==$t)|.transport.service_name // ""' "$CFG")
         ask gsvc "gRPC 服务名${D}（当前 $cur，0=返回）${N}" "$cur"
         [ "$gsvc" = 0 ] && continue
         [[ $gsvc =~ ^[A-Za-z0-9_-]+$ ]] || { err "服务名含非法字符"; continue; }
-        new=$(jq --arg t "$tag" --arg s "$gsvc" '.inbounds |= map(if .tag==$t then .transport.service_name=$s else . end)' "$CFG")
-        cfg_commit "$new" || continue
+        jq_commit --arg t "$tag" --arg s "$gsvc" '.inbounds |= map(if .tag==$t then .transport.service_name=$s else . end)' || continue
         ok "服务名已更新"
-        reload
         ;;
       sni)
         cur=$(jq -r --arg t "$tag" '.inbounds[]|select(.tag==$t)|.tls.server_name // ""' "$CFG")
@@ -842,64 +817,52 @@ menu_edit() {
         [ "$d" = 0 ] && continue
         d=${d#*://}; d=${d%%/*}; d=${d%%:*}
         valid_name "$d" || { err "域名无效"; continue; }
-        new=$(jq --arg t "$tag" --arg d "$d" '.inbounds |= map(if .tag==$t then .tls.server_name=$d | .tls.reality.handshake.server=$d else . end)' "$CFG")
-        cfg_commit "$new" || continue
+        jq_commit --arg t "$tag" --arg d "$d" '.inbounds |= map(if .tag==$t then .tls.server_name=$d | .tls.reality.handshake.server=$d else . end)' || continue
         ok "伪装域名已更新"
-        reload
         ;;
       mode)
         cur=$(jq -r --arg t "$tag" '.inbounds[]|select(.tag==$t)|.mode // "default"' "$CFG")
         choose m "Snell 加密模式" "default（混淆 + AES）" "unshaped（仅 AES）" "unsafe-raw（明文）" || continue
         case $m in 1) m=default ;; 2) m=unshaped ;; 3) m=unsafe-raw ;; esac
         [ "$m" = "$cur" ] && { inf "未更改"; continue; }
-        new=$(jq --arg t "$tag" --arg m "$m" '.inbounds |= map(if .tag==$t then .mode=$m else . end)' "$CFG")
-        cfg_commit "$new" || continue
-        ok "加密模式已更新"; reload; continue
+        jq_commit --arg t "$tag" --arg m "$m" '.inbounds |= map(if .tag==$t then .mode=$m else . end)' || continue
+        ok "加密模式已更新"
         ;;
       obfs)
         if [ "$proto" = snell ]; then
           choose oc "Snell 混淆" "关闭" "HTTP 混淆" || continue
           if [ "$oc" = 1 ]; then
-            new=$(jq --arg t "$tag" '.inbounds |= map(if .tag==$t then del(.obfs_mode) else . end)' "$CFG")
+            jq_commit --arg t "$tag" '.inbounds |= map(if .tag==$t then del(.obfs_mode) else . end)' || continue
           else
-            new=$(jq --arg t "$tag" '.inbounds |= map(if .tag==$t then .obfs_mode="http" else . end)' "$CFG")
+            jq_commit --arg t "$tag" '.inbounds |= map(if .tag==$t then .obfs_mode="http" else . end)' || continue
           fi
-          cfg_commit "$new" || continue
-          ok "混淆已更新"; reload; continue
+          ok "混淆已更新"
+          continue
         fi
         choose oc "混淆方式" "关闭" "Salamander" "Gecko" || continue
-        case $oc in
-          1)
-            new=$(jq --arg t "$tag" '.inbounds |= map(if .tag==$t then del(.obfs) else . end)' "$CFG")
-            ;;
-          2|3)
-            [ "$oc" = 2 ] && otype=salamander || otype=gecko
-            opw=$(jq -r --arg t "$tag" '.inbounds[]|select(.tag==$t)|.obfs.password // empty' "$CFG")
-            [ -n "$opw" ] || opw=$(openssl rand -hex 16)
-            ask opw "混淆密码${D}（回车随机，0=返回）${N}" "$opw"
-            [ "$opw" = 0 ] && continue
-            [ -n "$opw" ] || { err "混淆密码不能为空"; continue; }
-            new=$(jq --arg t "$tag" --arg ty "$otype" --arg p "$opw"               '.inbounds |= map(if .tag==$t then .obfs={type:$ty,password:$p} else . end)' "$CFG")
-            ;;
-        esac
-        cfg_commit "$new" || continue
+        if [ "$oc" = 1 ]; then
+          jq_commit --arg t "$tag" '.inbounds |= map(if .tag==$t then del(.obfs) else . end)' || continue
+        else
+          [ "$oc" = 2 ] && otype=salamander || otype=gecko
+          opw=$(jq -r --arg t "$tag" '.inbounds[]|select(.tag==$t)|.obfs.password // empty' "$CFG")
+          [ -n "$opw" ] || opw=$(openssl rand -hex 16)
+          ask opw "混淆密码${D}（回车随机，0=返回）${N}" "$opw"
+          [ "$opw" = 0 ] && continue
+          [ -n "$opw" ] || { err "混淆密码不能为空"; continue; }
+          jq_commit --arg t "$tag" --arg ty "$otype" --arg p "$opw" '.inbounds |= map(if .tag==$t then .obfs={type:$ty,password:$p} else . end)' || continue
+        fi
         ok "混淆已更新"
-        reload
         ;;
       cert)
         pick_cert || continue
-        new=$(jq --arg t "$tag" --arg d "$CERT_DOMAIN" --arg c "$CERTS/$CERT_DOMAIN.crt" --arg k "$CERTS/$CERT_DOMAIN.key" '
-          .inbounds |= map(if .tag==$t then .tls.server_name=$d | .tls.certificate_path=$c | .tls.key_path=$k else . end)' "$CFG")
-        cfg_commit "$new" || continue
+        jq_commit --arg t "$tag" --arg d "$CERT_DOMAIN" --arg c "$CERTS/$CERT_DOMAIN.crt" --arg k "$CERTS/$CERT_DOMAIN.key" '
+          .inbounds |= map(if .tag==$t then .tls.server_name=$d | .tls.certificate_path=$c | .tls.key_path=$k else . end)' || continue
         ok "证书已更换"
-        reload
         ;;
       uuid)
         id=$(cat /proc/sys/kernel/random/uuid)
-        new=$(jq --arg t "$tag" --arg v "$id" '.inbounds |= map(if .tag==$t then .users[0].uuid=$v else . end)' "$CFG")
-        cfg_commit "$new" || continue
+        jq_commit --arg t "$tag" --arg v "$id" '.inbounds |= map(if .tag==$t then .users[0].uuid=$v else . end)' || continue
         ok "UUID 已重置"
-        reload
         ;;
       pw)
         case $proto in
@@ -907,20 +870,18 @@ menu_edit() {
             method=$(jq -r --arg t "$tag" '.inbounds[]|select(.tag==$t)|.method' "$CFG")
             case $method in *aes-128*) n=16 ;; *) n=32 ;; esac
             pw=$(openssl rand -base64 "$n")
-            new=$(jq --arg t "$tag" --arg p "$pw" '.inbounds |= map(if .tag==$t then .password=$p else . end)' "$CFG")
+            jq_commit --arg t "$tag" --arg p "$pw" '.inbounds |= map(if .tag==$t then .password=$p else . end)' || continue
             ;;
           snell)
             pw=$(openssl rand -hex 16)
-            new=$(jq --arg t "$tag" --arg k "$pw" '.inbounds |= map(if .tag==$t then .psk=$k else . end)' "$CFG")
+            jq_commit --arg t "$tag" --arg k "$pw" '.inbounds |= map(if .tag==$t then .psk=$k else . end)' || continue
             ;;
           *)
             pw=$(openssl rand -hex 16)
-            new=$(jq --arg t "$tag" --arg p "$pw" '.inbounds |= map(if .tag==$t then .users[0].password=$p else . end)' "$CFG")
+            jq_commit --arg t "$tag" --arg p "$pw" '.inbounds |= map(if .tag==$t then .users[0].password=$p else . end)' || continue
             ;;
         esac
-        cfg_commit "$new" || continue
         ok "认证信息已重置"
-        reload
         ;;
       hop)
         cur=$(jq -r --arg t "$tag" '.[$t].hop // ""' "$META" 2>/dev/null)
@@ -975,7 +936,6 @@ commit_inbound() {
   new=$(jq --argjson i "$2" ".inbounds += [\$i | $(listen_jq "$mode")]" "$CFG") || { err "配置生成失败"; return 1; }
   cfg_commit "$new" || return 1
   [ "$3" = '{}' ] || meta_set "$1" "$3"
-  reload
   show_link "$1" new
 }
 
@@ -1191,8 +1151,8 @@ link_of() {
 }
 
 show_link() {
-  local tag=$1 mode ty desc port mh h hs=() sfx hop
-  IFS=$'\t' read -r mode ty desc port mh < <(jq -rs --arg t "$tag" "$LMODE_DEF"'.[0].inbounds[]|select(.tag==$t)|
+  local tag=$1 mode ty desc port mh hop h hs=() sfx
+  IFS=$'\t' read -r mode ty desc port mh hop < <(jq -rs --arg t "$tag" "$LMODE_DEF"'(.[1] // {}) as $m | .[0].inbounds[]|select(.tag==$t)|
     (if .tls.reality.enabled == true then "" else (.tls.server_name // "") end) as $h |
     [ lmode, .type,
       (if .type=="vless" then
@@ -1202,17 +1162,14 @@ show_link() {
        elif .type=="anytls" then "AnyTLS"
        else "Snell · v\(.version)" + (if .obfs_mode=="http" then " · HTTP" elif ((.mode // "default") != "default") then " · " + (.mode|ascii_upcase) else "" end) end),
       "\(.listen_port)/" + (if .type=="hysteria2" then "udp" elif .type=="shadowsocks" then "tcp+udp" else "tcp" end),
-      $h
-    ] | join("\t")' "$CFG")
+      $h, ($m[$t].hop // "")
+    ] | join("\t")' "$CFG" "$META")
   [ -n "$mode" ] || { err "未找到入站"; return 1; }
   [ "${2:-}" = new ] && { ok "已创建"; rule; }
   kv 名称 "$tag"
   kv 协议 "$desc"
   kv 端口 "$port"
-  if [ "$ty" = hysteria2 ]; then
-    hop=$(jq -r --arg t "$tag" '.[$t].hop // empty' "$META" 2>/dev/null)
-    [ -n "$hop" ] && kv 端口跳跃 "$hop/udp"
-  fi
+  if [ "$ty" = hysteria2 ] && [ -n "$hop" ]; then kv 端口跳跃 "$hop/udp"; fi
   rule
   if [ -n "$mh" ] && ! is_self "$CERTS/$mh.crt"; then
     hs=("$mh")
@@ -1267,16 +1224,13 @@ menu_list() {
 }
 
 menu_del() {
-  local new
   screen "删除入站"
   pick_tag || return
   yn "确认删除 $PICKED？" n || return
-  new=$(jq --arg t "$PICKED" 'del(.inbounds[]|select(.tag==$t))' "$CFG")
-  cfg_commit "$new" || return
+  jq_commit --arg t "$PICKED" 'del(.inbounds[]|select(.tag==$t))' || return
   meta_del "$PICKED"
   relay_apply_rules >/dev/null 2>&1 || true
   ok "已删除"
-  reload
 }
 
 # ── 证书/服务/更新/卸载 ──
@@ -1424,8 +1378,7 @@ nft_install() {
 
 nft_used_elsewhere() {
   local d
-  for d in /usr/local/etc/xray /usr/local/etc/sing-box /usr/local/etc/hysteria \
-           /usr/local/etc/mita /usr/local/etc/shadowsocks /usr/local/etc/snell; do
+  for d in /usr/local/etc/xray /usr/local/etc/sing-box /usr/local/etc/mita; do
     [ "$d" = "$DIR" ] && continue
     [ -f "$d/.nft-installed" ] && return 0
   done
@@ -1493,7 +1446,6 @@ cn_set() {
   fi
   cfg_commit "$new" || return
   if [ "$on" = 1 ]; then ok "已开启"; else ok "已关闭"; fi
-  reload
 }
 
 bt_enabled() {
@@ -1518,7 +1470,6 @@ bt_set() {
   fi
   cfg_commit "$new" || return
   if [ "$on" = 1 ]; then ok "已开启"; else ok "已关闭"; fi
-  reload
 }
 
 # ── nftables 中转 ──
@@ -1611,7 +1562,7 @@ relay_remove() {
 }
 
 relay_apply_rules() {
-  local tmp=$RELAY_NFT.tmp line p lp dip dp
+  local tmp=$RELAY_NFT.tmp line p lp dip dp prev
   local -a arr hops
   mapfile -t arr < <(relay_lines)
   mapfile -t hops < <(hop_rules)
@@ -1627,76 +1578,73 @@ relay_apply_rules() {
     rm -f "$RELAY_IPFWD" /etc/sysctl.d/99-$SVC-relay.conf
   fi
   {
-    echo "table ip $NFT_TABLE {"
-    echo "  chain prerouting {"
-    echo "    type nat hook prerouting priority -100; policy accept;"
+    printf 'table ip %s {\n  chain prerouting {\n    type nat hook prerouting priority -100; policy accept;\n' "$NFT_TABLE"
     for line in "${arr[@]}"; do
       read -r p lp dip dp <<<"$line"
-      case $p in
-        tcp)  echo "    tcp dport $lp dnat to $dip:$dp" ;;
-        udp)  echo "    udp dport $lp dnat to $dip:$dp" ;;
-        both) echo "    tcp dport $lp dnat to $dip:$dp"
-              echo "    udp dport $lp dnat to $dip:$dp" ;;
-      esac
+      [ "$p" = udp ] || printf '    tcp dport %s dnat to %s:%s\n' "$lp" "$dip" "$dp"
+      [ "$p" = tcp ] || printf '    udp dport %s dnat to %s:%s\n' "$lp" "$dip" "$dp"
     done
     for line in "${hops[@]}"; do
       read -r lp dp p <<<"$line"
-      echo "    udp dport $lp redirect to :$dp"
+      printf '    udp dport %s redirect to :%s\n' "$lp" "$dp"
     done
-    echo "  }"
+    printf '  }\n'
     if [ ${#hops[@]} -gt 0 ]; then
-      echo "  chain output {"
-      echo "    type nat hook output priority -100; policy accept;"
+      printf '  chain output {\n    type nat hook output priority -100; policy accept;\n'
       for line in "${hops[@]}"; do
         read -r lp dp p la <<<"$line"
         case $la in
-          ""|0.0.0.0|::) echo "    fib daddr type local udp dport $lp dnat to 127.0.0.1:$dp" ;;
+          ""|0.0.0.0|::) printf '    fib daddr type local udp dport %s dnat to 127.0.0.1:%s\n' "$lp" "$dp" ;;
           *:*) ;;
-          *) echo "    fib daddr type local udp dport $lp dnat to $la:$dp" ;;
+          *) printf '    fib daddr type local udp dport %s dnat to %s:%s\n' "$lp" "$la" "$dp" ;;
         esac
       done
-      echo "  }"
+      printf '  }\n'
     fi
-    if [ ${#arr[@]} -gt 0 ]; then
-      echo "  chain postrouting {"
-      echo "    type nat hook postrouting priority 100; policy accept;"
-      echo "    ct status dnat masquerade"
-      echo "  }"
-    fi
-    echo "}"
+    [ ${#arr[@]} -gt 0 ] && printf '  chain postrouting {\n    type nat hook postrouting priority 100; policy accept;\n    ct status dnat masquerade\n  }\n'
+    printf '}\n'
     if [ ${#hops[@]} -gt 0 ]; then
-      echo "table ip6 $NFT_TABLE {"
-      echo "  chain prerouting {"
-      echo "    type nat hook prerouting priority -100; policy accept;"
+      printf 'table ip6 %s {\n  chain prerouting {\n    type nat hook prerouting priority -100; policy accept;\n' "$NFT_TABLE"
       for line in "${hops[@]}"; do
         read -r lp dp p <<<"$line"
-        echo "    udp dport $lp redirect to :$dp"
+        printf '    udp dport %s redirect to :%s\n' "$lp" "$dp"
       done
-      echo "  }"
-      echo "  chain output {"
-      echo "    type nat hook output priority -100; policy accept;"
+      printf '  }\n  chain output {\n    type nat hook output priority -100; policy accept;\n'
       for line in "${hops[@]}"; do
         read -r lp dp p la <<<"$line"
         case $la in
-          ""|::|0.0.0.0) echo "    fib daddr type local udp dport $lp dnat to [::1]:$dp" ;;
-          *:*) echo "    fib daddr type local udp dport $lp dnat to [$la]:$dp" ;;
-          *) ;;
+          ""|::|0.0.0.0) printf '    fib daddr type local udp dport %s dnat to [::1]:%s\n' "$lp" "$dp" ;;
+          *:*) printf '    fib daddr type local udp dport %s dnat to [%s]:%s\n' "$lp" "$la" "$dp" ;;
         esac
       done
-      echo "  }"
-      echo "}"
+      printf '  }\n}\n'
     fi
   } > "$tmp"
   nft -c -f "$tmp" >/dev/null 2>&1 || { err "nft 规则无效"; rm -f "$tmp"; return 1; }
+  prev=$RELAY_NFT.prev
+  [ -f "$RELAY_NFT" ] && cp -p "$RELAY_NFT" "$prev"
   nft delete table ip "$NFT_TABLE" 2>/dev/null
   nft delete table ip6 "$NFT_TABLE" 2>/dev/null
-  nft -f "$tmp" 2>/dev/null || { err "nft 规则加载失败"; rm -f "$tmp"; return 1; }
-  mv -f "$tmp" "$RELAY_NFT"
+  if ! nft -f "$tmp" 2>/dev/null; then
+    err "nft 规则加载失败"
+    [ -f "$prev" ] && nft -f "$prev" 2>/dev/null
+    rm -f "$tmp" "$prev"; return 1
+  fi
+  rm -f "$prev"; mv -f "$tmp" "$RELAY_NFT"
   relay_svc_write
 }
 
+relay_set_content() {
+  local old new=$1
+  old=$(cat "$RELAY_CONF" 2>/dev/null || true)
+  if [ -n "$new" ]; then printf '%s\n' "$new" > "$RELAY_CONF"; else : > "$RELAY_CONF"; fi
+  if relay_apply_rules; then return 0; fi
+  if [ -n "$old" ]; then printf '%s\n' "$old" > "$RELAY_CONF"; else : > "$RELAY_CONF"; fi
+  relay_apply_rules >/dev/null 2>&1 || true
+  return 1
+}
 relay_add() {
-  local t kind lp dip dp
+  local t kind lp dip dp new
   nft_install || return 1
   choose t "协议" "TCP+UDP" "TCP" "UDP" || return
   case $t in 1) kind=both ;; 2) kind=tcp ;; 3) kind=udp ;; esac
@@ -1714,16 +1662,12 @@ relay_add() {
     bad "端口需为 1-65535"
   done
   dp=$((10#$dp))
-  printf '%s %s %s %s\n' "$kind" "$lp" "$dip" "$dp" >> "$RELAY_CONF"
-  if ! relay_apply_rules; then
-    sed -i '$d' "$RELAY_CONF"
-    return 1
-  fi
-  ok "已添加：$lp/$kind → $dip:$dp"
+  new=$(cat "$RELAY_CONF" 2>/dev/null || true; printf '%s %s %s %s\n' "$kind" "$lp" "$dip" "$dp")
+  relay_set_content "$new" && ok "已添加：$lp/$kind → $dip:$dp"
 }
 
 relay_del() {
-  local c idx
+  local c idx new
   local -a arr out
   mapfile -t arr < <(relay_lines)
   [ ${#arr[@]} -gt 0 ] || { inf "暂无规则"; return 1; }
@@ -1738,28 +1682,14 @@ relay_del() {
   for idx in "${!arr[@]}"; do
     [ "$idx" -eq "$((c - 1))" ] || out+=("${arr[$idx]}")
   done
-  cp -f "$RELAY_CONF" "$RELAY_CONF.bak" 2>/dev/null || : > "$RELAY_CONF.bak"
-  if [ ${#out[@]} -gt 0 ]; then printf '%s\n' "${out[@]}" > "$RELAY_CONF"; else : > "$RELAY_CONF"; fi
-  if ! relay_apply_rules; then
-    cp -f "$RELAY_CONF.bak" "$RELAY_CONF"; rm -f "$RELAY_CONF.bak"
-    relay_apply_rules >/dev/null 2>&1 || true
-    return 1
-  fi
-  rm -f "$RELAY_CONF.bak"
-  ok "已删除"
+  new=
+  if [ ${#out[@]} -gt 0 ]; then new=$(printf '%s\n' "${out[@]}"); fi
+  relay_set_content "$new" && ok "已删除"
 }
 
 relay_clear() {
   yn "确认清除全部中转规则？" n || return
-  cp -f "$RELAY_CONF" "$RELAY_CONF.bak" 2>/dev/null || : > "$RELAY_CONF.bak"
-  : > "$RELAY_CONF"
-  if ! relay_apply_rules; then
-    cp -f "$RELAY_CONF.bak" "$RELAY_CONF"; rm -f "$RELAY_CONF.bak"
-    relay_apply_rules >/dev/null 2>&1 || true
-    return 1
-  fi
-  rm -f "$RELAY_CONF.bak"
-  ok "已清除"
+  relay_set_content "" && ok "已清除"
 }
 
 nft_uninstall() {
@@ -1831,8 +1761,8 @@ menu_guard() {
 }
 
 # ── 送中检测 ──
-CN_UA_CHROME='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
-CN_UA_IPHONE='Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1'
+CN_UA_CHROME='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36'
+CN_UA_IPHONE='Mozilla/5.0 (iPhone; CPU iPhone OS 27_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.0 Mobile/15E148 Safari/604.1'
 
 curl_err_text() {
   case $1 in
@@ -1951,16 +1881,10 @@ main() {
   fi
   deps
   ensure_user
-  if [ $fresh = 1 ]; then
-    core_install || exit 1
-    cfg_init
-    svc_write
-    ok "安装完成"
-  else
-    cfg_init
-    refresh_ver
-    svc_write
-  fi
+  if [ $fresh = 1 ]; then core_install || exit 1; else refresh_ver; fi
+  cfg_init
+  svc_write
+  [ $fresh = 1 ] && ok "安装完成"
   if [ "$(n_inb 2>/dev/null || echo 0)" -gt 0 ]; then svc_enable; else svc_disable; fi
   menu_main
 }

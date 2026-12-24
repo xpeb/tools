@@ -50,7 +50,7 @@ else
 fi
 
 cls()  { printf '\033[H\033[2J'; }
-mkhr() { local i; HRS=; for ((i=0; i<$1; i++)); do HRS+=─; done; }
+mkhr() { printf -v HRS '%*s' "$1" ''; HRS=${HRS// /─}; }
 hr()   { printf '%s%s%s\n' "$D" "$HRS" "$N"; }
 say()  { printf '%s\n' "$*"; BUF+="$*"$'\n'; }
 rule() { say "$D$HRS$N"; }
@@ -65,19 +65,7 @@ bad()  { printf '%s✗%s %s\n' "$R" "$N" "$*" >&2; }
 on_int() { echo; exit 0; }
 
 # 百分号编码按 UTF-8 原始字节处理（不能直接用 printf "'$c" 转换非 ASCII 字节）
-urlenc() {
-  local LC_ALL=C s=${1-} i c n o=
-  for ((i=0; i<${#s}; i++)); do
-    c=${s:i:1}
-    case $c in
-      [A-Za-z0-9._~-]) o+=$c ;;
-      *) printf -v n '%d' "'$c"
-         printf -v c '%%%02X' "$((n & 255))"
-         o+=$c ;;
-    esac
-  done
-  printf '%s' "$o"
-}
+urlenc() { jq -rn --arg s "$1" '$s|@uri'; }
 
 item() {
   if [ -n "${3:-}" ]; then printf '%s%s %s%s\n' "$3" "$1" "$2" "$N"
@@ -146,28 +134,25 @@ pause() {
 }
 
 screen() {
-  local name=Mieru ver=$VER st cnt=0 ports='' notice=$BUF w
+  local name=Mieru ver=$VER cnt=0 ports='' notice=$BUF hdr out
   BUF=
   cls
-  if is_up 2>/dev/null; then st="运行中"; else st="已停止"; fi
   if [ -f "$CFG" ]; then
-    cnt=$(jq -r '.portBindings|length' "$CFG" 2>/dev/null)
+    { IFS= read -r cnt; IFS= read -r ports; } < <(jq -r '[
+      (.portBindings|length),
+      ([.portBindings[]?|((if .port then (.port|tostring) else (.portRange // "?") end)+"/"+((.protocol // "TCP")|ascii_downcase))]|if length>3 then (.[0:3]|join(","))+",+"+((length-3)|tostring) else join(",") end)
+    ]|.[]' "$CFG" 2>/dev/null)
     [[ $cnt =~ ^[0-9]+$ ]] || cnt=0
-    ports=$(jq -r '[.portBindings[]? | ((if .port then (.port|tostring) else (.portRange // "?") end) + "/" + ((.protocol // "TCP")|ascii_downcase))] | if length > 3 then (.[0:3]|join(",")) + ",+" + ((length - 3)|tostring) else join(",") end' "$CFG" 2>/dev/null)
   fi
-  w=${#name}
-  [ -n "$ver" ] && w=$((w + 2 + ${#ver}))
-  w=$((w + 17 + ${#cnt}))
-  [ -n "$ports" ] && w=$((w + 8 + ${#ports}))
-  printf '%s%s%s' "$B" "$name" "$N"
-  [ -n "$ver" ] && printf ' %sv%s%s' "$D" "$ver" "$N"
-  if [ "$st" = "运行中" ]; then printf ' %s●%s 运行中' "$G" "$N"
-  else printf ' %s○%s 已停止' "$R" "$N"; fi
-  printf ' %s· 入站 %s%s' "$D" "$cnt" "$N"
-  [ -n "$ports" ] && printf ' %s· 端口 %s%s' "$D" "$ports" "$N"
-  echo
+  hdr="$name"; out="${B}${name}${N}"
+  if [ -n "$ver" ]; then hdr+=" v$ver"; out+=" ${D}v$ver${N}"; fi
+  if is_up 2>/dev/null; then hdr+=" ● 运行中"; out+=" ${G}●${N} 运行中"
+  else hdr+=" ○ 已停止"; out+=" ${R}○${N} 已停止"; fi
+  hdr+=" · 入站 $cnt"; out+=" ${D}· 入站 $cnt${N}"
+  if [ -n "$ports" ]; then hdr+=" · 端口 $ports"; out+=" ${D}· 端口 $ports${N}"; fi
+  printf '%s\n' "$out"
   [ -n "${1:-}" ] && printf '%s› %s%s\n' "$D" "$1" "$N"
-  mkhr "$w"; hr
+  mkhr "${#hdr}"; hr
   if [ -n "$notice" ]; then printf '%s' "$notice"; hr; fi
 }
 
@@ -490,7 +475,7 @@ get_ip() {
 # ── 元数据与配置 ──
 meta_get() { [ -f "$META" ] && jq -r --arg k "$1" 'if has($k) then (.[$k] | tostring) else "" end' "$META" 2>/dev/null; }
 meta_update() {
-  if jq "$@" "$META" >"$META.tmp" 2>/dev/null; then
+  if jq "$@" "$META" >"$META.tmp" 2>/dev/null && [ -s "$META.tmp" ]; then
     mv -f "$META.tmp" "$META" && chmod 600 "$META" && return 0
   fi
   rm -f "$META.tmp"; err "保存设置失败"; return 1
@@ -601,6 +586,8 @@ cfg_commit() {
   guard_refresh >/dev/null 2>&1 || true
   return 1
 }
+
+jq_commit() { local n; n=$(jq "$@" "$CFG") || { err "生成配置失败"; return 1; }; cfg_commit "$n"; }
 
 # ── 内核安装/更新 ──
 latest_ver() {
@@ -774,7 +761,7 @@ next_user_name() {
 }
 
 menu_users() {
-  local c n new uidx name np defname
+  local c n uidx name np defname
   while :; do
     screen "用户管理"
     n=$(jq '.users|length' "$CFG" 2>/dev/null || echo 0)
@@ -796,22 +783,19 @@ menu_users() {
           err "用户已存在"; continue
         fi
         ask_user_pass np || continue
-        new=$(jq --arg n "$name" --arg p "$np" '.users += [{name:$n,password:$p}]' "$CFG") || { err "生成配置失败"; continue; }
-        cfg_commit "$new" && ok "已添加用户 $name"
+        jq_commit --arg n "$name" --arg p "$np" '.users += [{name:$n,password:$p}]' && ok "已添加用户 $name"
         ;;
       2)
         ask_index uidx "$n" "删除用户序号" || continue
         name=$(jq -r --argjson i "$((uidx - 1))" '.users[$i].name' "$CFG")
         yn "确认删除用户 $name？" n || continue
-        new=$(jq --argjson i "$((uidx - 1))" 'del(.users[$i])' "$CFG")
-        if cfg_commit "$new"; then ok "已删除用户 $name"; else err "删除用户失败"; fi
+        if jq_commit --argjson i "$((uidx - 1))" 'del(.users[$i])'; then ok "已删除用户 $name"; else err "删除用户失败"; fi
         ;;
       3)
         ask_index uidx "$n" "重置密码用户序号" || continue
         name=$(jq -r --argjson i "$((uidx - 1))" '.users[$i].name' "$CFG")
         ask_user_pass np || continue
-        new=$(jq --argjson i "$((uidx - 1))" --arg p "$np" '.users[$i].password=$p | del(.users[$i].hashedPassword)' "$CFG")
-        cfg_commit "$new" && ok "已重置 $name 的密码"
+        jq_commit --argjson i "$((uidx - 1))" --arg p "$np" '.users[$i].password=$p | del(.users[$i].hashedPassword)' && ok "已重置 $name 的密码"
         ;;
       0) return 0 ;;
       *) err "无效选择" ;;
@@ -884,16 +868,16 @@ menu_add() {
 }
 
 menu_ports() {
-  local c proto spec new idx n pc
+  local c proto spec new idx n pc lines
   while :; do
     screen "端口管理"
-    n=$(jq '.portBindings|length' "$CFG" 2>/dev/null || echo 0)
-    [[ $n =~ ^[0-9]+$ ]] || n=0
-    if [ "$n" -eq 0 ]; then dim "暂无端口绑定"; else
-      jq -r '.portBindings|to_entries[]|[
+    lines=$(jq -r '(.portBindings|length), (.portBindings|to_entries[]|[
         (.key+1|tostring), (.value.protocol // "TCP"),
         (if .value.port then (.value.port|tostring) else .value.portRange end)
-      ]|@tsv' "$CFG" | while IFS=$'\t' read -r i proto spec; do printf '%-3s %-4s %s\n' "$i" "$proto" "$spec"; done
+      ]|@tsv)' "$CFG" 2>/dev/null || true)
+    n=${lines%%$'\n'*}; [[ $n =~ ^[0-9]+$ ]] || n=0
+    if [ "$n" -eq 0 ]; then dim "暂无端口绑定"; else
+      while IFS=$'\t' read -r i proto spec; do [ -n "$i" ] && printf '%-3s %-4s %s\n' "$i" "$proto" "$spec"; done < <(printf '%s\n' "$lines" | tail -n +2)
     fi
     item 1 "新增端口"
     item 2 "删除端口"
@@ -912,11 +896,10 @@ menu_ports() {
         ;;
       2)
         ask_index idx "$n" "端口序号" || continue
-        proto=$(jq -r --argjson i "$((idx - 1))" '.portBindings[$i].protocol' "$CFG")
-        spec=$(jq -r --argjson i "$((idx - 1))" '.portBindings[$i] | if .port then (.port|tostring) else .portRange end' "$CFG")
+        IFS=$'\t' read -r proto spec < <(jq -r --argjson i "$((idx - 1))" '.portBindings[$i]|[.protocol // "TCP", (if .port then (.port|tostring) else .portRange end)]|@tsv' "$CFG")
+        [ -n "$spec" ] || { err "端口不存在"; continue; }
         yn "确认删除端口 $proto $spec？" n || continue
-        new=$(jq --argjson i "$((idx - 1))" 'del(.portBindings[$i])' "$CFG")
-        cfg_commit "$new" && ok "已删除端口 $proto $spec"
+        jq_commit --argjson i "$((idx - 1))" 'del(.portBindings[$i])' && ok "已删除端口 $proto $spec"
         ;;
       0) return 0 ;;
       *) err "无效选择" ;;
@@ -926,7 +909,7 @@ menu_ports() {
 
 # ── 设置 ──
 menu_settings() {
-  local c v old h new idx
+  local c v old h idx
   while :; do
     screen "设置"
     row "MTU" "$(jq -r '.mtu // 1400' "$CFG")"
@@ -950,14 +933,12 @@ menu_settings() {
         if ! [[ $v =~ ^[0-9]{4}$ ]] || [ "$((10#$v))" -lt 1280 ] || [ "$((10#$v))" -gt 1500 ]; then
           err "MTU 需在 1280-1500 之间"; continue
         fi
-        new=$(jq --argjson m "$((10#$v))" '.mtu=$m' "$CFG")
-        cfg_commit "$new" && ok "MTU: $((10#$v))"
+        jq_commit --argjson m "$((10#$v))" '.mtu=$m' && ok "MTU: $((10#$v))"
         ;;
       2)
         choose idx "DNS 策略" "${DNS_OPTS[@]}" || continue
         v=${DNS_OPTS[$((idx - 1))]}
-        new=$(jq --arg v "$v" '.dns = ((.dns // {}) + {dualStack:$v})' "$CFG")
-        cfg_commit "$new" && ok "DNS 策略：$v"
+        jq_commit --arg v "$v" '.dns = ((.dns // {}) + {dualStack:$v})' && ok "DNS 策略：$v"
         ;;
       3)
         old=$(jq -r '.listenIPAddress // empty' "$CFG")
@@ -965,11 +946,9 @@ menu_settings() {
         [ "$h" = 0 ] && continue
         if [[ $h == \[*\] ]]; then h=${h:1:${#h}-2}; fi
         if [ -z "$h" ] || [ "$h" = "-" ]; then
-          new=$(jq 'del(.listenIPAddress)' "$CFG")
-          cfg_commit "$new" && ok "监听 IP: 全部"
+          jq_commit 'del(.listenIPAddress)' && ok "监听 IP: 全部"
         elif valid_ip "$h"; then
-          new=$(jq --arg ip "$h" '.listenIPAddress=$ip' "$CFG")
-          cfg_commit "$new" && ok "监听 IP: $h"
+          jq_commit --arg ip "$h" '.listenIPAddress=$ip' && ok "监听 IP: $h"
         else
           err "IP 地址无效"
         fi
@@ -989,8 +968,7 @@ menu_settings() {
       5)
         choose idx "日志级别" "${LOG_LEVELS[@]}" || continue
         v=${LOG_LEVELS[$((idx - 1))]}
-        new=$(jq --arg v "$v" '.loggingLevel=$v' "$CFG")
-        cfg_commit "$new" && ok "日志级别：$v"
+        jq_commit --arg v "$v" '.loggingLevel=$v' && ok "日志级别：$v"
         ;;
       0) return 0 ;;
       *) err "无效选择" ;;
@@ -1163,7 +1141,7 @@ guard_fetch_cn() {
   rm -f "$clean"
   dim "下载大陆 IP 列表…"
   if ! fetch_file "$raw" \
-      https://raw.githubusercontent.com/17mon/china_ip_list/master/china_ip_list.txt \
+      https://raw.githubusercontent.com/gaoyifan/china-operator-ip/ip-lists/china.txt \
       https://www.ipdeny.com/ipblocks/data/aggregated/cn-aggregated.zone; then
     rm -f "$raw" "$clean"; err "下载大陆 IP 列表失败"; return 1
   fi
@@ -1260,25 +1238,18 @@ relay_conflict() {
   awk -v s="$s" -v e="$e" -v k="$k" 'NF==4 { p=$2+0; if (p>=s && p<=e && ($1==k || $1=="both" || k=="both")) f=1 } END{exit !f}' "$RELAY_CONF"
 }
 
-relay_port_free_quiet() {
+relay_port_reason() {
   local p=$1 kind=$2
-  ! relay_conflict "$p" "$p" "$kind" || return 1
-  if [ "$kind" != udp ] && binding_conflict TCP "$p" "$p"; then return 1; fi
-  if [ "$kind" != tcp ] && binding_conflict UDP "$p" "$p"; then return 1; fi
-  if [ "$kind" != udp ] && port_used "$p" tcp; then return 1; fi
-  if [ "$kind" != tcp ] && port_used "$p" udp; then return 1; fi
+  RP_REASON=
+  if relay_conflict "$p" "$p" "$kind"; then RP_REASON="端口 $p 已在中转规则中"; return 1; fi
+  if [ "$kind" != udp ] && binding_conflict TCP "$p" "$p"; then RP_REASON="TCP $p 与代理入站端口冲突"; return 1; fi
+  if [ "$kind" != tcp ] && binding_conflict UDP "$p" "$p"; then RP_REASON="UDP $p 与代理入站端口冲突"; return 1; fi
+  if [ "$kind" != udp ] && port_used "$p" tcp; then RP_REASON="TCP $p 已被系统占用"; return 1; fi
+  if [ "$kind" != tcp ] && port_used "$p" udp; then RP_REASON="UDP $p 已被系统占用"; return 1; fi
   return 0
 }
-
-relay_port_check() {
-  local p=$1 kind=$2
-  if relay_conflict "$p" "$p" "$kind"; then bad "端口 $p 已在中转规则中"; return 1; fi
-  if [ "$kind" != udp ] && binding_conflict TCP "$p" "$p"; then bad "TCP $p 与代理入站端口冲突"; return 1; fi
-  if [ "$kind" != tcp ] && binding_conflict UDP "$p" "$p"; then bad "UDP $p 与代理入站端口冲突"; return 1; fi
-  if [ "$kind" != udp ] && port_used "$p" tcp; then bad "TCP $p 已被系统占用"; return 1; fi
-  if [ "$kind" != tcp ] && port_used "$p" udp; then bad "UDP $p 已被系统占用"; return 1; fi
-  return 0
-}
+relay_port_free_quiet() { relay_port_reason "$1" "$2"; }
+relay_port_check() { relay_port_reason "$1" "$2" || { bad "$RP_REASON"; return 1; }; }
 
 relay_ask_port() {
   local __v=$1 kind=$2 d=$3 p lbl tries=0
@@ -1478,6 +1449,15 @@ relay_set_content() {
   else : >"$tmp" || return 1; fi
   mv -f "$tmp" "$RELAY_CONF"
 }
+relay_apply_content() {
+  local old new=$1 msg=$2
+  old=$(cat "$RELAY_CONF" 2>/dev/null || true)
+  relay_set_content "$new" || { err "写入中转配置失败"; return 1; }
+  if nft_apply; then ok "$msg"; return 0; fi
+  relay_set_content "$old" || warn "恢复中转配置失败"
+  nft_apply >/dev/null 2>&1 || true
+  return 1
+}
 
 valid_relay_ip() {
   local a
@@ -1487,7 +1467,7 @@ valid_relay_ip() {
 }
 
 relay_add() {
-  local t kind lp dip dp old new
+  local t kind lp dip dp new
   nft_install || return 1
   choose t "协议" "TCP+UDP" "TCP" "UDP" || return 1
   case $t in 1) kind=both ;; 2) kind=tcp ;; 3) kind=udp ;; esac
@@ -1505,21 +1485,16 @@ relay_add() {
     bad "端口需为 1-65535"
   done
   dp=$((10#$dp))
-  old=$(cat "$RELAY_CONF" 2>/dev/null || true)
-  new="$kind $lp $dip $dp"
-  if [ -n "$old" ]; then new="$old"$'\n'"$new"; fi
-  relay_set_content "$new" || { err "保存中转配置失败"; return 1; }
-  if ! nft_apply; then relay_set_content "$old" || warn "恢复中转配置失败"; return 1; fi
-  ok "已添加：$lp/$kind → $dip:$dp"
+  new=$(cat "$RELAY_CONF" 2>/dev/null || true; printf '%s %s %s %s\n' "$kind" "$lp" "$dip" "$dp")
+  relay_apply_content "$new" "已添加：$lp/$kind → $dip:$dp"
 }
 
 relay_del() {
-  local idx i line new old
+  local idx i line new
   local -a arr=() out=()
   mapfile -t arr < <(relay_lines)
   [ ${#arr[@]} -gt 0 ] || { inf "暂无规则"; return 0; }
   ask_index idx "${#arr[@]}" "删除序号" || return 0
-  old=$(cat "$RELAY_CONF" 2>/dev/null || true)
   i=0
   for line in "${arr[@]}"; do
     i=$((i + 1))
@@ -1527,19 +1502,12 @@ relay_del() {
   done
   new=
   if [ ${#out[@]} -gt 0 ]; then new=$(printf '%s\n' "${out[@]}"); fi
-  if ! relay_set_content "$new"; then err "写入中转配置失败"; return 1; fi
-  if ! nft_apply; then relay_set_content "$old" || warn "恢复中转配置失败"; return 1; fi
-  ok "已删除"
-  return 0
+  relay_apply_content "$new" "已删除"
 }
 
 relay_clear() {
-  local old
   yn "确认清除全部中转规则？" n || return 1
-  old=$(cat "$RELAY_CONF" 2>/dev/null || true)
-  relay_set_content "" || { err "写入中转配置失败"; return 1; }
-  if ! nft_apply; then relay_set_content "$old" || warn "恢复中转配置失败"; return 1; fi
-  ok "已清除"
+  relay_apply_content "" "已清除"
 }
 
 nft_uninstall() {
@@ -1612,8 +1580,8 @@ menu_guard() {
 }
 
 # ── 送中检测 ──
-CN_UA_CHROME='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
-CN_UA_IPHONE='Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1'
+CN_UA_CHROME='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36'
+CN_UA_IPHONE='Mozilla/5.0 (iPhone; CPU iPhone OS 27_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.0 Mobile/15E148 Safari/604.1'
 
 curl_err_text() {
   case $1 in
@@ -1725,16 +1693,12 @@ main() {
   fi
   deps
   ensure_user || { err "初始化用户失败"; exit 1; }
+  if [ $fresh = 1 ]; then core_install || exit 1; else refresh_ver; fi
+  cfg_init || exit 1
+  svc_write || { err "写入服务配置失败"; exit 1; }
   if [ $fresh = 1 ]; then
-    core_install || exit 1
-    cfg_init || exit 1
-    svc_write || { err "写入服务配置失败"; exit 1; }
     ok "安装完成（mita v$VER）"
     inf "尚未新增入站，请从菜单选择「新增入站」"
-  else
-    cfg_init || exit 1
-    refresh_ver
-    svc_write || { err "写入服务配置失败"; exit 1; }
   fi
   menu_main
 }
