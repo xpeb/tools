@@ -22,6 +22,7 @@ MARK=$DIR/.created
 RELAY_CONF=$DIR/relay.conf
 RELAY_NFT=$DIR/relay.nft
 RELAY_IPFWD=$DIR/relay.ipfwd
+RELAY_IPFWD6=$DIR/relay.ipfwd6
 NFT_MARK=$DIR/.nft-installed
 NFT_TABLE=xray_relay
 NFT_SVC=$SVC-relay
@@ -1476,19 +1477,69 @@ ip_forward_on() {
   [ "$(ip_forward_get)" = 1 ] || echo 1 > /proc/sys/net/ipv4/ip_forward 2>/dev/null
   [ "$(ip_forward_get)" = 1 ]
 }
+ipv6_forward_get() { cat /proc/sys/net/ipv6/conf/all/forwarding 2>/dev/null; }
+ipv6_forward_on() {
+  [ "$(ipv6_forward_get)" = 1 ] && return 0
+  command -v sysctl >/dev/null 2>&1 && sysctl -w net.ipv6.conf.all.forwarding=1 >/dev/null 2>&1
+  [ "$(ipv6_forward_get)" = 1 ] || echo 1 > /proc/sys/net/ipv6/conf/all/forwarding 2>/dev/null
+  [ "$(ipv6_forward_get)" = 1 ]
+}
 
 relay_lines() { [ -f "$RELAY_CONF" ] && awk 'NF==4' "$RELAY_CONF"; }
 relay_count() { relay_lines | wc -l | tr -d ' '; }
+relay_has_v4() { relay_lines | awk 'NF==4 && $3 !~ /:/ {f=1} END{exit !f}'; }
+relay_has_v6() { relay_lines | awk 'NF==4 && $3 ~ /:/ {f=1} END{exit !f}'; }
 valid_ipv4() {
   local IFS=. o
   [[ $1 =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || return 1
   for o in $1; do [ "$((10#$o))" -le 255 ] || return 1; done
 }
 
+# 校验纯十六进制 IPv6 地址（不含内嵌 IPv4 形式），供 nft 中转目标使用
+_ipv6_groups() {
+  local s=$1 g n=0
+  _V6N=0
+  [ -n "$s" ] || return 0
+  [[ $s != :* && $s != *: ]] || return 1
+  local IFS=:
+  for g in $s; do
+    [[ $g =~ ^[0-9A-Fa-f]{1,4}$ ]] || return 1
+    n=$((n + 1))
+  done
+  _V6N=$n
+}
+valid_ipv6() {
+  local ip=${1-} left right n=0
+  [[ $ip == *:* && $ip =~ ^[0-9A-Fa-f:]+$ ]] || return 1
+  [[ $ip != *:::* ]] || return 1
+  if [[ $ip == *::* ]]; then
+    [[ ${ip#*::} != *::* ]] || return 1
+    left=${ip%%::*}; right=${ip#*::}
+    _ipv6_groups "$left" || return 1; n=$_V6N
+    _ipv6_groups "$right" || return 1; n=$((n + _V6N))
+    [ "$n" -lt 8 ]
+  else
+    _ipv6_groups "$ip" || return 1
+    [ "$_V6N" -eq 8 ]
+  fi
+}
+
 relay_svc_write() {
-  local nb fwd='' unit new
+  local nb fwd='' ostart='' unit new
   nb=$(command -v nft)
-  [ -n "$(relay_lines)" ] && fwd="ExecStartPre=/bin/sh -c 'echo 1 > /proc/sys/net/ipv4/ip_forward'"
+  if relay_has_v4; then
+    fwd="ExecStartPre=/bin/sh -c 'echo 1 > /proc/sys/net/ipv4/ip_forward'"
+    ostart="echo 1 > /proc/sys/net/ipv4/ip_forward 2>/dev/null"
+  fi
+  if relay_has_v6; then
+    if [ -n "$fwd" ]; then
+      fwd="ExecStartPre=/bin/sh -c 'echo 1 > /proc/sys/net/ipv4/ip_forward; echo 1 > /proc/sys/net/ipv6/conf/all/forwarding'"
+      ostart="$ostart; echo 1 > /proc/sys/net/ipv6/conf/all/forwarding 2>/dev/null"
+    else
+      fwd="ExecStartPre=/bin/sh -c 'echo 1 > /proc/sys/net/ipv6/conf/all/forwarding'"
+      ostart="echo 1 > /proc/sys/net/ipv6/conf/all/forwarding 2>/dev/null"
+    fi
+  fi
   if [ "$INIT" = systemd ]; then
     unit=/etc/systemd/system/$NFT_SVC.service
     new=$(cat <<EOF
@@ -1528,7 +1579,7 @@ EOF
 description="$SVC nftables rules"
 start() {
   ebegin "Loading $SVC nft rules"
-  [ -n "$(relay_lines)" ] && echo 1 > /proc/sys/net/ipv4/ip_forward 2>/dev/null
+  ${ostart:-:}
   $nb delete table ip $NFT_TABLE 2>/dev/null
   $nb delete table ip6 $NFT_TABLE 2>/dev/null
   $nb -f $RELAY_NFT
@@ -1571,67 +1622,101 @@ relay_remove() {
     [ "$(cat "$RELAY_IPFWD" 2>/dev/null)" = 0 ] && echo 0 > /proc/sys/net/ipv4/ip_forward 2>/dev/null
     rm -f "$RELAY_IPFWD"
   fi
+  if [ -f "$RELAY_IPFWD6" ]; then
+    [ "$(cat "$RELAY_IPFWD6" 2>/dev/null)" = 0 ] && echo 0 > /proc/sys/net/ipv6/conf/all/forwarding 2>/dev/null
+    rm -f "$RELAY_IPFWD6"
+  fi
   return 0
 }
 
 relay_apply_rules() {
-  local tmp=$RELAY_NFT.tmp line p lp dip dp prev
-  local -a arr hops
+  local tmp=$RELAY_NFT.tmp line p lp dip dp prev conf=/etc/sysctl.d/99-$SVC-relay.conf
+  local -a arr hops v4 v6
   rm -f "$RELAY_NFT.prev"
   mapfile -t arr < <(relay_lines)
   mapfile -t hops < <(hop_rules)
   if [ ${#arr[@]} -eq 0 ] && [ ${#hops[@]} -eq 0 ]; then relay_remove; return 0; fi
   nft_present || { err "未安装 nftables"; return 1; }
-  if [ ${#arr[@]} -gt 0 ]; then
+  for line in "${arr[@]}"; do
+    read -r p lp dip dp <<<"$line"
+    if [[ $dip == *:* ]]; then v6+=("$line"); else v4+=("$line"); fi
+  done
+  if [ ${#v4[@]} -gt 0 ]; then
     [ -f "$RELAY_IPFWD" ] || printf '%s\n' "$(ip_forward_get)" > "$RELAY_IPFWD"
     ip_forward_on || warn "无法开启 IPv4 转发"
-    mkdir -p /etc/sysctl.d
-    printf 'net.ipv4.ip_forward = 1\n' > /etc/sysctl.d/99-$SVC-relay.conf 2>/dev/null
   elif [ -f "$RELAY_IPFWD" ]; then
     [ "$(cat "$RELAY_IPFWD" 2>/dev/null)" = 0 ] && echo 0 > /proc/sys/net/ipv4/ip_forward 2>/dev/null
-    rm -f "$RELAY_IPFWD" /etc/sysctl.d/99-$SVC-relay.conf
+    rm -f "$RELAY_IPFWD"
+  fi
+  if [ ${#v6[@]} -gt 0 ]; then
+    [ -f "$RELAY_IPFWD6" ] || printf '%s\n' "$(ipv6_forward_get)" > "$RELAY_IPFWD6"
+    ipv6_forward_on || warn "无法开启 IPv6 转发"
+  elif [ -f "$RELAY_IPFWD6" ]; then
+    [ "$(cat "$RELAY_IPFWD6" 2>/dev/null)" = 0 ] && echo 0 > /proc/sys/net/ipv6/conf/all/forwarding 2>/dev/null
+    rm -f "$RELAY_IPFWD6"
+  fi
+  if [ ${#v4[@]} -gt 0 ] || [ ${#v6[@]} -gt 0 ]; then
+    mkdir -p /etc/sysctl.d
+    {
+      [ ${#v4[@]} -gt 0 ] && printf 'net.ipv4.ip_forward = 1\n'
+      [ ${#v6[@]} -gt 0 ] && printf 'net.ipv6.conf.all.forwarding = 1\n'
+    } > "$conf" 2>/dev/null
+  else
+    rm -f "$conf"
   fi
   {
-    printf 'table ip %s {\n  chain prerouting {\n    type nat hook prerouting priority -100; policy accept;\n' "$NFT_TABLE"
-    for line in "${arr[@]}"; do
-      read -r p lp dip dp <<<"$line"
-      [ "$p" = udp ] || printf '    tcp dport %s dnat to %s:%s\n' "$lp" "$dip" "$dp"
-      [ "$p" = tcp ] || printf '    udp dport %s dnat to %s:%s\n' "$lp" "$dip" "$dp"
-    done
-    for line in "${hops[@]}"; do
-      read -r lp dp p <<<"$line"
-      printf '    udp dport %s redirect to :%s\n' "$lp" "$dp"
-    done
-    printf '  }\n'
-    if [ ${#hops[@]} -gt 0 ]; then
-      printf '  chain output {\n    type nat hook output priority -100; policy accept;\n'
-      for line in "${hops[@]}"; do
-        read -r lp dp p la <<<"$line"
-        case $la in
-          ""|0.0.0.0|::) printf '    fib daddr type local udp dport %s dnat to 127.0.0.1:%s\n' "$lp" "$dp" ;;
-          *:*) ;;
-          *) printf '    fib daddr type local udp dport %s dnat to %s:%s\n' "$lp" "$la" "$dp" ;;
-        esac
+    if [ ${#v4[@]} -gt 0 ] || [ ${#hops[@]} -gt 0 ]; then
+      printf 'table ip %s {\n  chain prerouting {\n    type nat hook prerouting priority -100; policy accept;\n' "$NFT_TABLE"
+      for line in "${v4[@]}"; do
+        read -r p lp dip dp <<<"$line"
+        [ "$p" = udp ] || printf '    tcp dport %s dnat to %s:%s\n' "$lp" "$dip" "$dp"
+        [ "$p" = tcp ] || printf '    udp dport %s dnat to %s:%s\n' "$lp" "$dip" "$dp"
       done
-      printf '  }\n'
-    fi
-    [ ${#arr[@]} -gt 0 ] && printf '  chain postrouting {\n    type nat hook postrouting priority 100; policy accept;\n    ct status dnat masquerade\n  }\n'
-    printf '}\n'
-    if [ ${#hops[@]} -gt 0 ]; then
-      printf 'table ip6 %s {\n  chain prerouting {\n    type nat hook prerouting priority -100; policy accept;\n' "$NFT_TABLE"
       for line in "${hops[@]}"; do
         read -r lp dp p <<<"$line"
         printf '    udp dport %s redirect to :%s\n' "$lp" "$dp"
       done
-      printf '  }\n  chain output {\n    type nat hook output priority -100; policy accept;\n'
-      for line in "${hops[@]}"; do
-        read -r lp dp p la <<<"$line"
-        case $la in
-          ""|::|0.0.0.0) printf '    fib daddr type local udp dport %s dnat to [::1]:%s\n' "$lp" "$dp" ;;
-          *:*) printf '    fib daddr type local udp dport %s dnat to [%s]:%s\n' "$lp" "$la" "$dp" ;;
-        esac
+      printf '  }\n'
+      if [ ${#hops[@]} -gt 0 ]; then
+        printf '  chain output {\n    type nat hook output priority -100; policy accept;\n'
+        for line in "${hops[@]}"; do
+          read -r lp dp p la <<<"$line"
+          case $la in
+            ""|0.0.0.0|::) printf '    fib daddr type local udp dport %s dnat to 127.0.0.1:%s\n' "$lp" "$dp" ;;
+            *:*) ;;
+            *) printf '    fib daddr type local udp dport %s dnat to %s:%s\n' "$lp" "$la" "$dp" ;;
+          esac
+        done
+        printf '  }\n'
+      fi
+      [ ${#v4[@]} -gt 0 ] && printf '  chain postrouting {\n    type nat hook postrouting priority 100; policy accept;\n    ct status dnat masquerade\n  }\n'
+      printf '}\n'
+    fi
+    if [ ${#v6[@]} -gt 0 ] || [ ${#hops[@]} -gt 0 ]; then
+      printf 'table ip6 %s {\n  chain prerouting {\n    type nat hook prerouting priority -100; policy accept;\n' "$NFT_TABLE"
+      for line in "${v6[@]}"; do
+        read -r p lp dip dp <<<"$line"
+        [ "$p" = udp ] || printf '    tcp dport %s dnat to [%s]:%s\n' "$lp" "$dip" "$dp"
+        [ "$p" = tcp ] || printf '    udp dport %s dnat to [%s]:%s\n' "$lp" "$dip" "$dp"
       done
-      printf '  }\n}\n'
+      for line in "${hops[@]}"; do
+        read -r lp dp p <<<"$line"
+        printf '    udp dport %s redirect to :%s\n' "$lp" "$dp"
+      done
+      printf '  }\n'
+      if [ ${#hops[@]} -gt 0 ]; then
+        printf '  chain output {\n    type nat hook output priority -100; policy accept;\n'
+        for line in "${hops[@]}"; do
+          read -r lp dp p la <<<"$line"
+          case $la in
+            ""|::|0.0.0.0) printf '    fib daddr type local udp dport %s dnat to [::1]:%s\n' "$lp" "$dp" ;;
+            *:*) printf '    fib daddr type local udp dport %s dnat to [%s]:%s\n' "$lp" "$la" "$dp" ;;
+          esac
+        done
+        printf '  }\n'
+      fi
+      [ ${#v6[@]} -gt 0 ] && printf '  chain postrouting {\n    type nat hook postrouting priority 100; policy accept;\n    ct status dnat masquerade\n  }\n'
+      printf '}\n'
     fi
   } > "$tmp"
   nft -c -f "$tmp" >/dev/null 2>&1 || { err "nft 规则无效"; rm -f "$tmp"; return 1; }
@@ -1658,18 +1743,19 @@ relay_set_content() {
   return 1
 }
 relay_add() {
-  local t kind lp dip dp new
+  local t kind lp dip dp new tgt
   nft_install || return 1
   choose t "协议" "TCP+UDP" "TCP" "UDP" || return
   case $t in 1) kind=both ;; 2) kind=tcp ;; 3) kind=udp ;; esac
   ask_port lp "$kind" 10000 || return
   while :; do
-    ask dip "目标 IP${D}（0=返回）${N}" ""
+    ask dip "目标 IP${D}（IPv4 / IPv6，0=返回）${N}" ""
     [ "$dip" = 0 ] && return
-    valid_ipv4 "$dip" && break
-    bad "IPv4 地址无效"
+    if valid_ipv4 "$dip" || valid_ipv6 "$dip"; then break; fi
+    bad "IP 地址无效"
   done
-  if [[ $dip == 127.* ]] || [[ $dip == 10.* ]] || [[ $dip == 192.168.* ]] || [[ $dip =~ ^172\.(1[6-9]|2[0-9]|3[01])\. ]]; then
+  if [[ $dip == 127.* ]] || [[ $dip == 10.* ]] || [[ $dip == 192.168.* ]] || [[ $dip =~ ^172\.(1[6-9]|2[0-9]|3[01])\. ]] \
+    || [[ $dip == ::1 ]] || [[ $dip == fe80:* ]] || [[ $dip == f[cd]* ]]; then
     yn "目标是本机/内网地址 $dip，确认转发到公网？" n || return
   fi
   while :; do
@@ -1679,8 +1765,10 @@ relay_add() {
     bad "端口需为 1-65535"
   done
   dp=$((10#$dp))
+  tgt=$dip
+  [[ $dip == *:* ]] && tgt="[$dip]"
   new=$(cat "$RELAY_CONF" 2>/dev/null || true; printf '%s %s %s %s\n' "$kind" "$lp" "$dip" "$dp")
-  relay_set_content "$new" && ok "已添加：$lp/$kind → $dip:$dp"
+  relay_set_content "$new" && ok "已添加：$lp/$kind → $tgt:$dp"
 }
 
 relay_del() {
@@ -1728,12 +1816,12 @@ menu_relay() {
   while :; do
     screen "端口中转"
     row "nftables" "$(nft_state)"
-    row "转发" "$([ "$(ip_forward_get)" = 1 ] && printf '%s已开启%s' "$G" "$N" || echo 未开启)"
+    row "转发" "IPv4 $([ "$(ip_forward_get)" = 1 ] && printf '%s已开启%s' "$G" "$N" || echo 未开启) · IPv6 $([ "$(ipv6_forward_get)" = 1 ] && printf '%s已开启%s' "$G" "$N" || echo 未开启)"
     i=0
     while IFS= read -r l; do
       i=$((i+1))
       read -r p lp dip dp <<<"$l"
-      row "$i" "$lp/$p → $dip:$dp"
+      if [[ $dip == *:* ]]; then row "$i" "$lp/$p → [$dip]:$dp"; else row "$i" "$lp/$p → $dip:$dp"; fi
     done < <(relay_lines)
     [ $i -gt 0 ] || dim "暂无规则"
     item 1 "添加规则"

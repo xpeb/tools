@@ -37,7 +37,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/xpeb/tools/main/vps.sh)
 
 - **网络设置**（sing-box、xray-core）：开启 TCP Fast Open 时同时写入 `net.ipv4.tcp_fastopen=3`，需客户端也开启；MPTCP 需两端内核支持（Linux 5.6+）。
 - **禁止大陆访问 / 禁止 BT**（sing-box、xray-core）：同时约束 IPv4 与 IPv6 来源，禁止出站为 `freedom` + `firewall: block`。
-- **端口跳跃 / 中转**（sing-box、xray-core）：端口跳跃重定向范围内全部 UDP 流量；中转仅支持 IPv4 目标。
+- **端口跳跃 / 中转**（sing-box、xray-core）：端口跳跃重定向范围内全部 UDP 流量；中转支持 IPv4 / IPv6 目标（IPv6 目标会自动开启 `net.ipv6.conf.all.forwarding`）。
 - **证书**：sing-box 监听文件变化自动重载，Xray 每小时热加载，均无需重启服务。
 - **内核校验**：均校验 Release 资产 SHA256；sing-box 在 GitHub API 摘要被限流时会中止，稍后重试即可。
 - **Xray-core 26.x**：Shadowsocks 入站已标记 deprecated（仍可用，配置校验有 Warning）。
