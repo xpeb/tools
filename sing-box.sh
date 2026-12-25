@@ -358,13 +358,10 @@ svc_log_tail() {
 
 # ── 安装 / 配置 ──
 latest_tag() {
-  local t i
-  for i in 1 2 3; do
-    t=$(curl -fsSLI -m15 -o /dev/null -w '%{url_effective}' https://github.com/SagerNet/sing-box/releases/latest 2>/dev/null | sed 's#.*/##')
-    [[ $t == v* ]] && { echo "$t"; return 0; }
-    sleep 2
-  done
-  return 1
+  local t
+  t=$(curl -fsSLI -m15 -o /dev/null -w '%{url_effective}' https://github.com/SagerNet/sing-box/releases/latest 2>/dev/null | sed 's#.*/##')
+  [[ $t == v* ]] || return 1
+  echo "$t"
 }
 
 core_install() {

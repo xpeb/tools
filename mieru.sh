@@ -593,14 +593,11 @@ jq_commit() { local n; n=$(jq "$@" "$CFG") || { err "生成配置失败"; return
 
 # ── 内核安装/更新 ──
 latest_ver() {
-  local tag i
-  for i in 1 2 3; do
-    tag=$(curl -fsSLI -m15 -o /dev/null -w '%{url_effective}' \
-      https://github.com/enfein/mieru/releases/latest 2>/dev/null | sed 's#.*/##')
-    if [[ $tag =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then printf '%s\n' "${BASH_REMATCH[1]}"; return 0; fi
-    sleep 2
-  done
-  return 1
+  local tag
+  tag=$(curl -fsSLI -m15 -o /dev/null -w '%{url_effective}' \
+    https://github.com/enfein/mieru/releases/latest 2>/dev/null | sed 's#.*/##')
+  [[ $tag =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]] || return 1
+  printf '%s\n' "${BASH_REMATCH[1]}"
 }
 
 core_install() {
