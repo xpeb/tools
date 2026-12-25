@@ -26,6 +26,7 @@ NFT_MARK=$DIR/.nft-installed
 NFT_TABLE=xray_relay
 NFT_SVC=$SVC-relay
 GEOIP_FILE=$DIR/geoip.dat
+CN6_FILE=$DIR/cn6.txt
 ACME_TAG=3.1.8
 ACME_SHA256=b605e8d65db2002d4c54d1f065d67c3317b7758cf1fe2ebb61bbefc5635d2c7b
 LOG_FILE=/run/$SVC.log
@@ -57,6 +58,7 @@ bad()  { printf '%s✗%s %s\n' "$R" "$N" "$*" >&2; }
 pipe_say() { local l; while IFS= read -r l; do say "$l"; done; }
 on_int() { echo; exit 0; }
 urlenc() { jq -rn --arg s "$1" '$s|@uri'; }
+wlen() { local s=$1 b; b=$(LC_ALL=C; printf '%s' "${#s}"); echo $(( ${#s} + (b - ${#s}) / 2 )); }
 
 item() {
   if [ -n "${3:-}" ]; then printf '%s%s %s%s\n' "$3" "$1" "$2" "$N"
@@ -66,6 +68,8 @@ item() {
 ask() {
   local _d=${3:-} _r
   read -r -p "${C}›${N} $2${_d:+ ${D}[$_d]${N}}: " _r || { echo; exit 0; }
+  _r=${_r#"${_r%%[![:space:]]*}"}
+  _r=${_r%"${_r##*[![:space:]]}"}
   printf -v "$1" '%s' "${_r:-$_d}"
 }
 
@@ -119,7 +123,7 @@ screen() {
   if [ -n "$ports" ]; then hdr+=" · 端口 $ports"; out+=" ${D}· 端口 $ports${N}"; fi
   printf '%s\n' "$out"
   [ -n "${1:-}" ] && printf '%s› %s%s\n' "$D" "$1" "$N"
-  mkhr "${#hdr}"; hr
+  mkhr "$(wlen "$hdr")"; hr
   if [ -n "$notice" ]; then printf '%s' "$notice"; hr; fi
 }
 
@@ -166,7 +170,10 @@ deps() {
 }
 
 # /proc 大小恒为 0，按内容判断
-has_v6_global() { awk '$4=="00"{f=1} END{exit !f}' /proc/net/if_inet6 2>/dev/null; }
+has_v6_global() {
+  ip -6 route get 2606:4700:4700::1111 >/dev/null 2>&1 && return 0
+  awk '$4=="00" && $1 !~ /^f[cd]/ {f=1} END{exit !f}' /proc/net/if_inet6 2>/dev/null
+}
 
 pub_ip() {
   local f=$1 re=$2 u ip; shift 2
@@ -323,24 +330,32 @@ logs_live() {
 }
 
 reload() {
-  local n
+  local mode=${1:-restart} n i
   n=$(n_inb)
   [[ $n =~ ^[0-9]+$ ]] || { err "读取配置失败"; return 1; }
   if [ "$n" -eq 0 ]; then
-    if [ "${1:-}" = start ]; then err "尚未新增入站，无法启动"; return 1; fi
+    if [ "$mode" = start ]; then err "尚未新增入站，无法启动"; return 1; fi
     svc stop
     svc_disable
     inf "尚未新增入站"
     return 0
   fi
+  if [ "$mode" = keep ]; then
+    is_up || { inf "配置已保存（服务当前未启动）"; return 0; }
+    mode=restart
+  fi
   svc_enable
-  svc "${1:-restart}" || warn "服务重启命令返回异常"
-  local i
+  svc "$mode" || warn "服务重启命令返回异常"
   for i in 1 2 3 4 5; do
     sleep 1
     if is_up; then ok "运行中"; return 0; fi
   done
-  err "启动失败"; return 1
+  err "启动失败"; svc_log_tail | pipe_say; return 1
+}
+
+svc_log_tail() {
+  if [ "$INIT" = systemd ]; then journalctl -u "$SVC" -n 15 --no-pager 2>/dev/null
+  else tail -n 15 "$LOG_FILE" 2>/dev/null; fi
 }
 
 # ── 安装 / 配置 ──
@@ -409,7 +424,7 @@ cfg_commit() {
   old=$(cat "$CFG" 2>/dev/null || true)
   mv -f "$t" "$CFG" || { err "保存失败"; return 1; }
   fix_perms
-  if ! out=$(reload 2>&1); then
+  if ! out=$(reload keep 2>&1); then
     if [ -n "$old" ]; then
       printf '%s\n' "$old" > "$CFG"; fix_perms
       reload >/dev/null 2>&1 || warn "原配置恢复后服务仍无法启动，请检查"
@@ -504,6 +519,12 @@ hop_rules() {
     | "\($h) \($i.port) \($i.tag) \($i.listen // "")"' "$CFG" "$META" 2>/dev/null
 }
 hop_count() { hop_rules | grep -c . || true; }
+hop_udp_used() {  # 范围内是否有系统已占用的 UDP 端口（仅提示）
+  local ha hb
+  ha=$(printf '%04X' "$1"); hb=$(printf '%04X' "$2")
+  cat /proc/net/udp /proc/net/udp6 2>/dev/null |
+    awk -v a="$ha" -v b="$hb" 'FNR>1 { p=substr($2,length($2)-3); if (p>=a && p<=b) { print p; exit } }' | grep -q .
+}
 hop_conflict() {
   local tag=$1 port=$2 r=$3 a=${3%-*} b=${3#*-} t p h
   hop_has_port "$r" "$port" && { bad "范围不能包含当前监听端口 $port"; return 0; }
@@ -520,6 +541,7 @@ hop_conflict() {
   if [ -f "$RELAY_CONF" ] && awk -v a="$a" -v b="$b" 'NF==4 && ($1=="udp"||$1=="both") && $2+0>=a && $2+0<=b {f=1} END{exit !f}' "$RELAY_CONF"; then
     bad "范围与中转规则冲突"; return 0
   fi
+  hop_udp_used "$a" "$b" && warn "范围 $r 内已有系统 UDP 监听，可能被重定向"
   return 1
 }
 
@@ -542,7 +564,7 @@ gen_enc() {
 }
 
 # ── 证书 ──
-valid_name() { [[ $1 =~ ^[A-Za-z0-9._-]+$ ]] && [[ ! $1 =~ ^[0-9.]+$ ]]; }
+valid_name() { [[ $1 =~ ^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$ ]]; }
 ask_domain() {
   local __d
   ask __d "域名${D}（空返回）${N}" ""
@@ -665,23 +687,24 @@ tls_json() {
 }
 
 # ── 网络: 监听/出口 ──
-L4=
-local_ip4() { ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="src"){print $(i+1); exit}}'; }
-prep_listen() {
-  [ "$1" = v4 ] || return 0
-  L4=$(local_ip4)
-  [ -n "$L4" ] || { err "无法获取本机 IPv4"; return 1; }
-}
-LMODE_DEF='def lmode: (.listen // "::") as $l
+LMODE_DEF='def lmode: .listen as $l
   | if .streamSettings.sockopt.V6Only == true then "v6"
-    elif ($l == "" or $l == "::") then "dual"
+    elif $l == "::" then "dual"
     elif ($l|test(":")) then "v6" else "v4" end; '
 LISTEN_TIDY='(if (.streamSettings.sockopt // null) == {} then del(.streamSettings.sockopt) else . end)
   | (if (.streamSettings // null) == {} then del(.streamSettings) else . end)'
+meta_get() { jq -r --arg k "$1" '.[$k] // false' "$META" 2>/dev/null; }
 listen_jq() {
-  local l=:: v='del(.streamSettings.sockopt.V6Only)'
-  case $1 in v4) l=$L4 ;; v6) v='.streamSettings.sockopt.V6Only=true' ;; esac
-  echo ".listen=\"$l\" | $v | $LISTEN_TIDY"
+  local l='::' v='del(.streamSettings.sockopt.V6Only)' x=''
+  case $1 in
+    v4) l='0.0.0.0' ;;
+    v6) v='.streamSettings.sockopt.V6Only=true' ;;
+  esac
+  if [ "$(meta_get _tfo)" = true ]; then x=' | .streamSettings.sockopt = (((.streamSettings.sockopt // {}) | .tcpFastOpen = true))'
+  else x=' | del(.streamSettings.sockopt.tcpFastOpen)'; fi
+  if [ "$(meta_get _mptcp)" = true ]; then x+=' | .streamSettings.sockopt = (((.streamSettings.sockopt // {}) | .tcpMptcp = true))'
+  else x+=' | del(.streamSettings.sockopt.tcpMptcp)'; fi
+  echo ".listen=\"$l\" | $v$x | $LISTEN_TIDY"
 }
 cur_listen() {
   local m
@@ -692,20 +715,44 @@ cur_listen() {
 }
 listen_label() { case $1 in v4) echo "仅 IPv4" ;; v6) echo "仅 IPv6" ;; *) echo "双栈" ;; esac; }
 
+# ── TCP 优化 ──
+tfo_enabled()   { jq -e '[.inbounds[]? | select(.streamSettings.sockopt.tcpFastOpen == true)] | length > 0' "$CFG" >/dev/null 2>&1; }
+mptcp_enabled() { jq -e '[.inbounds[]? | select(.streamSettings.sockopt.tcpMptcp == true)] | length > 0' "$CFG" >/dev/null 2>&1; }
+sysctl_set() {  # key value：立即生效并持久化
+  local k=$1 v=$2 f=/etc/sysctl.d/99-$SVC-net.conf p=/proc/sys/${1//.//}
+  [ -w "$p" ] && echo "$v" > "$p" 2>/dev/null
+  [ "$(cat "$p" 2>/dev/null)" = "$v" ] || return 1
+  mkdir -p /etc/sysctl.d
+  if [ -f "$f" ] && grep -q "^$k *=" "$f"; then sed -i "s/^$k *=.*/$k = $v/" "$f"
+  else printf '%s = %s\n' "$k" "$v" >> "$f"; fi
+}
+net_opt_toggle() {  # $1=_tfo|_mptcp  $2=显示名
+  local on
+  if [ "$(meta_get "$1")" = true ]; then on=false; else on=true; fi
+  meta_set "$1" "$on"
+  if ! set_listen "$(cur_listen)" >/dev/null; then
+    if [ "$on" = true ]; then meta_set "$1" false; else meta_set "$1" true; fi
+    err "$2：设置失败"; return 1
+  fi
+  if [ "$1" = _tfo ] && [ "$on" = true ]; then
+    sysctl_set net.ipv4.tcp_fastopen 3 || warn "无法写入 net.ipv4.tcp_fastopen=3，服务端 TFO 可能不生效"
+  fi
+  ok "$2：$([ "$on" = true ] && echo 已开启 || echo 已关闭)"
+}
+
 set_listen() {
   local new
   if [ "$1" = v6 ] && ! has_v6_global; then err "系统未启用全局 IPv6"; return 1; fi
-  prep_listen "$1" || return 1
   new=$(jq ".inbounds |= map($(listen_jq "$1"))" "$CFG") || { err "配置生成失败"; return 1; }
   cfg_commit "$new" || return 1
   meta_set _listen "\"$1\""
   [ "$(hop_count)" -gt 0 ] && { relay_apply_rules >/dev/null 2>&1 || warn "端口跳跃规则更新失败"; }
   ok "监听：$(listen_label "$1")"
-  [ "$1" = v4 ] && inf "已绑定 $L4（变更需重设）"
+  return 0
 }
 
 cur_egress() {
-  jq -r '([.outbounds[]|select(.tag=="direct")][0].streamSettings.sockopt // {}) as $s
+  jq -r '([.outbounds[]|select(.tag=="direct")][0].streamSettings.sockopt) as $s
     | if $s.domainStrategy == "UseIP" then (if $s.happyEyeballs.prioritizeIPv6 == true then "v6first" else "v4first" end)
       elif $s.domainStrategy == "ForceIPv4" then "v4only"
       elif $s.domainStrategy == "ForceIPv6" then "v6only"
@@ -785,6 +832,7 @@ menu_edit() {
           .inbounds |= map(if .tag==$old then
             .tag=$new | .port=$np
             | (if ((.settings.clients? // null) != null) then .settings.clients |= map(if ((.email? // "") == $old) then .email=$new else . end) else . end)
+            | (if ((.settings.users? // null) != null) then .settings.users |= map(if ((.email? // "") == $old) then .email=$new else . end) else . end)
           else . end)' || continue
         [ "$newtag" != "$tag" ] && meta_move "$tag" "$newtag"
         tag=$newtag
@@ -875,12 +923,18 @@ menu_net() {
     screen "网络设置"
     row 监听模式 "$(listen_label "$(cur_listen)")"
     row 出口策略 "$(egress_label "$(cur_egress)")"
+    row "TCP Fast Open" "$(tfo_enabled && printf '%s已开启%s' "$G" "$N" || echo 已关闭)"
+    row MPTCP "$(mptcp_enabled && printf '%s已开启%s' "$G" "$N" || echo 已关闭)"
     item 1 "监听模式"
     item 2 "出口策略"
+    item 3 "TCP Fast Open"
+    item 4 "MPTCP"
     sel c
     case $c in
       1) choose t "监听模式" "双栈监听" "仅 IPv4" "仅 IPv6" && set_listen "${lm[t-1]}" ;;
       2) choose t "出口策略" "IPv4 优先" "IPv6 优先" "仅 IPv4" "仅 IPv6" && set_egress "${eg[t-1]}" ;;
+      3) net_opt_toggle _tfo "TCP Fast Open" ;;
+      4) net_opt_toggle _mptcp "MPTCP" ;;
       0) return ;;
       *) err "无效选择" ;;
     esac
@@ -890,9 +944,10 @@ menu_net() {
 # ── 新增入站 ──
 commit_inbound() {
   local new mode
-  mode=$(cur_listen); prep_listen "$mode" || return 1
+  mode=$(cur_listen)
   new=$(jq --argjson i "$2" ".inbounds += [\$i | $(listen_jq "$mode")]" "$CFG") || { err "配置生成失败"; return 1; }
   cfg_commit "$new" || return 1
+  is_up || reload start >/dev/null 2>&1
   [ "$3" = '{}' ] || meta_set "$1" "$3"
   show_link "$1" new
 }
@@ -919,14 +974,8 @@ add_vless() {
       pick_cert || return
       ask_port port tcp 443 || return
       ;;
-    enc)
-      choose t "认证方式" "X25519" "ML-KEM-768" || return
-      gen_enc "$t" || { err "vlessenc 失败"; return; }
-      dec=$DEC
-      ask_port port tcp 443 || return
-      ;;
-    tlsenc)
-      pick_cert || return
+    enc|tlsenc)
+      [ "$sec" = tlsenc ] && { pick_cert || return; }
       choose t "认证方式" "X25519" "ML-KEM-768" || return
       gen_enc "$t" || { err "vlessenc 失败"; return; }
       dec=$DEC
@@ -975,6 +1024,7 @@ add_vless() {
 
 add_ss() {
   local t method n port pw tag ib
+  warn "Xray 已标记 Shadowsocks 入站为 deprecated，官方建议迁往 VLESS Encryption"
   choose t "加密方式" "2022-blake3-aes-128-gcm" "2022-blake3-aes-256-gcm" "2022-blake3-chacha20-poly1305" || return
   case $t in
     1) method=2022-blake3-aes-128-gcm; n=16 ;;
@@ -1099,7 +1149,12 @@ show_link() {
     fi
     say "$(link_of "$tag" "$h" "$sfx")"
   done
-  [ -n "$mh" ] && is_self "$CERTS/$mh.crt" && warn "自签证书（$mh）：已附证书指纹（pcs），旧客户端不支持时开启不安全连接"
+  [ -n "$mh" ] && is_self "$CERTS/$mh.crt" && {
+    case $desc in
+      Hysteria2*) warn "自签证书（$mh）：已附指纹（pinSHA256）与 insecure=1，旧客户端不支持时请手动信任证书" ;;
+      *) warn "自签证书（$mh）：已附证书指纹（pcs），旧客户端不支持时开启不安全连接" ;;
+    esac
+  }
   inf "请确保防火墙已放行对应端口"
 }
 
@@ -1183,7 +1238,7 @@ menu_svc() {
     sel c
     case $c in
       1) reload start ;;
-      2) svc stop; ok "已停止" ;;
+      2) if svc stop; then ok "已停止"; else err "停止失败"; fi ;;
       3) reload ;;
       4) logs_live ;;
       0) return ;;
@@ -1206,7 +1261,7 @@ menu_update() {
   if [ -f "$BIN" ]; then cp -p "$BIN" "$oldbin" || { err "备份旧内核失败"; return; }; fi
   is_up && was_up=1
   if ! xray_install "$tag"; then rm -f "$oldbin"; return; fi
-  if svc_write && reload; then
+  if svc_write && reload keep; then
     rm -f "$oldbin"
   else
     [ -s "$oldbin" ] && { mv -f "$oldbin" "$BIN"; fix_perms || true; }
@@ -1324,30 +1379,64 @@ cn_enabled() {
   jq -e '(.routing.rules // []) | any((.sourceIP // []) | index("geoip:cn"))' "$CFG" >/dev/null 2>&1
 }
 cn_label() { if cn_enabled; then printf '%s已开启%s' "$G" "$N"; else echo "已关闭"; fi; }
+# 「禁止」出站：freedom + firewall block（Xray 26 推荐的 blackhole 替代）
+BLOCK_DEF='def block_ensure: .outbounds |= (if any(.[]; .tag=="block") then . else . + [{tag:"block",protocol:"freedom",settings:{firewall:[{action:"block"}]}}] end);
+  def block_prune: if ((.routing.rules // []) | any(.outboundTag == "block")) then . else .outbounds |= map(select(.tag != "block")) end;
+  def routing_tidy: (if ((.routing.rules // []) | length) == 0 then del(.routing.rules) else . end)
+    | (if ((.routing // {}) | length) == 0 then del(.routing) else . end);'
+# 大陆 IPv6 列表：geoip.dat 虽含 IPv6 CN，这里再显式加入，确保 IPv6 一定受约束
+cn6_fetch() {
+  local raw=$DIR/.cn6.raw tmp=$CN6_FILE.tmp
+  if [ -s "$CN6_FILE" ] && [ -z "$(find "$CN6_FILE" -mtime +7 2>/dev/null)" ]; then return 0; fi
+  dim "下载大陆 IPv6 列表…"
+  if fetch_file "$raw" \
+      https://raw.githubusercontent.com/gaoyifan/china-operator-ip/ip-lists/china6.txt \
+      https://cdn.jsdelivr.net/gh/gaoyifan/china-operator-ip@ip-lists/china6.txt; then
+    awk 'function ok(s, a, n) {
+           n = split(s, a, "/"); if (n != 2) return 0
+           if (a[2] !~ /^[0-9]+$/ || length(a[2]) > 3 || a[2]+0 > 128) return 0
+           if (a[1] !~ /^[0-9A-Fa-f:]+$/ || a[1] !~ /:/) return 0
+           return 1
+         }
+         NF == 1 && ok($1) && !seen[$1]++ { print $1 }' "$raw" > "$tmp"
+    rm -f "$raw"
+    if [ -s "$tmp" ]; then mv -f "$tmp" "$CN6_FILE" && chmod 644 "$CN6_FILE" && return 0; fi
+    rm -f "$tmp"
+  else
+    rm -f "$raw"
+  fi
+  [ -s "$CN6_FILE" ] || { err "下载大陆 IPv6 列表失败"; return 1; }
+  warn "IPv6 列表更新失败，使用本地缓存"
+}
 cn_set() {
   local on=$1 new
   if [ "$on" = 1 ]; then
-    [ -s "$GEOIP_FILE" ] || {
-      dim "下载 geoip.dat…"
-      fetch_file "$GEOIP_FILE" \
-        https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geoip.dat \
-        https://github.com/v2fly/geoip/releases/latest/download/geoip.dat \
-        || { err "下载 geoip.dat 失败"; return 1; }
-      chmod 644 "$GEOIP_FILE"
-    }
-    new=$(jq '
-      .outbounds |= (if any(.[]; .tag=="block") then . else . + [{tag:"block",protocol:"blackhole"}] end)
-      | .routing.rules = ([{"sourceIP":["geoip:cn"],"outboundTag":"block"}]
+    if [ ! -s "$GEOIP_FILE" ] || [ -n "$(find "$GEOIP_FILE" -mtime +30 2>/dev/null)" ]; then
+      dim "更新 geoip.dat…"
+      if fetch_file "$GEOIP_FILE" \
+          https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geoip.dat \
+          https://github.com/v2fly/geoip/releases/latest/download/geoip.dat; then
+        chmod 644 "$GEOIP_FILE"
+      elif [ -s "$GEOIP_FILE" ]; then
+        warn "geoip.dat 更新失败，使用本地缓存"
+      else
+        err "下载 geoip.dat 失败"; return 1
+      fi
+    fi
+    cn6_fetch || return 1
+    new=$(jq --rawfile cn6 "$CN6_FILE" "$BLOCK_DEF"'
+      block_ensure
+      | (($cn6 | split("\n") | map(select(length > 0)))) as $v6
+      | .routing.rules = ([{"sourceIP": (["geoip:cn"] + $v6), "outboundTag": "block"}]
           + ((.routing.rules // []) | map(select(((.sourceIP // []) | index("geoip:cn")) | not))))' "$CFG") \
       || { err "配置生成失败"; return 1; }
   else
-    new=$(jq '
+    new=$(jq "$BLOCK_DEF"'
       if .routing then
         .routing.rules = ((.routing.rules // []) | map(select(((.sourceIP // []) | index("geoip:cn")) | not)))
-        | (if (.routing.rules | length) == 0 then del(.routing.rules) else . end)
-        | (if (.routing | length) == 0 then del(.routing) else . end)
+        | routing_tidy
       else . end
-      | if ((.routing.rules // []) | any(.outboundTag == "block")) then . else .outbounds |= map(select(.tag != "block")) end' "$CFG") \
+      | block_prune' "$CFG") \
       || { err "配置生成失败"; return 1; }
   fi
   cfg_commit "$new" || return
@@ -1361,19 +1450,18 @@ bt_label() { if bt_enabled; then printf '%s已开启%s' "$G" "$N"; else echo "�
 bt_set() {
   local on=$1 new
   if [ "$on" = 1 ]; then
-    new=$(jq '
-      .outbounds |= (if any(.[]; .tag=="block") then . else . + [{tag:"block",protocol:"blackhole"}] end)
+    new=$(jq "$BLOCK_DEF"'
+      block_ensure
       | .routing.rules = ([{"protocol":["bittorrent"],"outboundTag":"block"}]
           + ((.routing.rules // []) | map(select((((.protocol // []) | index("bittorrent")) and .outboundTag=="block") | not))))' "$CFG") \
       || { err "配置生成失败"; return 1; }
   else
-    new=$(jq '
+    new=$(jq "$BLOCK_DEF"'
       if .routing then
         .routing.rules = ((.routing.rules // []) | map(select((((.protocol // []) | index("bittorrent")) and .outboundTag=="block") | not)))
-        | (if (.routing.rules | length) == 0 then del(.routing.rules) else . end)
-        | (if (.routing | length) == 0 then del(.routing) else . end)
+        | routing_tidy
       else . end
-      | if ((.routing.rules // []) | any(.outboundTag == "block")) then . else .outbounds |= map(select(.tag != "block")) end' "$CFG") \
+      | block_prune' "$CFG") \
       || { err "配置生成失败"; return 1; }
   fi
   cfg_commit "$new" || return
@@ -1398,11 +1486,12 @@ valid_ipv4() {
 }
 
 relay_svc_write() {
-  local nb fwd=
+  local nb fwd='' unit new
   nb=$(command -v nft)
   [ -n "$(relay_lines)" ] && fwd="ExecStartPre=/bin/sh -c 'echo 1 > /proc/sys/net/ipv4/ip_forward'"
   if [ "$INIT" = systemd ]; then
-    cat >/etc/systemd/system/$NFT_SVC.service <<EOF
+    unit=/etc/systemd/system/$NFT_SVC.service
+    new=$(cat <<EOF
 [Unit]
 Description=$SVC nftables rules
 After=network-online.target
@@ -1421,11 +1510,20 @@ ExecStop=-$nb delete table ip6 $NFT_TABLE
 [Install]
 WantedBy=multi-user.target
 EOF
-    systemctl daemon-reload
-    systemctl enable $NFT_SVC >/dev/null 2>&1
-    systemctl restart $NFT_SVC >/dev/null 2>&1
+)
+    if [ "$new" != "$(cat "$unit" 2>/dev/null)" ]; then
+      printf '%s\n' "$new" > "$unit"
+      chmod 644 "$unit"
+      systemctl daemon-reload
+      systemctl enable $NFT_SVC >/dev/null 2>&1
+      systemctl restart $NFT_SVC >/dev/null 2>&1
+    elif ! systemctl is-active --quiet $NFT_SVC 2>/dev/null; then
+      systemctl enable $NFT_SVC >/dev/null 2>&1
+      systemctl start $NFT_SVC >/dev/null 2>&1
+    fi
   else
-    cat >/etc/init.d/$NFT_SVC <<EOF
+    unit=/etc/init.d/$NFT_SVC
+    new=$(cat <<EOF
 #!/sbin/openrc-run
 description="$SVC nftables rules"
 start() {
@@ -1442,9 +1540,16 @@ stop() {
   eend 0
 }
 EOF
-    chmod 755 /etc/init.d/$NFT_SVC
-    rc-update add $NFT_SVC default >/dev/null 2>&1
-    rc-service $NFT_SVC restart >/dev/null 2>&1
+)
+    if [ "$new" != "$(cat "$unit" 2>/dev/null)" ]; then
+      printf '%s\n' "$new" > "$unit"
+      chmod 755 "$unit"
+      rc-update add $NFT_SVC default >/dev/null 2>&1
+      rc-service $NFT_SVC restart >/dev/null 2>&1
+    elif ! rc-service $NFT_SVC status 2>/dev/null | grep -q started; then
+      rc-update add $NFT_SVC default >/dev/null 2>&1
+      rc-service $NFT_SVC start >/dev/null 2>&1
+    fi
   fi
 }
 
@@ -1472,6 +1577,7 @@ relay_remove() {
 relay_apply_rules() {
   local tmp=$RELAY_NFT.tmp line p lp dip dp prev
   local -a arr hops
+  rm -f "$RELAY_NFT.prev"
   mapfile -t arr < <(relay_lines)
   mapfile -t hops < <(hop_rules)
   if [ ${#arr[@]} -eq 0 ] && [ ${#hops[@]} -eq 0 ]; then relay_remove; return 0; fi
@@ -1563,6 +1669,9 @@ relay_add() {
     valid_ipv4 "$dip" && break
     bad "IPv4 地址无效"
   done
+  if [[ $dip == 127.* ]] || [[ $dip == 10.* ]] || [[ $dip == 192.168.* ]] || [[ $dip =~ ^172\.(1[6-9]|2[0-9]|3[01])\. ]]; then
+    yn "目标是本机/内网地址 $dip，确认转发到公网？" n || return
+  fi
   while :; do
     ask dp "目标端口${D}（0=返回）${N}" ""
     [ "$dp" = 0 ] && return
@@ -1789,11 +1898,15 @@ main() {
   fi
   deps
   ensure_user
+  if command -v flock >/dev/null 2>&1; then
+    exec 9>"$DIR/.lock"
+    flock -n 9 || { err "另一个实例正在运行"; exit 1; }
+  fi
   if [ $fresh = 1 ]; then xray_install || exit 1; else refresh_ver; fi
   cfg_init
   svc_write
   [ $fresh = 1 ] && ok "安装完成"
-  if [ "$(n_inb 2>/dev/null || echo 0)" -gt 0 ]; then svc_enable; else svc_disable; fi
+  [ "$(n_inb 2>/dev/null || echo 0)" -gt 0 ] || svc_disable
   menu_main
 }
 

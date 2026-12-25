@@ -24,19 +24,6 @@ LOG_FILE=/run/$SVC.log
 PID_FILE=/run/$SVC.pid
 SVC_UNIT=/etc/systemd/system/$SVC.service
 SVC_INIT=/etc/init.d/$SVC
-RELAY_CONF=$DIR/relay.conf
-RELAY_NFT=$DIR/relay.nft
-RELAY_IPFWD=$DIR/relay.ipfwd
-SYSCTL_CONF=/etc/sysctl.d/99-$SVC-relay.conf
-NFT_MARK=$DIR/.nft-installed
-GUARD_MARK=$DIR/.cn-block
-GUARD_LIST=$DIR/cn.zone
-NFT_TABLE=${SVC}_relay
-GUARD_TABLE=${SVC}_guard
-NFT_SVC=$SVC-relay
-NFT_UNIT=/etc/systemd/system/$NFT_SVC.service
-NFT_INIT=/etc/init.d/$NFT_SVC
-PROC_NET=/proc/net
 
 PM=; INIT=; ARCH=; VER=; IP4=; IP6=; IPDONE=; HRS=; BUF=; PICKED=; PORT_BUSY=
 DNS_OPTS=(USE_FIRST_IP PREFER_IPv4 PREFER_IPv6 ONLY_IPv4 ONLY_IPv6)
@@ -66,6 +53,7 @@ on_int() { echo; exit 0; }
 
 # 百分号编码按 UTF-8 原始字节处理（不能直接用 printf "'$c" 转换非 ASCII 字节）
 urlenc() { jq -rn --arg s "$1" '$s|@uri'; }
+wlen() { local s=$1 b; b=$(LC_ALL=C; printf '%s' "${#s}"); echo $(( ${#s} + (b - ${#s}) / 2 )); }
 
 item() {
   if [ -n "${3:-}" ]; then printf '%s%s %s%s\n' "$3" "$1" "$2" "$N"
@@ -75,6 +63,8 @@ item() {
 ask() {
   local _d=${3:-} _r
   read -r -p "${C}›${N} $2${_d:+ ${D}[$_d]${N}}: " _r || { echo; exit 0; }
+  _r=${_r#"${_r%%[![:space:]]*}"}
+  _r=${_r%"${_r##*[![:space:]]}"}
   printf -v "$1" '%s' "${_r:-$_d}"
 }
 
@@ -140,19 +130,20 @@ screen() {
   if [ -f "$CFG" ]; then
     { IFS= read -r cnt; IFS= read -r ports; } < <(jq -r '[
       (.portBindings|length),
-      ([.portBindings[]?|((if .port then (.port|tostring) else (.portRange // "?") end)+"/"+((.protocol // "TCP")|ascii_downcase))]|if length>3 then (.[0:3]|join(","))+",+"+((length-3)|tostring) else join(",") end)
+      ([.portBindings[]?|((if .port then (.port|tostring) else .portRange end)+"/"+(.protocol|ascii_downcase))]|if length>3 then (.[0:3]|join(","))+",+"+((length-3)|tostring) else join(",") end)
     ]|.[]' "$CFG" 2>/dev/null)
     [[ $cnt =~ ^[0-9]+$ ]] || cnt=0
   fi
   hdr="$name"; out="${B}${name}${N}"
   if [ -n "$ver" ]; then hdr+=" v$ver"; out+=" ${D}v$ver${N}"; fi
-  if is_up 2>/dev/null; then hdr+=" ● 运行中"; out+=" ${G}●${N} 运行中"
+  if proxy_running 2>/dev/null; then hdr+=" ● 运行中"; out+=" ${G}●${N} 运行中"
+  elif is_up 2>/dev/null; then hdr+=" ◐ 代理未运行"; out+=" ${Y}◐${N} 代理未运行"
   else hdr+=" ○ 已停止"; out+=" ${R}○${N} 已停止"; fi
   hdr+=" · 入站 $cnt"; out+=" ${D}· 入站 $cnt${N}"
   if [ -n "$ports" ]; then hdr+=" · 端口 $ports"; out+=" ${D}· 端口 $ports${N}"; fi
   printf '%s\n' "$out"
   [ -n "${1:-}" ] && printf '%s› %s%s\n' "$D" "$1" "$N"
-  mkhr "${#hdr}"; hr
+  mkhr "$(wlen "$hdr")"; hr
   if [ -n "$notice" ]; then printf '%s' "$notice"; hr; fi
 }
 
@@ -199,7 +190,10 @@ deps() {
   pkg "${pk[@]}" || { err "依赖安装失败：${pk[*]}"; exit 1; }
 }
 
-has_v6_global() { awk '$4=="00"{f=1} END{exit !f}' /proc/net/if_inet6 2>/dev/null; }
+has_v6_global() {
+  ip -6 route get 2606:4700:4700::1111 >/dev/null 2>&1 && return 0
+  awk '$4=="00" && $1 !~ /^f[cd]/ {f=1} END{exit !f}' /proc/net/if_inet6 2>/dev/null
+}
 
 # ── 用户/权限 ──
 mark_add() { grep -qx "$1" "$MARK" 2>/dev/null || printf '%s\n' "$1" >> "$MARK"; }
@@ -269,7 +263,9 @@ is_enabled() {
 proxy_running() {
   is_up || return 1
   [ -x "$BIN" ] || return 1
-  MITA_UDS_PATH="$UDS_SOCK" "$BIN" status 2>/dev/null | grep -Fq 'mita server status is "RUNNING"'
+  local t=()
+  command -v timeout >/dev/null 2>&1 && t=(timeout 3)
+  MITA_UDS_PATH="$UDS_SOCK" "${t[@]}" "$BIN" status 2>/dev/null | grep -Fq 'mita server status is "RUNNING"'
 }
 
 svc() {
@@ -363,17 +359,16 @@ logs_live() {
   return 0
 }
 
-# 扫描端口占用范围，避免范围入站逐个启动 awk 检查；占用端口写入 PORT_BUSY
-port_range_used() {
+# 输出 /proc/net 中落在 [s,e] 内的监听端口（TCP 仅 LISTEN，UDP 为全部绑定）；/proc 不可读时回退 ss / netstat
+proc_listen_ports() {
   local s=$1 e=$2 proto=${3,,} f istcp=0
   local -a files=()
-  PORT_BUSY=
   if [ "$proto" = tcp ]; then istcp=1; fi
-  for f in "$PROC_NET/$proto" "$PROC_NET/${proto}6"; do
-    if [ -r "$f" ]; then files+=("$f"); fi
+  for f in /proc/net/$proto /proc/net/${proto}6; do
+    [ -r "$f" ] && files+=("$f")
   done
   if [ ${#files[@]} -gt 0 ]; then
-    PORT_BUSY=$(awk -v s="$s" -v e="$e" -v tcp="$istcp" '
+    awk -v s="$s" -v e="$e" -v tcp="$istcp" '
       function hx(h, i,n,c) {
         n=0
         for(i=1;i<=length(h);i++){c=index("0123456789ABCDEF",toupper(substr(h,i,1)))-1; if(c<0)return -1; n=n*16+c}
@@ -381,72 +376,81 @@ port_range_used() {
       }
       (tcp != 1 || $4 == "0A") {
         p=hx(substr($2,length($2)-3))
-        if(p>=s && p<=e){print p; exit}
-      }' "${files[@]}" 2>/dev/null)
-    [ -n "$PORT_BUSY" ] && return 0
-    return 1
+        if(p>=s && p<=e && !seen[p]++) print p
+      }' "${files[@]}" 2>/dev/null
+    return 0
   fi
   if command -v ss >/dev/null 2>&1; then
-    if [ "$proto" = tcp ]; then
-      PORT_BUSY=$(ss -ltnH 2>/dev/null | awk -v s="$s" -v e="$e" '{for(i=1;i<=NF;i++)if($i~/:/){n=$i;sub(/^.*:/,"",n);if(n+0>=s&&n+0<=e){print n+0;exit}}}')
-    else
-      PORT_BUSY=$(ss -lunH 2>/dev/null | awk -v s="$s" -v e="$e" '{for(i=1;i<=NF;i++)if($i~/:/){n=$i;sub(/^.*:/,"",n);if(n+0>=s&&n+0<=e){print n+0;exit}}}')
-    fi
+    if [ "$proto" = tcp ]; then ss -ltnH 2>/dev/null; else ss -lunH 2>/dev/null; fi
   elif command -v netstat >/dev/null 2>&1; then
-    if [ "$proto" = tcp ]; then
-      PORT_BUSY=$(netstat -ltn 2>/dev/null | awk -v s="$s" -v e="$e" '$1!="Proto"{n=$4;sub(/^.*:/,"",n);if(n+0>=s&&n+0<=e){print n+0;exit}}')
-    else
-      PORT_BUSY=$(netstat -lun 2>/dev/null | awk -v s="$s" -v e="$e" '$1!="Proto"{n=$4;sub(/^.*:/,"",n);if(n+0>=s&&n+0<=e){print n+0;exit}}')
-    fi
-  else return 1; fi
+    if [ "$proto" = tcp ]; then netstat -ltn 2>/dev/null; else netstat -lun 2>/dev/null; fi
+  fi | awk -v s="$s" -v e="$e" '
+    $1 != "Proto" {
+      for (i = 1; i <= NF; i++) if ($i ~ /:/) {
+        n = $i; sub(/^.*:/, "", n)
+        if (n + 0 >= s && n + 0 <= e && !seen[n + 0]++) { print n + 0; break }
+      }
+    }'
+}
+
+# 端口/范围内是否有占用；占用端口写入 PORT_BUSY
+port_range_used() {
+  PORT_BUSY=$(proc_listen_ports "$1" "$2" "$3" | head -n 1)
   [ -n "$PORT_BUSY" ]
 }
 
 port_used() { port_range_used "$1" "$1" "$2"; }
+
+# [s,e] 内所有端口都在监听
+port_range_all_listening() {
+  local n
+  n=$(proc_listen_ports "$1" "$2" "$3" | wc -l | tr -d ' ')
+  [ "$n" -eq $(( $2 - $1 + 1 )) ]
+}
 
 refresh_ver() { VER=$("$BIN" version 2>/dev/null | awk 'NR==1{print $1}' | sed 's/^v//'); }
 
 bindings_listening() {
   local pr proto s e lp
   local -a rows=()
-  mapfile -t rows < <(jq -r '.portBindings[]? | [(.protocol // "TCP"), (if .port then (.port|tostring) else (.portRange|split("-")[0]) end), (if .port then (.port|tostring) else (.portRange|split("-")[1]) end)] | @tsv' "$CFG" 2>/dev/null)
+  mapfile -t rows < <(jq -r '.portBindings[]? | [.protocol, (if .port then (.port|tostring) else (.portRange|split("-")[0]) end), (if .port then (.port|tostring) else (.portRange|split("-")[1]) end)] | @tsv' "$CFG" 2>/dev/null)
   [ ${#rows[@]} -gt 0 ] || return 1
   for pr in "${rows[@]}"; do
     IFS=$'\t' read -r proto s e <<<"$pr"
     lp=${proto,,}
-    port_used "$s" "$lp" || return 1
-    [ "$s" = "$e" ] || port_used "$e" "$lp" || return 1
+    port_range_all_listening "$s" "$e" "$lp" || return 1
   done
   return 0
 }
 
 reload() {
-  local nport nuser i
+  local mode=${1:-restart} nport nuser i
   nport=$(jq -r '.portBindings|length' "$CFG" 2>/dev/null)
   nuser=$(jq -r '.users|length' "$CFG" 2>/dev/null)
   [[ $nport =~ ^[0-9]+$ ]] || { err "读取配置失败"; return 1; }
   [[ $nuser =~ ^[0-9]+$ ]] || { err "读取配置失败"; return 1; }
   if [ "$nport" -eq 0 ] || [ "$nuser" -eq 0 ]; then
-    if [ "${1:-}" = start ]; then
+    if [ "$mode" = start ]; then
       if [ "$nport" -eq 0 ]; then err "尚未新增端口，无法启动"; else err "尚未添加用户，无法启动"; fi
       return 1
     fi
     svc stop >/dev/null 2>&1 || true
     svc disable >/dev/null 2>&1 || true
     if is_up; then err "停止服务失败"; return 1; fi
-    guard_refresh || warn "防护规则刷新失败"
     if [ "$nport" -eq 0 ]; then inf "尚未新增端口，服务已停止"; else inf "尚无用户，服务已停止"; fi
     return 0
+  fi
+  if [ "$mode" = keep ]; then
+    if ! is_up; then
+      inf "配置已保存（服务当前未启动）"
+      return 0
+    fi
+    mode=restart
   fi
   if ! svc enable; then err "启用服务失败"; return 1; fi
   svc restart || true
   for ((i=0; i<12; i++)); do
-    if proxy_running && bindings_listening; then
-      if guard_refresh; then return 0; fi
-      err "防护规则应用失败"
-      svc stop || true
-      return 1
-    fi
+    if proxy_running && bindings_listening; then return 0; fi
     sleep 0.5
   done
   err "服务启动失败或未监听全部端口，请查看日志"
@@ -492,12 +496,11 @@ valid_user_name() {
 
 ask_user_pass() {
   local _v=$1 _def _p
+  local LC_ALL=C
   _def=$(gen_pass)
   while :; do
     ask _p "密码${D}（回车随机，0=返回）${N}" "$_def"
     [ "$_p" = 0 ] && return 1
-    if [ -z "$_p" ]; then continue; fi
-    local LC_ALL=C
     if [ ${#_p} -gt 64 ] || [[ $_p == *[[:cntrl:]]* ]]; then bad "密码需为 1-64 字节且不含控制字符"; continue; fi
     printf -v "$_v" '%s' "$_p"; return 0
   done
@@ -515,7 +518,7 @@ spec_bounds() {
 binding_conflict() {
   local proto=$1 s=$2 e=$3 idx pr ps pe rows
   rows=$(jq -r '.portBindings|to_entries[]?|[
-      (.key|tostring), (.value.protocol // "TCP"),
+      (.key|tostring), .value.protocol,
       (if .value.port then (.value.port|tostring) else (.value.portRange|split("-")[0]) end),
       (if .value.port then (.value.port|tostring) else (.value.portRange|split("-")[1]) end)
     ]|@tsv' "$CFG" 2>/dev/null)
@@ -550,7 +553,7 @@ cfg_valid() {
 
 cfg_init() {
   mkdir -p "$DIR" || return 1
-  rm -f "$DIR/.new.json" "$DIR/.old.json" "$META.tmp" "$RELAY_NFT.tmp" "$DIR/.cn.zone.raw" 2>/dev/null
+  rm -f "$DIR/.new.json" "$DIR/.old.json" "$META.tmp" 2>/dev/null
   if [ ! -f "$META" ] || ! jq -e 'type=="object"' "$META" >/dev/null 2>&1; then echo '{}' >"$META"; fi
   if [ ! -f "$CFG" ] || ! cfg_shape_ok "$CFG"; then
     jq -n '{portBindings:[],users:[],loggingLevel:"INFO",mtu:1400,dns:{dualStack:"PREFER_IPv4"}}' >"$CFG" || return 1
@@ -568,7 +571,7 @@ cfg_commit() {
   if is_enabled; then was_enabled=1; fi
   if ! mv -f "$tmp" "$CFG"; then err "写入配置失败"; rm -f "$tmp" "$old"; return 1; fi
   if ! fix_perms; then err "设置配置权限失败"; fi
-  if reload; then rm -f "$old"; return 0; fi
+  if reload keep; then rm -f "$old"; return 0; fi
   err "配置应用失败，已回滚"
   if [ -s "$old" ]; then
     mv -f "$old" "$CFG" || { err "恢复原配置失败，备份在 $old"; return 1; }
@@ -583,7 +586,6 @@ cfg_commit() {
     svc stop >/dev/null 2>&1 || true
     if [ "$was_enabled" = 1 ]; then svc enable >/dev/null 2>&1 || true; else svc disable >/dev/null 2>&1 || true; fi
   fi
-  guard_refresh >/dev/null 2>&1 || true
   return 1
 }
 
@@ -720,11 +722,11 @@ show_link() {
   mtu=$(jq -r '.mtu // 1400' "$CFG")
   kv 用户 "$uname"
   kv MTU "$mtu"
-  kv 端口 "$(jq -r '[.portBindings[]|((if .port then (.port|tostring) else .portRange end) + "/" + (.protocol // "TCP"))]|join(", ")' "$CFG")"
+  kv 端口 "$(jq -r '[.portBindings[]|((if .port then (.port|tostring) else .portRange end) + "/" + .protocol)]|join(", ")' "$CFG")"
   rule
   # 官方默认多路复用为 LOW；避免 HIGH 过度激进
   q="profile=default&mtu=$mtu&multiplexing=MULTIPLEXING_LOW&handshake-mode=HANDSHAKE_STANDARD"
-  rows=$(jq -r '.portBindings[]|[(.protocol // "TCP"), (if .port then (.port|tostring) else .portRange end)]|@tsv' "$CFG" 2>/dev/null)
+  rows=$(jq -r '.portBindings[]|[.protocol, (if .port then (.port|tostring) else .portRange end)]|@tsv' "$CFG" 2>/dev/null)
   while IFS=$'\t' read -r proto v; do
     [ -n "$proto" ] || continue
     q+="&port=$(urlenc "$v")&protocol=$(urlenc "$proto")"
@@ -808,7 +810,7 @@ default_port() {
   local proto=$1 p=2027 tries=0 lp
   lp=${proto,,}
   while [ $tries -lt 200 ] && [ $p -le 65535 ]; do
-    if ! binding_conflict "$proto" "$p" "$p" && ! relay_conflict "$p" "$p" "$proto" && ! port_used "$p" "$lp"; then
+    if ! binding_conflict "$proto" "$p" "$p" && ! port_used "$p" "$lp"; then
       printf '%s\n' "$p"; return 0
     fi
     p=$((p + 1)); tries=$((tries + 1))
@@ -826,7 +828,6 @@ ask_binding() {
     b=$(spec_bounds "$p") || { bad "端口格式无效（1025-65535）"; continue; }
     read -r s e <<<"$b"
     if binding_conflict "$proto" "$s" "$e"; then bad "与现有端口冲突"; continue; fi
-    if relay_conflict "$s" "$e" "$proto"; then bad "端口 $p 已被中转使用"; continue; fi
     if port_range_used "$s" "$e" "$proto"; then bad "端口 $PORT_BUSY 已被系统占用"; continue; fi
     if [ "$s" = "$e" ]; then printf -v "$out" '%s' "$s"
     else printf -v "$out" '%s-%s' "$s" "$e"; fi
@@ -863,6 +864,7 @@ menu_add() {
   fi
   new=$(append_binding_json "$proto" "$spec" "$new") || { err "生成配置失败"; return 1; }
   cfg_commit "$new" || return 1
+  is_up || reload start >/dev/null 2>&1
   ok "入站已添加：$proto $spec"
   show_link
 }
@@ -872,7 +874,7 @@ menu_ports() {
   while :; do
     screen "端口管理"
     lines=$(jq -r '(.portBindings|length), (.portBindings|to_entries[]|[
-        (.key+1|tostring), (.value.protocol // "TCP"),
+        (.key+1|tostring), .value.protocol,
         (if .value.port then (.value.port|tostring) else .value.portRange end)
       ]|@tsv)' "$CFG" 2>/dev/null || true)
     n=${lines%%$'\n'*}; [[ $n =~ ^[0-9]+$ ]] || n=0
@@ -896,7 +898,7 @@ menu_ports() {
         ;;
       2)
         ask_index idx "$n" "端口序号" || continue
-        IFS=$'\t' read -r proto spec < <(jq -r --argjson i "$((idx - 1))" '.portBindings[$i]|[.protocol // "TCP", (if .port then (.port|tostring) else .portRange end)]|@tsv' "$CFG")
+        IFS=$'\t' read -r proto spec < <(jq -r --argjson i "$((idx - 1))" '.portBindings[$i]|[.protocol, (if .port then (.port|tostring) else .portRange end)]|@tsv' "$CFG")
         [ -n "$spec" ] || { err "端口不存在"; continue; }
         yn "确认删除端口 $proto $spec？" n || continue
         jq_commit --argjson i "$((idx - 1))" 'del(.portBindings[$i])' && ok "已删除端口 $proto $spec"
@@ -981,7 +983,9 @@ menu_svc() {
   local c
   while :; do
     screen "服务管理"
-    if is_up; then row "服务状态" 运行中; else row "服务状态" 已停止; fi
+    if proxy_running; then row "服务状态" 运行中
+    elif is_up; then row "服务状态" "已启动（代理未运行）"
+    else row "服务状态" 已停止; fi
     item 1 "启动服务"
     item 2 "停止服务"
     item 3 "重启服务"
@@ -1011,7 +1015,7 @@ menu_update() {
   if proxy_running; then was_proxy=1; fi
   if ! core_install "$ver"; then rm -f "$oldbin"; return 1; fi
   svc_write || ok_upd=0
-  if [ $ok_upd = 1 ] && has_inbound; then reload || ok_upd=0; fi
+  if [ $ok_upd = 1 ] && has_inbound; then reload keep || ok_upd=0; fi
   if [ $ok_upd = 0 ]; then
     if [ -s "$oldbin" ]; then mv -f "$oldbin" "$BIN"; fix_perms || true; fi
     if [ "$was_proxy" = 1 ]; then reload >/dev/null 2>&1 || warn "回退后旧服务恢复失败"
@@ -1024,23 +1028,21 @@ menu_update() {
 }
 
 menu_uninstall() {
-  local rmuser=0 rmgroup=0 rmnft=0 left=0 p
+  local rmuser=0 rmgroup=0 left=0 p
   screen "卸载脚本"
   yn "确认卸载全部数据？" n || return 1
   if [ -f "$MARK" ]; then
     grep -qx user "$MARK" && rmuser=1
     grep -qx group "$MARK" && rmgroup=1
   fi
-  [ -f "$NFT_MARK" ] && rmnft=1
   svc stop >/dev/null 2>&1 || true
-  nft_svc_remove
   if [ "$INIT" = systemd ]; then
     systemctl disable "$SVC" >/dev/null 2>&1 || true
-    systemctl reset-failed "$SVC" "$NFT_SVC" >/dev/null 2>&1 || true
+    systemctl reset-failed "$SVC" >/dev/null 2>&1 || true
   elif [ "$INIT" = openrc ]; then
     rc-update del "$SVC" default >/dev/null 2>&1 || true
   fi
-  rm -f "$SVC_UNIT" "$SVC_INIT" "$NFT_UNIT" "$NFT_INIT" "$PID_FILE" "$LOG_FILE"
+  rm -f "$SVC_UNIT" "$SVC_INIT" "$PID_FILE" "$LOG_FILE"
   if [ "$INIT" = systemd ]; then systemctl daemon-reload >/dev/null 2>&1 || true; fi
   if command -v pkill >/dev/null 2>&1; then
     pkill -u "$USR" >/dev/null 2>&1 || true
@@ -1048,7 +1050,6 @@ menu_uninstall() {
     pkill -9 -u "$USR" >/dev/null 2>&1 || true
   fi
   rm -rf "$DIR" "$UDS_DIR" "$LIB_DIR"
-  if [ $rmnft = 1 ]; then nft_pkg_remove || warn "卸载 nftables 失败"; fi
   if [ $rmuser = 1 ]; then
     if [ "$PM" = apt ]; then userdel "$USR" >/dev/null 2>&1 || true; else deluser "$USR" >/dev/null 2>&1 || true; fi
     if id "$USR" >/dev/null 2>&1; then
@@ -1059,524 +1060,12 @@ menu_uninstall() {
   if [ $rmgroup = 1 ]; then
     if [ "$PM" = apt ]; then groupdel "$USR" >/dev/null 2>&1 || true; else delgroup "$USR" >/dev/null 2>&1 || true; fi
   fi
-  for p in "$SVC_UNIT" "$SVC_INIT" "$NFT_UNIT" "$NFT_INIT" "$DIR" "$UDS_DIR" "$LIB_DIR" "$PID_FILE" "$LOG_FILE" "$SYSCTL_CONF"; do
+  for p in "$SVC_UNIT" "$SVC_INIT" "$DIR" "$UDS_DIR" "$LIB_DIR" "$PID_FILE" "$LOG_FILE"; do
     if [ -e "$p" ]; then warn "残留：$p"; left=1; fi
   done
   if [ $rmuser = 1 ] && id "$USR" >/dev/null 2>&1; then warn "残留用户：$USR"; left=1; fi
   if [ $rmgroup = 1 ] && grep -q "^$USR:" /etc/group; then warn "残留用户组：$USR"; left=1; fi
-  if [ $rmnft = 1 ] && nft_present && ! nft_used_elsewhere; then warn "残留 nftables"; left=1; fi
   if [ $left = 0 ]; then ok "已卸载"; return 0; else err "有残留，请检查"; return 1; fi
-}
-
-# ── 防护与中转 (nftables) ──
-nft_present() { hash -r 2>/dev/null; command -v nft >/dev/null 2>&1; }
-
-nft_install() {
-  nft_present && return 0
-  dim "安装 nftables…"
-  pkg nftables || { err "安装 nftables 失败"; return 1; }
-  nft_present || { err "未找到 nft"; return 1; }
-  touch "$NFT_MARK" || warn "无法记录 nftables 安装标记"
-}
-
-nft_used_elsewhere() {
-  local d
-  for d in /usr/local/etc/xray /usr/local/etc/sing-box /usr/local/etc/mita; do
-    [ "$d" = "$DIR" ] && continue
-    [ -f "$d/.nft-installed" ] && return 0
-  done
-  return 1
-}
-
-nft_pkg_remove() {
-  nft_present || return 0
-  if nft_used_elsewhere; then
-    dim "其他脚本仍在使用 nftables，跳过卸载软件包"
-    return 0
-  fi
-  dim "卸载 nftables…"
-  if [ "$PM" = apt ]; then
-    apt-get purge -y nftables >/dev/null 2>&1 || apt-get remove --purge -y nftables >/dev/null 2>&1
-  else
-    apk del nftables >/dev/null 2>&1
-  fi
-  ! nft_present
-}
-
-nft_state() {
-  if ! nft_present; then echo "未安装"
-  elif nft list table ip "$NFT_TABLE" >/dev/null 2>&1 || nft list table ip "$GUARD_TABLE" >/dev/null 2>&1; then
-    printf '%s规则已加载%s' "$G" "$N"
-  else echo "已安装 · 无规则"; fi
-}
-
-fetch_file() {
-  local f=$1 t=$1.tmp u
-  shift
-  for u; do
-    if curl -fsSL -m300 "$u" -o "$t" 2>/dev/null && [ -s "$t" ] && mv -f "$t" "$f"; then return 0; fi
-  done
-  rm -f "$t"; return 1
-}
-
-# 过滤为去重后的规范 IPv4 CIDR 行；至少一条合法记录才成功
-guard_cn_clean() {
-  awk '
-    function ok(s, a,b,i,n,m) {
-      n=split(s,a,"/"); if(n!=2) return 0
-      if(a[2] !~ /^[0-9]+$/ || length(a[2])>2 || a[2] ~ /^0./ || a[2]+0>32) return 0
-      m=split(a[1],b,"."); if(m!=4) return 0
-      for(i=1;i<=4;i++) if(b[i] !~ /^[0-9]+$/ || length(b[i])>3 || b[i] ~ /^0./ || b[i]+0>255) return 0
-      return 1
-    }
-    NF { if(ok($1) && !seen[$1]++) {print $1; n++} }
-    END {exit n>0?0:1}' "$1"
-}
-
-guard_fetch_cn() {
-  local raw=$DIR/.cn.zone.raw clean=$DIR/.cn.zone.clean
-  if [ -s "$GUARD_LIST" ] && guard_cn_clean "$GUARD_LIST" >"$clean"; then
-    mv -f "$clean" "$GUARD_LIST"; chmod 644 "$GUARD_LIST"; return 0
-  fi
-  rm -f "$clean"
-  dim "下载大陆 IP 列表…"
-  if ! fetch_file "$raw" \
-      https://raw.githubusercontent.com/gaoyifan/china-operator-ip/ip-lists/china.txt \
-      https://www.ipdeny.com/ipblocks/data/aggregated/cn-aggregated.zone; then
-    rm -f "$raw" "$clean"; err "下载大陆 IP 列表失败"; return 1
-  fi
-  if ! guard_cn_clean "$raw" >"$clean"; then
-    rm -f "$raw" "$clean"; err "大陆 IP 列表格式无效"; return 1
-  fi
-  rm -f "$raw"
-  mv -f "$clean" "$GUARD_LIST" && chmod 644 "$GUARD_LIST"
-}
-
-guard_cn_elements() {
-  awk 'NF==1 {if(n++) printf ",\n"; printf "      %s", $1} END {if(n) printf "\n"}' "$GUARD_LIST"
-}
-
-cn_enabled() { [ -f "$GUARD_MARK" ]; }
-cn_label() { if cn_enabled; then printf '%s已开启%s' "$G" "$N"; else echo "已关闭"; fi; }
-
-guard_ports_tcp() {
-  jq -r '.portBindings[]? | select((.protocol // "TCP") == "TCP") |
-    if .port then (.port|tostring) else .portRange end' "$CFG" 2>/dev/null
-}
-guard_ports_udp() {
-  jq -r '.portBindings[]? | select((.protocol // "TCP") == "UDP") |
-    if .port then (.port|tostring) else .portRange end' "$CFG" 2>/dev/null
-}
-
-guard_ports_summary() {
-  local t u s=
-  t=$(guard_ports_tcp | tr '\n' ' '); u=$(guard_ports_udp | tr '\n' ' ')
-  t=${t% }; u=${u% }
-  [ -n "$t" ] && s="TCP $t"
-  if [ -n "$u" ]; then s="${s:+$s · }UDP $u"; fi
-  printf '%s' "${s:-无}"
-}
-
-guard_refresh() {
-  [ -f "$GUARD_MARK" ] || return 0
-  nft_present || { err "禁止大陆访问已开启但 nftables 不存在"; return 1; }
-  nft_apply
-}
-
-cn_set() {
-  local on=$1
-  if [ "$on" = 1 ]; then
-    nft_install || return 1
-    guard_fetch_cn || return 1
-    touch "$GUARD_MARK" || return 1
-    if nft_apply; then ok "已开启"; return 0; fi
-    rm -f "$GUARD_MARK"
-    nft_apply >/dev/null 2>&1 || true
-    err "开启防护失败"
-    return 1
-  fi
-  rm -f "$GUARD_MARK"
-  if nft_apply; then ok "已关闭"; return 0; fi
-  touch "$GUARD_MARK"
-  nft_apply >/dev/null 2>&1 || true
-  err "关闭防护失败"
-  return 1
-}
-
-IP_FORWARD_FILE=${IP_FORWARD_FILE:-/proc/sys/net/ipv4/ip_forward}
-ip_forward_get() { cat "$IP_FORWARD_FILE" 2>/dev/null; }
-ip_forward_set() { printf '%s\n' "$1" > "$IP_FORWARD_FILE" 2>/dev/null; }
-ip_forward_on() {
-  [ "$(ip_forward_get)" = 1 ] && return 0
-  if command -v sysctl >/dev/null 2>&1; then sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || true; fi
-  if [ "$(ip_forward_get)" != 1 ]; then ip_forward_set 1 || true; fi
-  [ "$(ip_forward_get)" = 1 ]
-}
-
-# 输出合法的中转配置行并规范端口数字，供列表/计数/nft/删除共用
-relay_lines() {
-  [ -f "$RELAY_CONF" ] || return 0
-  awk '
-    function ipok(ip, a,i,n) {
-      n=split(ip,a,"."); if(n!=4) return 0
-      for(i=1;i<=4;i++) if(a[i] !~ /^[0-9]+$/ || length(a[i])>3 || a[i]+0>255) return 0
-      return 1
-    }
-    NF==4 && ($1=="tcp" || $1=="udp" || $1=="both") {
-      if($2 ~ /^[0-9]+$/ && length($2)<=5 && $2+0>=1 && $2+0<=65535 &&
-         $4 ~ /^[0-9]+$/ && length($4)<=5 && $4+0>=1 && $4+0<=65535 && ipok($3)) {
-        printf "%s %d %s %d\n", $1, $2, $3, $4
-      }
-    }' "$RELAY_CONF"
-}
-
-relay_count() { relay_lines | wc -l | tr -d ' '; }
-
-relay_conflict() {
-  local s=$1 e=$2 k=${3,,}
-  [ -f "$RELAY_CONF" ] || return 1
-  awk -v s="$s" -v e="$e" -v k="$k" 'NF==4 { p=$2+0; if (p>=s && p<=e && ($1==k || $1=="both" || k=="both")) f=1 } END{exit !f}' "$RELAY_CONF"
-}
-
-relay_port_reason() {
-  local p=$1 kind=$2
-  RP_REASON=
-  if relay_conflict "$p" "$p" "$kind"; then RP_REASON="端口 $p 已在中转规则中"; return 1; fi
-  if [ "$kind" != udp ] && binding_conflict TCP "$p" "$p"; then RP_REASON="TCP $p 与代理入站端口冲突"; return 1; fi
-  if [ "$kind" != tcp ] && binding_conflict UDP "$p" "$p"; then RP_REASON="UDP $p 与代理入站端口冲突"; return 1; fi
-  if [ "$kind" != udp ] && port_used "$p" tcp; then RP_REASON="TCP $p 已被系统占用"; return 1; fi
-  if [ "$kind" != tcp ] && port_used "$p" udp; then RP_REASON="UDP $p 已被系统占用"; return 1; fi
-  return 0
-}
-relay_port_free_quiet() { relay_port_reason "$1" "$2"; }
-relay_port_check() { relay_port_reason "$1" "$2" || { bad "$RP_REASON"; return 1; }; }
-
-relay_ask_port() {
-  local __v=$1 kind=$2 d=$3 p lbl tries=0
-  case $kind in tcp) lbl=TCP ;; udp) lbl=UDP ;; *) lbl=TCP+UDP ;; esac
-  while [ $tries -lt 200 ] && ! relay_port_free_quiet "$d" "$kind"; do
-    d=$((d + 1)); tries=$((tries + 1))
-  done
-  while :; do
-    ask p "中转端口${D}（$lbl，0=返回）${N}" "$d"
-    [ "$p" = 0 ] && return 1
-    if ! [[ $p =~ ^[0-9]{1,5}$ ]] || [ "$((10#$p))" -lt 1 ] || [ "$((10#$p))" -gt 65535 ]; then
-      bad "端口需为 1-65535"; continue
-    fi
-    p=$((10#$p))
-    relay_port_check "$p" "$kind" || continue
-    printf -v "$__v" '%s' "$p"; return 0
-  done
-}
-
-nft_svc_write() {
-  local nb fwd='' nfwd=0
-  nb=$(type -P nft 2>/dev/null || command -v nft)
-  [ -n "$nb" ] || { err "未找到 nft 可执行文件"; return 1; }
-  if grep -q "table ip $NFT_TABLE" "$RELAY_NFT" 2>/dev/null; then
-    nfwd=1
-    fwd="ExecStartPre=/bin/sh -c 'echo 1 > $IP_FORWARD_FILE'"
-  fi
-  if [ "$INIT" = systemd ]; then
-    cat >"$NFT_UNIT" <<EOF
-[Unit]
-Description=$SVC nftables rules
-After=network-online.target nftables.service
-Wants=network-online.target
-
-[Service]
-Type=oneshot
-RemainAfterExit=yes
-$fwd
-ExecStartPre=-$nb delete table ip $NFT_TABLE
-ExecStartPre=-$nb delete table ip $GUARD_TABLE
-ExecStart=$nb -f $RELAY_NFT
-ExecStop=-$nb delete table ip $NFT_TABLE
-ExecStop=-$nb delete table ip $GUARD_TABLE
-
-[Install]
-WantedBy=multi-user.target
-EOF
-    chmod 644 "$NFT_UNIT" || return 1
-    systemctl daemon-reload >/dev/null 2>&1 || return 1
-    systemctl enable "$NFT_SVC.service" >/dev/null 2>&1 || return 1
-    systemctl restart "$NFT_SVC.service" >/dev/null 2>&1
-  elif [ "$INIT" = openrc ]; then
-    cat >"$NFT_INIT" <<EOF
-#!/sbin/openrc-run
-description="$SVC nftables rules"
-
-depend() {
-  need net
-  after firewall
-}
-
-start() {
-  ebegin "Loading $SVC nft rules"
-  if [ "$nfwd" = 1 ]; then echo 1 > $IP_FORWARD_FILE 2>/dev/null || true; fi
-  $nb delete table ip $NFT_TABLE >/dev/null 2>&1 || true
-  $nb delete table ip $GUARD_TABLE >/dev/null 2>&1 || true
-  if $nb -f $RELAY_NFT; then eend 0; else eend 1; fi
-}
-
-stop() {
-  $nb delete table ip $NFT_TABLE >/dev/null 2>&1 || true
-  $nb delete table ip $GUARD_TABLE >/dev/null 2>&1 || true
-  eend 0
-}
-EOF
-    chmod 755 "$NFT_INIT" || return 1
-    rc-update add "$NFT_SVC" default >/dev/null 2>&1 || return 1
-    rc-service "$NFT_SVC" stop >/dev/null 2>&1 || true
-    rc-service "$NFT_SVC" start >/dev/null 2>&1
-  else return 1; fi
-}
-
-nft_svc_remove() {
-  if [ "$INIT" = systemd ]; then
-    systemctl disable --now "$NFT_SVC.service" >/dev/null 2>&1 || true
-  elif [ "$INIT" = openrc ]; then
-    rc-service "$NFT_SVC" stop >/dev/null 2>&1 || true
-    rc-update del "$NFT_SVC" default >/dev/null 2>&1 || true
-  fi
-  rm -f "$NFT_UNIT" "$NFT_INIT" "/run/$NFT_SVC.pid"
-  if [ "$INIT" = systemd ]; then systemctl daemon-reload >/dev/null 2>&1 || true; fi
-  if nft_present; then
-    nft delete table ip "$NFT_TABLE" >/dev/null 2>&1 || true
-    nft delete table ip "$GUARD_TABLE" >/dev/null 2>&1 || true
-  fi
-  rm -f "$RELAY_NFT" "$SYSCTL_CONF"
-  if [ -f "$RELAY_IPFWD" ]; then
-    if [ "$(cat "$RELAY_IPFWD" 2>/dev/null)" = 0 ]; then ip_forward_set 0 || true; fi
-    rm -f "$RELAY_IPFWD"
-  fi
-  return 0
-}
-
-nft_apply() {
-  local tmp=$RELAY_NFT.tmp line p lp dip dp t u out
-  local have_relay=0 have_guard=0 ok=1 had_prev=0 old_fwd bk
-  local -a arr=()
-  mapfile -t arr < <(relay_lines)
-  [ ${#arr[@]} -gt 0 ] && have_relay=1
-  cn_enabled && have_guard=1
-  if [ $have_relay = 0 ] && [ $have_guard = 0 ]; then
-    nft_svc_remove
-    return 0
-  fi
-  nft_present || { err "未安装 nftables"; return 1; }
-  mkdir -p "$DIR" || return 1
-  {
-    if [ $have_guard = 1 ]; then
-      printf 'table ip %s {\n' "$GUARD_TABLE"
-      printf '  set cn {\n    type ipv4_addr\n    flags interval\n    auto-merge\n    elements = {\n'
-      guard_cn_elements
-      printf '    }\n  }\n'
-      printf '  chain input {\n    type filter hook input priority 10; policy accept;\n'
-      t=$(guard_ports_tcp | tr '\n' ' ')
-      u=$(guard_ports_udp | tr '\n' ' ')
-      for p in $t; do
-        if [[ $p =~ ^[0-9]{1,5}(-[0-9]{1,5})?$ ]]; then printf '    ip saddr @cn tcp dport %s counter drop\n' "$p"; fi
-      done
-      for p in $u; do
-        if [[ $p =~ ^[0-9]{1,5}(-[0-9]{1,5})?$ ]]; then printf '    ip saddr @cn udp dport %s counter drop\n' "$p"; fi
-      done
-      printf '  }\n}\n'
-    fi
-    if [ $have_relay = 1 ]; then
-      printf 'table ip %s {\n' "$NFT_TABLE"
-      printf '  chain prerouting {\n    type nat hook prerouting priority -100; policy accept;\n'
-      for line in "${arr[@]}"; do
-        read -r p lp dip dp <<<"$line"
-        case $p in
-          tcp) printf '    tcp dport %s dnat to %s:%s\n' "$lp" "$dip" "$dp" ;;
-          udp) printf '    udp dport %s dnat to %s:%s\n' "$lp" "$dip" "$dp" ;;
-          both) printf '    tcp dport %s dnat to %s:%s\n    udp dport %s dnat to %s:%s\n' "$lp" "$dip" "$dp" "$lp" "$dip" "$dp" ;;
-        esac
-      done
-      printf '  }\n  chain postrouting {\n    type nat hook postrouting priority 100; policy accept;\n    ct status dnat masquerade\n  }\n}\n'
-    fi
-  } >"$tmp" || { rm -f "$tmp"; err "写入 nft 规则文件失败"; return 1; }
-
-  if ! out=$(nft -c -f "$tmp" 2>&1); then
-    err "nft 规则校验失败"
-    if [ -n "$out" ]; then while IFS= read -r line; do say "  $line"; done <<<"$out"; fi
-    rm -f "$tmp"
-    return 1
-  fi
-
-  # 备份旧规则文件、转发开关与持久化配置，失败时完整回滚
-  old_fwd=$(ip_forward_get)
-  bk=$(mktemp -d) || { rm -f "$tmp"; return 1; }
-  if [ -f "$RELAY_NFT" ]; then cp -p "$RELAY_NFT" "$bk/nft" && had_prev=1; fi
-  [ -f "$RELAY_IPFWD" ] && cp -p "$RELAY_IPFWD" "$bk/ipfwd"
-  [ -f "$SYSCTL_CONF" ] && cp -p "$SYSCTL_CONF" "$bk/sysctl"
-
-  if [ $have_relay = 1 ]; then
-    if [ ! -f "$RELAY_IPFWD" ]; then printf '%s\n' "${old_fwd:-0}" >"$RELAY_IPFWD" || ok=0; fi
-    if [ $ok = 1 ] && ! ip_forward_on; then err "无法开启 IPv4 转发"; ok=0; fi
-    if [ $ok = 1 ]; then
-      if ! mkdir -p "${SYSCTL_CONF%/*}" || ! printf 'net.ipv4.ip_forward = 1\n' >"$SYSCTL_CONF"; then ok=0; fi
-    fi
-  fi
-  if [ $ok = 1 ]; then mv -f "$tmp" "$RELAY_NFT" || ok=0; fi
-  if [ $ok = 1 ]; then
-    if nft_svc_write; then rm -rf "$bk"; return 0; fi
-    err "nftables 规则服务加载失败"
-  else rm -f "$tmp"; fi
-
-  if [ $had_prev = 1 ]; then
-    mv -f "$bk/nft" "$RELAY_NFT"
-  else
-    rm -f "$RELAY_NFT"
-  fi
-  if [ -f "$bk/ipfwd" ]; then mv -f "$bk/ipfwd" "$RELAY_IPFWD"; else rm -f "$RELAY_IPFWD"; fi
-  if [ -f "$bk/sysctl" ]; then mv -f "$bk/sysctl" "$SYSCTL_CONF"; else rm -f "$SYSCTL_CONF"; fi
-  rm -rf "$bk"
-  if [ $had_prev = 1 ]; then
-    nft_svc_write >/dev/null 2>&1 || true
-  else
-    nft_svc_remove >/dev/null 2>&1 || true
-    rm -f "$SYSCTL_CONF" "$RELAY_IPFWD"
-  fi
-  if [ "$old_fwd" = 0 ] || [ "$old_fwd" = 1 ]; then ip_forward_set "$old_fwd" || true; fi
-  return 1
-}
-
-relay_set_content() {
-  local tmp=$RELAY_CONF.tmp
-  if [ -n "$1" ]; then printf '%s\n' "$1" >"$tmp" || { rm -f "$tmp"; return 1; }
-  else : >"$tmp" || return 1; fi
-  mv -f "$tmp" "$RELAY_CONF"
-}
-relay_apply_content() {
-  local old new=$1 msg=$2
-  old=$(cat "$RELAY_CONF" 2>/dev/null || true)
-  relay_set_content "$new" || { err "写入中转配置失败"; return 1; }
-  if nft_apply; then ok "$msg"; return 0; fi
-  relay_set_content "$old" || warn "恢复中转配置失败"
-  nft_apply >/dev/null 2>&1 || true
-  return 1
-}
-
-valid_relay_ip() {
-  local a
-  valid_ipv4 "${1-}" || return 1
-  a=${1%%.*}
-  [ "$((10#$a))" -ge 1 ] && [ "$((10#$a))" -le 223 ]
-}
-
-relay_add() {
-  local t kind lp dip dp new
-  nft_install || return 1
-  choose t "协议" "TCP+UDP" "TCP" "UDP" || return 1
-  case $t in 1) kind=both ;; 2) kind=tcp ;; 3) kind=udp ;; esac
-  relay_ask_port lp "$kind" 10000 || return 1
-  while :; do
-    ask dip "目标 IPv4${D}（0=返回）${N}" ""
-    [ "$dip" = 0 ] && return 1
-    valid_relay_ip "$dip" && break
-    bad "请输入单播 IPv4 地址"
-  done
-  while :; do
-    ask dp "目标端口${D}（0=返回）${N}" ""
-    [ "$dp" = 0 ] && return 1
-    if [[ $dp =~ ^[0-9]{1,5}$ ]] && [ "$((10#$dp))" -ge 1 ] && [ "$((10#$dp))" -le 65535 ]; then break; fi
-    bad "端口需为 1-65535"
-  done
-  dp=$((10#$dp))
-  new=$(cat "$RELAY_CONF" 2>/dev/null || true; printf '%s %s %s %s\n' "$kind" "$lp" "$dip" "$dp")
-  relay_apply_content "$new" "已添加：$lp/$kind → $dip:$dp"
-}
-
-relay_del() {
-  local idx i line new
-  local -a arr=() out=()
-  mapfile -t arr < <(relay_lines)
-  [ ${#arr[@]} -gt 0 ] || { inf "暂无规则"; return 0; }
-  ask_index idx "${#arr[@]}" "删除序号" || return 0
-  i=0
-  for line in "${arr[@]}"; do
-    i=$((i + 1))
-    if [ "$i" -ne "$idx" ]; then out+=("$line"); fi
-  done
-  new=
-  if [ ${#out[@]} -gt 0 ]; then new=$(printf '%s\n' "${out[@]}"); fi
-  relay_apply_content "$new" "已删除"
-}
-
-relay_clear() {
-  yn "确认清除全部中转规则？" n || return 1
-  relay_apply_content "" "已清除"
-}
-
-nft_uninstall() {
-  local had=0
-  if nft_present; then had=1; fi
-  yn "确认卸载 nftables？将清除防护与中转规则" n || return 1
-  rm -f "$GUARD_MARK"
-  relay_set_content "" || { err "清理中转配置失败"; return 1; }
-  nft_svc_remove
-  if [ $had = 1 ]; then
-    if ! nft_pkg_remove; then err "卸载 nftables 失败"; return 1; fi
-  fi
-  rm -f "$NFT_MARK"
-  if nft_present; then ok "已清理 mita 防护与中转规则（nftables 软件包保留）"
-  else ok "已卸载 nftables 并清理规则"; fi
-  return 0
-}
-
-menu_relay() {
-  local c i l p lp dip dp
-  local -a lines=()
-  while :; do
-    screen "端口中转"
-    row "nftables" "$(nft_state)"
-    if [ "$(ip_forward_get)" = 1 ]; then row "转发" 已开启; else row "转发" 未开启; fi
-    mapfile -t lines < <(relay_lines)
-    i=0
-    for l in "${lines[@]}"; do
-      i=$((i + 1))
-      read -r p lp dip dp <<<"$l"
-      row "$i" "$lp/$p → $dip:$dp"
-    done
-    [ $i -gt 0 ] || dim "暂无规则"
-    item 1 "添加规则"
-    item 2 "删除规则"
-    item 3 "重载规则"
-    item 4 "清除规则"
-    item 5 "卸载 nftables"
-    sel c
-    case $c in
-      1) relay_add ;;
-      2) relay_del ;;
-      3) if nft_apply; then ok "已重载"; else err "重载失败"; fi ;;
-      4) relay_clear ;;
-      5) nft_uninstall ;;
-      0) return 0 ;;
-      *) err "无效选择" ;;
-    esac
-  done
-}
-
-menu_guard() {
-  local c
-  while :; do
-    screen "防护与中转"
-    row "禁止大陆访问" "$(cn_label)"
-    row "防护端口" "$(guard_ports_summary)"
-    row "中转规则" "$(relay_count) 条"
-    row "nftables" "$(nft_state)"
-    item 1 "禁止大陆访问"
-    item 2 "端口中转"
-    sel c
-    case $c in
-      1) if cn_enabled; then cn_set 0; else cn_set 1; fi ;;
-      2) menu_relay ;;
-      0) return 0 ;;
-      *) err "无效选择" ;;
-    esac
-  done
 }
 
 # ── 送中检测 ──
@@ -1661,8 +1150,7 @@ menu_main() {
     item 6 "服务管理"
     item 7 "更新内核"
     item 8 "送中检测"
-    item 9 "防护与中转"
-    item 10 "卸载脚本" "$R"
+    item 9 "卸载脚本" "$R"
     sel c 退出脚本
     case $c in
       1) menu_add; pause ;;
@@ -1673,8 +1161,7 @@ menu_main() {
       6) menu_svc ;;
       7) menu_update; pause ;;
       8) menu_check; pause ;;
-      9) menu_guard ;;
-      10) menu_uninstall && return 0 ;;
+      9) menu_uninstall && return 0 ;;
       0) return 0 ;;
       *) err "无效选择" ;;
     esac
@@ -1693,6 +1180,10 @@ main() {
   fi
   deps
   ensure_user || { err "初始化用户失败"; exit 1; }
+  if command -v flock >/dev/null 2>&1; then
+    exec 9>"$DIR/.lock"
+    flock -n 9 || { err "另一个实例正在运行"; exit 1; }
+  fi
   if [ $fresh = 1 ]; then core_install || exit 1; else refresh_ver; fi
   cfg_init || exit 1
   svc_write || { err "写入服务配置失败"; exit 1; }
