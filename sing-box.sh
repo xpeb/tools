@@ -367,24 +367,13 @@ latest_tag() {
   return 1
 }
 
-# 读取 Release 元数据（含资产 digest）：可选 GITHUB_TOKEN 提高限额，失败重试
-gh_release_json() {
-  local i hdr=()
-  [ -n "${GITHUB_TOKEN:-}" ] && hdr=(-H "Authorization: Bearer $GITHUB_TOKEN")
-  for i in 1 2 3; do
-    curl -fsSL -m15 "${hdr[@]}" "https://api.github.com/repos/SagerNet/sing-box/releases/tags/$1" 2>/dev/null && return 0
-    sleep 2
-  done
-  return 1
-}
-
 core_install() {
   local tag=${1:-} tmp f="" sfx rel want name cands=("")
   [ -n "$tag" ] || tag=$(latest_tag) || { err "获取版本失败"; return 1; }
   if [ "$PM" = apk ]; then cands=("-musl" ""); else cands=("-glibc" ""); fi
   dim "下载 sing-box $tag …"
   tmp=$(mktemp -d)
-  rel=$(gh_release_json "$tag")
+  rel=$(curl -fsSL -m15 "https://api.github.com/repos/SagerNet/sing-box/releases/tags/$tag" 2>/dev/null)
   for sfx in "${cands[@]}"; do
     want=; name=sing-box-${tag#v}-linux-$ARCH$sfx.tar.gz
     rm -rf "$tmp/x"; mkdir "$tmp/x"
