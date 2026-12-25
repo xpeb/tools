@@ -361,10 +361,13 @@ svc_log_tail() {
 
 # ── 安装 / 配置 ──
 latest_tag() {
-  local t
-  t=$(curl -fsSLI -m15 -o /dev/null -w '%{url_effective}' https://github.com/XTLS/Xray-core/releases/latest 2>/dev/null | sed 's#.*/##')
-  [[ $t == v* ]] || return 1
-  echo "$t"
+  local t i
+  for i in 1 2 3; do
+    t=$(curl -fsSLI -m15 -o /dev/null -w '%{url_effective}' https://github.com/XTLS/Xray-core/releases/latest 2>/dev/null | sed 's#.*/##')
+    [[ $t == v* ]] && { echo "$t"; return 0; }
+    sleep 2
+  done
+  return 1
 }
 
 xray_fetch() {
@@ -1304,6 +1307,7 @@ menu_uninstall() {
     systemctl reset-failed $SVC $NFT_SVC >/dev/null 2>&1
   fi
   rm -rf "$DIR"
+  rm -f /etc/sysctl.d/99-$SVC-net.conf
   if [ $rmuser = 1 ]; then
     pkill -u "$USR" >/dev/null 2>&1
     sleep 1
@@ -1317,7 +1321,8 @@ menu_uninstall() {
   fi
   for p in "$DIR" "$ACME_HOME" /etc/systemd/system/$SVC.service /etc/init.d/$SVC \
     /etc/systemd/system/$NFT_SVC.service /etc/init.d/$NFT_SVC \
-    /run/$SVC.pid /run/$NFT_SVC.pid "$LOG_FILE" /etc/sysctl.d/99-$SVC-relay.conf; do
+    /run/$SVC.pid /run/$NFT_SVC.pid "$LOG_FILE" /etc/sysctl.d/99-$SVC-relay.conf \
+    /etc/sysctl.d/99-$SVC-net.conf; do
     [ -e "$p" ] && { warn "残留：$p"; left=1; }
   done
   if [ $rmuser = 1 ] && id "$USR" >/dev/null 2>&1; then warn "残留用户 $USR"; left=1; fi
