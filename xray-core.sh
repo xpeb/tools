@@ -1848,12 +1848,12 @@ menu_guard() {
   local c
   while :; do
     screen "防护与中转"
-    row "禁止大陆访问" "$(cn_label)"
+    row "禁止大陆直连" "$(cn_label)"
     row "禁止 BT/PT" "$(bt_label)"
     row "端口跳跃" "$(hop_count) 条"
     row "中转规则" "$(relay_count) 条"
     row "nftables" "$(nft_state)"
-    item 1 "禁止大陆访问"
+    item 1 "禁止大陆直连"
     item 2 "禁止 BT/PT"
     item 3 "端口中转"
     sel c
