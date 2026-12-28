@@ -630,7 +630,6 @@ is_self() {
 cur_listen() {
   local m
   m=$(jq -r "$LMODE_DEF"'.inbounds[0] | if . == null then empty else lmode end' "$CFG" 2>/dev/null)
-  [ -n "$m" ] || m=$(jq -r '._listen // empty' "$META" 2>/dev/null)
   [ -n "$m" ] || { has_v6_global && m=dual || m=v4; }
   echo "$m"
 }
@@ -659,7 +658,6 @@ set_listen() {
   if [ "$1" = v6 ] && ! has_v6_global; then err "系统未启用全局 IPv6"; return 1; fi
   prep_listen "$1" || return 1
   jq_commit ".inbounds |= map($(listen_jq "$1"))" || return 1
-  meta_set _listen "\"$1\""
   [ "$(hop_count)" -gt 0 ] && { relay_apply_rules >/dev/null 2>&1 || warn "端口跳跃规则更新失败"; }
   ok "监听：$(listen_label "$1")"
   [ "$1" = v6 ] && listen_v6_note
@@ -1555,14 +1553,13 @@ CFG_TIDY='
     + ($o | with_entries(.key as $k | select(($ks | index($k)) == null)));
   def ib_order: ["type","tag","listen","listen_port","users","version","psk","mode","method","password","obfs","up_mbps","down_mbps","tls","transport"];
   def tls_order: ["enabled","server_name","alpn","min_version","certificate_path","key_path","reality"];
-  def dns_order: ["servers","rules","final","strategy"];
   def rule_rank: if (.action // "") == "sniff" then 0
     elif (.protocol // "") == "bittorrent" then 1
     elif (.rule_set // "") == "geoip-cn" then 2 else 3 end;
   def cfg_tidy:
     (if .route.rules then .route.rules |= (to_entries | sort_by([(.value|rule_rank), .key]) | map(.value)) else . end)
-    | (if .route then .route |= pick(["rules","rule_set","default_domain_resolver"]) else . end)
-    | (if .dns then .dns |= pick(dns_order) else . end)
+    | (if .route then .route |= pick(["rules","rule_set"]) else . end)
+    | (if .dns then .dns |= pick(["strategy"]) else . end)
     | (if .inbounds then .inbounds |= map((if .tls then .tls |= pick(tls_order) else . end) | pick(ib_order)) else . end)
     | pick(["log","dns","inbounds","outbounds","route"]);
 '
@@ -1614,12 +1611,7 @@ cfg_init() {
 {
   "log": { "level": "warn" },
   "inbounds": [],
-  "outbounds": [
-    {
-      "type": "direct",
-      "tag": "direct"
-    }
-  ],
+  "outbounds": [{ "type": "direct" }],
   "route": {
     "rules": [{ "ip_is_private": true, "action": "reject" }]
   }
@@ -1931,7 +1923,7 @@ cn_set() {
     fi
     jq_commit --arg p "$GEO_SRS" '
       .route |= (
-        .rule_set = ([{"tag":"geoip-cn","type":"local","format":"binary","path":$p}]
+        .rule_set = ([{"tag":"geoip-cn","type":"local","path":$p}]
           + ((.rule_set // []) | map(select(.tag != "geoip-cn"))))
         | .rules = ([{"rule_set":"geoip-cn","rule_set_ip_cidr_match_source":true,"action":"reject"}]
           + (.rules | map(select((.rule_set // "") != "geoip-cn"))))
@@ -1977,15 +1969,7 @@ inb_after_add() { printf '%s\n' "$1"; }
 
 listen_v6_note() { inf "已绑定 $L6（变更需重设）"; }
 
-ver_ge() {  # $1=当前版本 $2=最低版本
-  awk -v a="${1#v}" -v b="${2#v}" 'BEGIN {
-    split(a, x, "."); split(b, y, ".");
-    for (i = 1; i <= 3; i++) { if (x[i]+0 != y[i]+0) exit !(x[i]+0 > y[i]+0) }
-    exit 0
-  }'
-}
-
-# 出口优先：dns 段（本地解析器）+ strategy，由 direct 出站解析请求域名时使用
+# 出口优先：dns.strategy（未配置 dns 服务器时内核使用内置本地解析器）
 egress_get() {
   case $(jq -r '.dns.strategy // empty' "$CFG" 2>/dev/null) in
     prefer_ipv4) echo prefer4 ;;
@@ -2008,17 +1992,12 @@ egress_apply() {
   esac
   if [ -z "$s" ]; then
     jq_commit '
-      (if .dns then
-         (if ((.dns | keys) == ["servers","strategy"]) and (.dns.servers == [{"type":"local","tag":"local"}])
-          then del(.dns) else .dns |= del(.strategy) end)
-       else . end)
-      | (if .route then .route |= del(.default_domain_resolver) else . end)' || return 1
+      if .dns then
+        (if (.dns | keys) == ["strategy"] then del(.dns) else .dns |= del(.strategy) end)
+      else . end' || return 1
     return 0
   fi
-  ver_ge "$XVER" 1.12.0 || { err "出口优先需要 sing-box 1.12 及以上，请先更新内核"; return 1; }
-  jq_commit --arg s "$s" '
-    .dns = ((.dns // {}) + {servers:[{type:"local",tag:"local"}]} + {strategy:$s})
-    | (if .route then .route.default_domain_resolver = "local" else . end)' || return 1
+  jq_commit --arg s "$s" '.dns = ((.dns // {}) + {strategy:$s})' || return 1
 }
 
 edit_summary() {  # $1=tag：打印当前摘要（screen 之后调用）

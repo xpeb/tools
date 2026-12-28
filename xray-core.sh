@@ -630,7 +630,6 @@ is_self() {
 cur_listen() {
   local m
   m=$(jq -r "$LMODE_DEF"'.inbounds[0] | if . == null then empty else lmode end' "$CFG" 2>/dev/null)
-  [ -n "$m" ] || m=$(jq -r '._listen // empty' "$META" 2>/dev/null)
   [ -n "$m" ] || { has_v6_global && m=dual || m=v4; }
   echo "$m"
 }
@@ -659,7 +658,6 @@ set_listen() {
   if [ "$1" = v6 ] && ! has_v6_global; then err "系统未启用全局 IPv6"; return 1; fi
   prep_listen "$1" || return 1
   jq_commit ".inbounds |= map($(listen_jq "$1"))" || return 1
-  meta_set _listen "\"$1\""
   [ "$(hop_count)" -gt 0 ] && { relay_apply_rules >/dev/null 2>&1 || warn "端口跳跃规则更新失败"; }
   ok "监听：$(listen_label "$1")"
   [ "$1" = v6 ] && listen_v6_note
@@ -1576,10 +1574,8 @@ CFG_TIDY='
 '
 
 
-LMODE_DEF='def lmode: .listen as $l
-  | if .streamSettings.sockopt.V6Only == true then "v6"
-    elif $l == "::" then "dual"
-    elif ($l|test(":")) then "v6" else "v4" end; '
+LMODE_DEF='def lmode: if .streamSettings.sockopt.V6Only == true then "v6"
+  elif .listen == "::" then "dual" else "v4" end; '
 LISTEN_TIDY='(if (.streamSettings.sockopt // null) == {} then del(.streamSettings.sockopt) else . end)
   | (if (.streamSettings // null) == {} then del(.streamSettings) else . end)'
 BLOCK_DEF='def block_ensure: .outbounds |= (if any(.[]; .tag=="block") then . else . + [{tag:"block",protocol:"freedom",settings:{firewall:[{action:"block"}]}}] end);
@@ -1620,7 +1616,7 @@ cfg_init() {
   rm -f "$DIR/new.json" "$META.tmp" "$RELAY_NFT.tmp" 2>/dev/null
   [ -f "$CFG" ] || jq -n '
     {inbounds:[],
-     outbounds:[{protocol:"freedom",tag:"direct"}]}' >"$CFG"
+     outbounds:[{protocol:"freedom"}]}' >"$CFG"
   [ -f "$META" ] || echo '{}' >"$META"
   fix_perms
 }
@@ -1698,7 +1694,7 @@ add_vless() {
     {tag:$tag, port:$port, protocol:"vless",
      settings:{users:[({id:$id} + (if $flow!="" then {flow:$flow} else {} end))], decryption:$dec}}
      + (if $net == "xhttp" then {streamSettings:{method:"xhttp"}} else {} end)')
-  [ "$net" = xhttp ] && ib=$(jq -c --arg p "$path" '.streamSettings.xhttpSettings={path:$p,mode:"auto"}' <<<"$ib")
+  [ "$net" = xhttp ] && ib=$(jq -c --arg p "$path" '.streamSettings.xhttpSettings={path:$p}' <<<"$ib")
 
   case $sec in
     reality)
@@ -1938,9 +1934,9 @@ listen_v6_note() { :; }
 
 prep_listen() { return 0; }
 
-# 出口优先：direct 出站（freedom）的 domainStrategy
+# 出口优先：direct 出站（freedom，排除 block）的 domainStrategy
 egress_get() {
-  case $(jq -r '.outbounds[]? | select(.tag=="direct") | .settings.domainStrategy // empty' "$CFG" 2>/dev/null | head -n 1) in
+  case $(jq -r '.outbounds[]? | select(.protocol=="freedom" and (.tag // "") != "block") | .settings.domainStrategy // empty' "$CFG" 2>/dev/null | head -n 1) in
     useipv4v6) echo prefer4 ;;
     useipv6v4) echo prefer6 ;;
     forceipv4) echo only4 ;;
@@ -1961,14 +1957,14 @@ egress_apply() {
   esac
   if [ -z "$s" ]; then
     jq_commit '
-      .outbounds |= map(if .tag=="direct" and .settings then
+      .outbounds |= map(if .protocol=="freedom" and ((.tag // "") != "block") and .settings then
         (.settings |= del(.domainStrategy))
         | (if (.settings | length) == 0 then del(.settings) else . end)
         else . end)' || return 1
     return 0
   fi
   jq_commit --arg s "$s" '
-    .outbounds |= map(if .tag=="direct" then
+    .outbounds |= map(if .protocol=="freedom" and ((.tag // "") != "block") then
       (if .settings then .settings.domainStrategy = $s else .settings = {domainStrategy:$s} end)
       else . end)' || return 1
 }
