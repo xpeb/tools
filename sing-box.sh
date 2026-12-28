@@ -325,6 +325,15 @@ logs_live() {
   trap on_int INT
 }
 
+svc_status() {
+  local out en
+  out=$(rc-service "$SVC" status 2>&1)
+  printf '%s\n' "$out" | pipe_say
+  en=$(rc-update show default 2>/dev/null | awk -v s="$SVC" '$1==s{f=1} END{print (f?"已启用":"未启用")}')
+  rule
+  kv 自启动 "$en"
+}
+
 reload() {
   local mode=${1:-restart} n i
   n=$(n_inb)
@@ -734,9 +743,10 @@ edit_hop() {
   cur=$(jq -r --arg t "$tag" '.[$t].hop // ""' "$META" 2>/dev/null)
   port=$(jq -r --arg t "$tag" "$JQ_IB"'.inbounds[]|select(.tag==$t)|ib_port' "$CFG")
   while :; do
-    ask h "端口跳跃范围${D}（如 20000-50000，- 关闭，0=返回）${N}" "${cur:-20000-50000}"
+    ask h "端口跳跃范围${D}（如 20000-50000，- 关闭，0=返回）${N}" "${cur:--}"
     [ "$h" = 0 ] && return 1
     [ "$h" = "-" ] && h=""
+    if [ -z "$h" ] && [ -z "$cur" ]; then inf "未更改"; return 1; fi
     if [ -n "$h" ]; then
       if ! valid_hop "$h"; then bad "范围格式：起始-结束，如 20000-50000"; continue; fi
       hop_conflict "$tag" "$port" "$h" && continue
@@ -886,13 +896,13 @@ menu_svc() {
     item 1 "启动服务"
     item 2 "停止服务"
     item 3 "重启服务"
-    [ "$INIT" = systemd ] && item 4 "查看实时日志"
+    if [ "$INIT" = systemd ]; then item 4 "查看实时日志"; else item 4 "查看服务状态"; fi
     sel c
     case $c in
       1) reload start ;;
       2) if svc stop; then ok "已停止"; else err "停止失败"; fi ;;
       3) reload ;;
-      4) logs_live ;;
+      4) if [ "$INIT" = systemd ]; then logs_live; else svc_status; fi ;;
       0) return ;;
       *) err "无效选择" ;;
     esac
