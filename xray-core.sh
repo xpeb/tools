@@ -274,14 +274,7 @@ command_args="run -c $CFG"
 command_user="$USR:$USR"
 command_background=true
 pidfile="/run/$SVC.pid"
-start_stop_daemon_args="--stdout $LOG_FILE --stderr $LOG_FILE"
 rc_ulimit="-n 1048576"
-
-start_pre() {
-	: > "$LOG_FILE"
-	chown "$USR:$USR" "$LOG_FILE" 2>/dev/null
-	chmod 600 "$LOG_FILE"
-}
 
 depend() {
 	need net
@@ -312,8 +305,8 @@ init_do() {
         enable)  rc-update add "$u" default >/dev/null 2>&1 ;;
         disable) rc-update del "$u" default >/dev/null 2>&1 ;;
         up)      rc-service "$u" status 2>/dev/null | grep -q started ;;
-        logs)    touch "$LOG_FILE"; tail -n 20 -f "$LOG_FILE" ;;
-        tail)    tail -n 15 "$LOG_FILE" 2>/dev/null ;;
+        logs)    dim "OpenRC 不记录日志" ;;
+        tail)    dim "OpenRC 不记录日志，可运行 $BIN run -c $CFG 查看输出" ;;
       esac ;;
   esac
 }
@@ -887,7 +880,7 @@ menu_svc() {
     item 1 "启动服务"
     item 2 "停止服务"
     item 3 "重启服务"
-    item 4 "查看实时日志"
+    [ "$INIT" = systemd ] && item 4 "查看实时日志"
     sel c
     case $c in
       1) reload start ;;
@@ -936,7 +929,7 @@ menu_uninstall() {
   [ -f "$NFT_MARK" ] && rmnft=1
   svc stop
   relay_remove
-  rm -f /run/$SVC.pid "$LOG_FILE"
+  rm -f /run/$SVC.pid
   if [ $rmnft = 1 ]; then
     nft_pkg_remove || warn "卸载 nftables 失败"
   fi
@@ -965,7 +958,7 @@ menu_uninstall() {
   fi
   for p in "$DIR" "$ACME_HOME" /etc/systemd/system/$SVC.service /etc/init.d/$SVC \
     /etc/systemd/system/$NFT_SVC.service /etc/init.d/$NFT_SVC \
-    /run/$SVC.pid /run/$NFT_SVC.pid "$LOG_FILE" /etc/sysctl.d/99-$SVC-relay.conf; do
+    /run/$SVC.pid /run/$NFT_SVC.pid /etc/sysctl.d/99-$SVC-relay.conf; do
     [ -e "$p" ] && { warn "残留：$p"; left=1; }
   done
   if [ $rmuser = 1 ] && id "$USR" >/dev/null 2>&1; then warn "残留用户 $USR"; left=1; fi
@@ -1512,7 +1505,6 @@ NFT_TABLE=xray_relay
 NFT_SVC=$SVC-relay
 GEOIP_FILE=$DIR/geoip.dat
 CN6_FILE=$DIR/cn6.txt
-LOG_FILE=/run/$SVC.log
 
 CORE_NAME=Xray-core; CORE_SCRIPT=xray-core.sh; CORE_REPO=XTLS/Xray-core
 CORE_DESC="Xray-core"; CORE_DOC="https://xtls.github.io"

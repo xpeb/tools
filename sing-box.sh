@@ -274,14 +274,7 @@ command_args="run -c $CFG"
 command_user="$USR:$USR"
 command_background=true
 pidfile="/run/$SVC.pid"
-start_stop_daemon_args="--stdout $LOG_FILE --stderr $LOG_FILE"
 rc_ulimit="-n 1048576"
-
-start_pre() {
-	: > "$LOG_FILE"
-	chown "$USR:$USR" "$LOG_FILE" 2>/dev/null
-	chmod 600 "$LOG_FILE"
-}
 
 depend() {
 	need net
@@ -312,8 +305,8 @@ init_do() {
         enable)  rc-update add "$u" default >/dev/null 2>&1 ;;
         disable) rc-update del "$u" default >/dev/null 2>&1 ;;
         up)      rc-service "$u" status 2>/dev/null | grep -q started ;;
-        logs)    touch "$LOG_FILE"; tail -n 20 -f "$LOG_FILE" ;;
-        tail)    tail -n 15 "$LOG_FILE" 2>/dev/null ;;
+        logs)    dim "OpenRC 不记录日志" ;;
+        tail)    dim "OpenRC 不记录日志，可运行 $BIN run -c $CFG 查看输出" ;;
       esac ;;
   esac
 }
@@ -887,7 +880,7 @@ menu_svc() {
     item 1 "启动服务"
     item 2 "停止服务"
     item 3 "重启服务"
-    item 4 "查看实时日志"
+    [ "$INIT" = systemd ] && item 4 "查看实时日志"
     sel c
     case $c in
       1) reload start ;;
@@ -936,7 +929,7 @@ menu_uninstall() {
   [ -f "$NFT_MARK" ] && rmnft=1
   svc stop
   relay_remove
-  rm -f /run/$SVC.pid "$LOG_FILE"
+  rm -f /run/$SVC.pid
   if [ $rmnft = 1 ]; then
     nft_pkg_remove || warn "卸载 nftables 失败"
   fi
@@ -965,7 +958,7 @@ menu_uninstall() {
   fi
   for p in "$DIR" "$ACME_HOME" /etc/systemd/system/$SVC.service /etc/init.d/$SVC \
     /etc/systemd/system/$NFT_SVC.service /etc/init.d/$NFT_SVC \
-    /run/$SVC.pid /run/$NFT_SVC.pid "$LOG_FILE" /etc/sysctl.d/99-$SVC-relay.conf; do
+    /run/$SVC.pid /run/$NFT_SVC.pid /etc/sysctl.d/99-$SVC-relay.conf; do
     [ -e "$p" ] && { warn "残留：$p"; left=1; }
   done
   if [ $rmuser = 1 ] && id "$USR" >/dev/null 2>&1; then warn "残留用户 $USR"; left=1; fi
@@ -1511,7 +1504,6 @@ NFT_MARK=$DIR/.nft-installed
 NFT_TABLE=singbox_relay
 NFT_SVC=$SVC-relay
 GEO_SRS=$DIR/geoip-cn.srs
-LOG_FILE=/run/$SVC.log
 
 CORE_NAME=sing-box; CORE_SCRIPT=sing-box.sh; CORE_REPO=SagerNet/sing-box
 CORE_DESC="sing-box"; CORE_DOC="https://sing-box.sagernet.org"
@@ -1544,8 +1536,12 @@ JQ_IB='
   def ib_method: .method;
   def ib_hop_kind: (.type=="hysteria2");
 '
-JQ_CN_ON='.route.rules | any((.rule_set // "") == "geoip-cn" and .action == "reject")'
-JQ_BT_ON='.route.rules | any(.protocol == "bittorrent" and .action == "reject")'
+JQ_CN_ON='(.route.rules // []) | any((.rule_set // "") == "geoip-cn" and .action == "reject")'
+JQ_BT_ON='(.route.rules // []) | any(.protocol == "bittorrent" and .action == "reject")'
+ROUTE_DEF='def route_clean: (if (.rules // []) == [] then del(.rules) else . end)
+    | (if (.rule_set // []) == [] then del(.rule_set) else . end);
+  def route_set(f): .route = ((.route // {}) | f | route_clean)
+    | (if (.route | length) == 0 then del(.route) else . end);'
 # ── 配置字段顺序：cfg_commit 时统一整理（顶层 / dns / route / 入站 / tls）──
 CFG_TIDY='
   def pick($ks): . as $o
@@ -1611,10 +1607,7 @@ cfg_init() {
 {
   "log": { "level": "warn" },
   "inbounds": [],
-  "outbounds": [{ "type": "direct" }],
-  "route": {
-    "rules": [{ "ip_is_private": true, "action": "reject" }]
-  }
+  "outbounds": [{ "type": "direct" }]
 }
 EOF
   fi
@@ -1921,31 +1914,34 @@ cn_set() {
       fi
       cn_srs_v6 || { err "geoip-cn 规则集不含 IPv6 CIDR，IPv6 不会受约束"; return 1; }
     fi
-    jq_commit --arg p "$GEO_SRS" '
-      .route |= (
+    jq_commit --arg p "$GEO_SRS" "$ROUTE_DEF"'
+      route_set(
         .rule_set = ([{"tag":"geoip-cn","type":"local","path":$p}]
           + ((.rule_set // []) | map(select(.tag != "geoip-cn"))))
         | .rules = ([{"rule_set":"geoip-cn","rule_set_ip_cidr_match_source":true,"action":"reject"}]
-          + (.rules | map(select((.rule_set // "") != "geoip-cn"))))
+          + ((.rules // []) | map(select((.rule_set // "") != "geoip-cn"))))
       )' || return 1
   else
-    jq_commit '
-      .route |= (
+    jq_commit "$ROUTE_DEF"'
+      if .route then route_set(
         .rule_set = ((.rule_set // []) | map(select(.tag != "geoip-cn")))
-        | (if (.rule_set | length) == 0 then del(.rule_set) else . end)
-        | .rules = (.rules | map(select((.rule_set // "") != "geoip-cn")))
-      )' || return 1
+        | .rules = ((.rules // []) | map(select((.rule_set // "") != "geoip-cn")))
+      ) else . end' || return 1
   fi
   if [ "$on" = 1 ]; then ok "已开启"; else ok "已关闭"; fi
 }
 
 bt_set() {
   local on=$1
-  jq_commit --argjson on "$on" '
+  jq_commit --argjson on "$on" "$ROUTE_DEF"'
     def bt_rule: ((.action // "") == "sniff" and (has("protocol")|not))
       or ((.protocol // "") == "bittorrent" and (.action // "") == "reject");
-    .route.rules = ((if $on == 1 then [{"action":"sniff"},{"protocol":"bittorrent","action":"reject"}] else [] end)
-      + (.route.rules | map(select(bt_rule | not))))' || return 1
+    if $on == 1 then
+      route_set(.rules = ([{"action":"sniff"},{"protocol":"bittorrent","action":"reject"}]
+        + ((.rules // []) | map(select(bt_rule | not)))))
+    elif .route then
+      route_set(.rules = ((.rules // []) | map(select(bt_rule | not))))
+    else . end' || return 1
   if [ "$on" = 1 ]; then ok "已开启"; else ok "已关闭"; fi
 }
 
