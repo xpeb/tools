@@ -637,6 +637,24 @@ cur_listen() {
 
 listen_label() { case $1 in v4) echo "仅 IPv4" ;; v6) echo "仅 IPv6" ;; *) echo "双栈" ;; esac; }
 
+egress_label() {
+  case $1 in
+    prefer4) echo "优先 IPv4" ;; prefer6) echo "优先 IPv6" ;;
+    only4)   echo "仅 IPv4" ;;   only6)   echo "仅 IPv6" ;;
+    *)       echo "默认（系统解析）" ;;
+  esac
+}
+
+set_egress() {
+  case $1 in
+    prefer6) has_v6_global || warn "系统未启用全局 IPv6，将回落 IPv4" ;;
+    only6)   has_v6_global || { err "系统未启用全局 IPv6"; return 1; } ;;
+  esac
+  egress_apply "$1" || return 1
+  ok "出口优先：$(egress_label "$1")"
+  return 0
+}
+
 set_listen() {
   if [ "$1" = v6 ] && ! has_v6_global; then err "系统未启用全局 IPv6"; return 1; fi
   prep_listen "$1" || return 1
@@ -745,14 +763,18 @@ edit_hop() {
 }
 
 menu_net() {
-  local c t lm=(dual v4 v6)
+  local c t lm=(dual v4 v6) eg=(default prefer4 prefer6 only4 only6)
   while :; do
     screen "网络设置"
     row 监听模式 "$(listen_label "$(cur_listen)")"
+    row 出口优先 "$(egress_label "$(egress_get)")"
+    dim "出口优先仅作用于域名解析，直连 IP 不受影响"
     item 1 "监听模式"
+    item 2 "出口优先"
     sel c
     case $c in
       1) choose t "监听模式" "双栈监听" "仅 IPv4" "仅 IPv6" && set_listen "${lm[t-1]}" ;;
+      2) choose t "出口优先" "默认（系统解析）" "优先 IPv4" "优先 IPv6" "仅 IPv4" "仅 IPv6" && set_egress "${eg[t-1]}" ;;
       0) return ;;
       *) err "无效选择" ;;
     esac
@@ -1915,6 +1937,41 @@ inb_after_add() {  # 开启 BT 拦截时新入站也补 sniffing
 listen_v6_note() { :; }
 
 prep_listen() { return 0; }
+
+# 出口优先：direct 出站（freedom）的 domainStrategy
+egress_get() {
+  case $(jq -r '.outbounds[]? | select(.tag=="direct") | .settings.domainStrategy // empty' "$CFG" 2>/dev/null | head -n 1) in
+    useipv4v6) echo prefer4 ;;
+    useipv6v4) echo prefer6 ;;
+    forceipv4) echo only4 ;;
+    forceipv6) echo only6 ;;
+    *)         echo default ;;
+  esac
+}
+
+egress_apply() {
+  local s
+  case $1 in
+    default) s= ;;
+    prefer4) s=useipv4v6 ;;
+    prefer6) s=useipv6v4 ;;
+    only4)   s=forceipv4 ;;
+    only6)   s=forceipv6 ;;
+    *) err "无效的出口优先模式"; return 1 ;;
+  esac
+  if [ -z "$s" ]; then
+    jq_commit '
+      .outbounds |= map(if .tag=="direct" and .settings then
+        (.settings |= del(.domainStrategy))
+        | (if (.settings | length) == 0 then del(.settings) else . end)
+        else . end)' || return 1
+    return 0
+  fi
+  jq_commit --arg s "$s" '
+    .outbounds |= map(if .tag=="direct" then
+      (if .settings then .settings.domainStrategy = $s else .settings = {domainStrategy:$s} end)
+      else . end)' || return 1
+}
 
 edit_summary() {  # $1=tag：打印当前摘要（screen 之后调用）
   local tag=$1 ty desc port portk hop

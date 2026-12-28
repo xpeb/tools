@@ -637,6 +637,24 @@ cur_listen() {
 
 listen_label() { case $1 in v4) echo "仅 IPv4" ;; v6) echo "仅 IPv6" ;; *) echo "双栈" ;; esac; }
 
+egress_label() {
+  case $1 in
+    prefer4) echo "优先 IPv4" ;; prefer6) echo "优先 IPv6" ;;
+    only4)   echo "仅 IPv4" ;;   only6)   echo "仅 IPv6" ;;
+    *)       echo "默认（系统解析）" ;;
+  esac
+}
+
+set_egress() {
+  case $1 in
+    prefer6) has_v6_global || warn "系统未启用全局 IPv6，将回落 IPv4" ;;
+    only6)   has_v6_global || { err "系统未启用全局 IPv6"; return 1; } ;;
+  esac
+  egress_apply "$1" || return 1
+  ok "出口优先：$(egress_label "$1")"
+  return 0
+}
+
 set_listen() {
   if [ "$1" = v6 ] && ! has_v6_global; then err "系统未启用全局 IPv6"; return 1; fi
   prep_listen "$1" || return 1
@@ -745,14 +763,18 @@ edit_hop() {
 }
 
 menu_net() {
-  local c t lm=(dual v4 v6)
+  local c t lm=(dual v4 v6) eg=(default prefer4 prefer6 only4 only6)
   while :; do
     screen "网络设置"
     row 监听模式 "$(listen_label "$(cur_listen)")"
+    row 出口优先 "$(egress_label "$(egress_get)")"
+    dim "出口优先仅作用于域名解析，直连 IP 不受影响"
     item 1 "监听模式"
+    item 2 "出口优先"
     sel c
     case $c in
       1) choose t "监听模式" "双栈监听" "仅 IPv4" "仅 IPv6" && set_listen "${lm[t-1]}" ;;
+      2) choose t "出口优先" "默认（系统解析）" "优先 IPv4" "优先 IPv6" "仅 IPv4" "仅 IPv6" && set_egress "${eg[t-1]}" ;;
       0) return ;;
       *) err "无效选择" ;;
     esac
@@ -1526,21 +1548,23 @@ JQ_IB='
 '
 JQ_CN_ON='.route.rules | any((.rule_set // "") == "geoip-cn" and .action == "reject")'
 JQ_BT_ON='.route.rules | any(.protocol == "bittorrent" and .action == "reject")'
-# ── 配置字段顺序：cfg_commit 时统一整理（顶层 / route / 入站 / tls）──
+# ── 配置字段顺序：cfg_commit 时统一整理（顶层 / dns / route / 入站 / tls）──
 CFG_TIDY='
   def pick($ks): . as $o
     | (reduce $ks[] as $k ({}; if ($o|has($k)) then . + {($k): $o[$k]} else . end))
     + ($o | with_entries(.key as $k | select(($ks | index($k)) == null)));
   def ib_order: ["type","tag","listen","listen_port","users","version","psk","mode","method","password","obfs","up_mbps","down_mbps","tls","transport"];
   def tls_order: ["enabled","server_name","alpn","min_version","certificate_path","key_path","reality"];
+  def dns_order: ["servers","rules","final","strategy"];
   def rule_rank: if (.action // "") == "sniff" then 0
     elif (.protocol // "") == "bittorrent" then 1
     elif (.rule_set // "") == "geoip-cn" then 2 else 3 end;
   def cfg_tidy:
     (if .route.rules then .route.rules |= (to_entries | sort_by([(.value|rule_rank), .key]) | map(.value)) else . end)
-    | (if .route then .route |= pick(["rules","rule_set"]) else . end)
+    | (if .route then .route |= pick(["rules","rule_set","default_domain_resolver"]) else . end)
+    | (if .dns then .dns |= pick(dns_order) else . end)
     | (if .inbounds then .inbounds |= map((if .tls then .tls |= pick(tls_order) else . end) | pick(ib_order)) else . end)
-    | pick(["log","inbounds","outbounds","route"]);
+    | pick(["log","dns","inbounds","outbounds","route"]);
 '
 CERT_REFS_JQ='[.inbounds[].tls.certificate_path?]'
 
@@ -1952,6 +1976,50 @@ core_gen_keypair() { "$BIN" generate reality-keypair; }
 inb_after_add() { printf '%s\n' "$1"; }
 
 listen_v6_note() { inf "已绑定 $L6（变更需重设）"; }
+
+ver_ge() {  # $1=当前版本 $2=最低版本
+  awk -v a="${1#v}" -v b="${2#v}" 'BEGIN {
+    split(a, x, "."); split(b, y, ".");
+    for (i = 1; i <= 3; i++) { if (x[i]+0 != y[i]+0) exit !(x[i]+0 > y[i]+0) }
+    exit 0
+  }'
+}
+
+# 出口优先：dns 段（本地解析器）+ strategy，由 direct 出站解析请求域名时使用
+egress_get() {
+  case $(jq -r '.dns.strategy // empty' "$CFG" 2>/dev/null) in
+    prefer_ipv4) echo prefer4 ;;
+    prefer_ipv6) echo prefer6 ;;
+    ipv4_only)   echo only4 ;;
+    ipv6_only)   echo only6 ;;
+    *)           echo default ;;
+  esac
+}
+
+egress_apply() {
+  local s
+  case $1 in
+    default) s= ;;
+    prefer4) s=prefer_ipv4 ;;
+    prefer6) s=prefer_ipv6 ;;
+    only4)   s=ipv4_only ;;
+    only6)   s=ipv6_only ;;
+    *) err "无效的出口优先模式"; return 1 ;;
+  esac
+  if [ -z "$s" ]; then
+    jq_commit '
+      (if .dns then
+         (if ((.dns | keys) == ["servers","strategy"]) and (.dns.servers == [{"type":"local","tag":"local"}])
+          then del(.dns) else .dns |= del(.strategy) end)
+       else . end)
+      | (if .route then .route |= del(.default_domain_resolver) else . end)' || return 1
+    return 0
+  fi
+  ver_ge "$XVER" 1.12.0 || { err "出口优先需要 sing-box 1.12 及以上，请先更新内核"; return 1; }
+  jq_commit --arg s "$s" '
+    .dns = ((.dns // {}) + {servers:[{type:"local",tag:"local"}]} + {strategy:$s})
+    | (if .route then .route.default_domain_resolver = "local" else . end)' || return 1
+}
 
 edit_summary() {  # $1=tag：打印当前摘要（screen 之后调用）
   local tag=$1 ty desc port portk hop
