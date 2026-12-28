@@ -185,7 +185,8 @@ get_ip() {
   [ -n "$IPDONE" ] && return 0
   IP4=$(pub_ip 4 '^[0-9]+(\.[0-9]+){3}$' https://api.ipify.org https://ifconfig.me https://icanhazip.com)
   has_v6_global && IP6=$(pub_ip 6 '^[0-9a-fA-F:]*:[0-9a-fA-F:]*$' https://api6.ipify.org https://ifconfig.me https://icanhazip.com)
-  IPDONE=1
+  [ -n "$IP4$IP6" ] && IPDONE=1
+  return 0
 }
 
 refresh_ver() { XVER=$(core_version 2>/dev/null); }
@@ -341,8 +342,8 @@ reload() {
   fi
   svc_enable
   svc "$mode" || warn "服务重启命令返回异常"
-  for i in 1 2 3 4 5; do
-    sleep 1
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    sleep 0.3
     if is_up; then ok "运行中"; return 0; fi
   done
   err "启动失败"; svc_log_tail | pipe_say; return 1
@@ -778,7 +779,7 @@ commit_inbound() {
   new=$(jq --argjson i "$2" ".inbounds += [\$i | $(listen_jq "$mode")]" "$CFG") || { err "配置生成失败"; return 1; }
   new=$(inb_after_add "$new") || return 1
   cfg_commit "$new" || return 1
-  is_up || reload start >/dev/null 2>&1
+  is_up || reload start
   [ "$3" = '{}' ] || meta_set "$1" "$3"
   show_link "$1" new
 }
@@ -806,11 +807,16 @@ pick_tag() {
   local c
   PICKED=
   list_inbounds || return 1
-  ask c "序号${D}（0=返回）${N}" ""
-  [[ $c =~ ^[0-9]{1,6}$ ]] || return 1
-  c=$((10#$c)); [ "$c" -ge 1 ] || return 1
-  PICKED=$(jq -r --argjson i "$((c-1))" '.inbounds[$i].tag//empty' "$CFG")
-  [ -n "$PICKED" ]
+  while :; do
+    ask c "序号${D}（0=返回）${N}" ""
+    if [[ $c =~ ^[0-9]{1,6}$ ]]; then
+      c=$((10#$c))
+      [ "$c" -eq 0 ] && return 1
+      PICKED=$(jq -r --argjson i "$((c-1))" '.inbounds[$i].tag//empty' "$CFG")
+      [ -n "$PICKED" ] && return 0
+    fi
+    bad "无效序号"
+  done
 }
 
 menu_list() {
@@ -1246,10 +1252,12 @@ relay_add() {
   while :; do
     ask dip "目标 IP${D}（IPv4 / IPv6，0=返回）${N}" ""
     [ "$dip" = 0 ] && return
+    if [ "$dip" = "::" ] || [ "$dip" = "0.0.0.0" ]; then bad "IP 地址无效"; continue; fi
     if valid_ipv4 "$dip" || valid_ipv6 "$dip"; then break; fi
     bad "IP 地址无效"
   done
   if [[ $dip == 127.* ]] || [[ $dip == 10.* ]] || [[ $dip == 192.168.* ]] || [[ $dip =~ ^172\.(1[6-9]|2[0-9]|3[01])\. ]] \
+    || [[ $dip == 169.254.* ]] || [[ $dip =~ ^100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\. ]] \
     || [[ $dip == ::1 ]] || [[ $dip == fe80:* ]] || [[ $dip == f[cd]* ]]; then
     yn "目标是本机/内网地址 $dip，确认转发到公网？" n || return
   fi
@@ -1574,6 +1582,8 @@ core_install() {
   dim "下载 sing-box $tag …"
   tmp=$(mktemp -d)
   rel=$(curl -fsSL -m15 "https://api.github.com/repos/SagerNet/sing-box/releases/tags/$tag" 2>/dev/null)
+  [ -n "$rel" ] || { sleep 2; rel=$(curl -fsSL -m15 "https://api.github.com/repos/SagerNet/sing-box/releases/tags/$tag" 2>/dev/null); }
+  [ -n "$rel" ] || { err "获取官方 SHA256 失败（GitHub API 受限），请稍后重试"; rm -rf "$tmp"; return 1; }
   for sfx in "${cands[@]}"; do
     want=; name=sing-box-${tag#v}-linux-$ARCH$sfx.tar.gz
     rm -rf "$tmp/x"; mkdir "$tmp/x"
@@ -1624,7 +1634,12 @@ tls_json() {  # $1=alpn  $2=最低 TLS 版本（留空/1.2 为默认，不写入
      + {certificate_path:$c,key_path:$k}'
 }
 
-local_ip6() { ip -6 route get 2606:4700:4700::1111 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="src"){print $(i+1); exit}}'; }
+local_ip6() {
+  local a
+  a=$(ip -6 route get 2606:4700:4700::1111 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="src"){print $(i+1); exit}}')
+  [ -n "$a" ] || a=$(ip -6 addr show scope global 2>/dev/null | awk '$1=="inet6"{sub(/\/.*/,"",$2); print $2; exit}')
+  echo "$a"
+}
 
 prep_listen() {
   [ "$1" = v6 ] || return 0
@@ -2073,6 +2088,7 @@ edit_path() {
   ask p "WebSocket 路径${D}（当前 $cur，0=返回）${N}" "$cur"
   [ "$p" = 0 ] && return 1
   [[ $p == /* ]] || p="/$p"
+  [[ $p =~ ^/[A-Za-z0-9._~/-]*$ ]] || { err "路径含非法字符"; return 1; }
   jq_commit --arg t "$tag" --arg p "$p" '.inbounds |= map(if .tag==$t then .transport.path=$p else . end)' || return 1
   ok "WebSocket 路径已更新"
 }
@@ -2082,7 +2098,7 @@ edit_gsvc() {
   cur=$(jq -r --arg t "$tag" "$JQ_IB"'.inbounds[]|select(.tag==$t)|.transport.service_name // ""' "$CFG")
   ask g "gRPC 服务名${D}（当前 $cur，0=返回）${N}" "$cur"
   [ "$g" = 0 ] && return 1
-  valid_name "$g" || { err "名称无效"; return 1; }
+  [[ $g =~ ^[A-Za-z0-9_-]+$ ]] || { err "服务名含非法字符"; return 1; }
   jq_commit --arg t "$tag" --arg g "$g" '.inbounds |= map(if .tag==$t then .transport.service_name=$g else . end)' || return 1
   ok "gRPC 服务名已更新"
 }

@@ -185,7 +185,8 @@ get_ip() {
   [ -n "$IPDONE" ] && return 0
   IP4=$(pub_ip 4 '^[0-9]+(\.[0-9]+){3}$' https://api.ipify.org https://ifconfig.me https://icanhazip.com)
   has_v6_global && IP6=$(pub_ip 6 '^[0-9a-fA-F:]*:[0-9a-fA-F:]*$' https://api6.ipify.org https://ifconfig.me https://icanhazip.com)
-  IPDONE=1
+  [ -n "$IP4$IP6" ] && IPDONE=1
+  return 0
 }
 
 refresh_ver() { XVER=$(core_version 2>/dev/null); }
@@ -341,8 +342,8 @@ reload() {
   fi
   svc_enable
   svc "$mode" || warn "服务重启命令返回异常"
-  for i in 1 2 3 4 5; do
-    sleep 1
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    sleep 0.3
     if is_up; then ok "运行中"; return 0; fi
   done
   err "启动失败"; svc_log_tail | pipe_say; return 1
@@ -778,7 +779,7 @@ commit_inbound() {
   new=$(jq --argjson i "$2" ".inbounds += [\$i | $(listen_jq "$mode")]" "$CFG") || { err "配置生成失败"; return 1; }
   new=$(inb_after_add "$new") || return 1
   cfg_commit "$new" || return 1
-  is_up || reload start >/dev/null 2>&1
+  is_up || reload start
   [ "$3" = '{}' ] || meta_set "$1" "$3"
   show_link "$1" new
 }
@@ -806,11 +807,16 @@ pick_tag() {
   local c
   PICKED=
   list_inbounds || return 1
-  ask c "序号${D}（0=返回）${N}" ""
-  [[ $c =~ ^[0-9]{1,6}$ ]] || return 1
-  c=$((10#$c)); [ "$c" -ge 1 ] || return 1
-  PICKED=$(jq -r --argjson i "$((c-1))" '.inbounds[$i].tag//empty' "$CFG")
-  [ -n "$PICKED" ]
+  while :; do
+    ask c "序号${D}（0=返回）${N}" ""
+    if [[ $c =~ ^[0-9]{1,6}$ ]]; then
+      c=$((10#$c))
+      [ "$c" -eq 0 ] && return 1
+      PICKED=$(jq -r --argjson i "$((c-1))" '.inbounds[$i].tag//empty' "$CFG")
+      [ -n "$PICKED" ] && return 0
+    fi
+    bad "无效序号"
+  done
 }
 
 menu_list() {
@@ -1246,10 +1252,12 @@ relay_add() {
   while :; do
     ask dip "目标 IP${D}（IPv4 / IPv6，0=返回）${N}" ""
     [ "$dip" = 0 ] && return
+    if [ "$dip" = "::" ] || [ "$dip" = "0.0.0.0" ]; then bad "IP 地址无效"; continue; fi
     if valid_ipv4 "$dip" || valid_ipv6 "$dip"; then break; fi
     bad "IP 地址无效"
   done
   if [[ $dip == 127.* ]] || [[ $dip == 10.* ]] || [[ $dip == 192.168.* ]] || [[ $dip =~ ^172\.(1[6-9]|2[0-9]|3[01])\. ]] \
+    || [[ $dip == 169.254.* ]] || [[ $dip =~ ^100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\. ]] \
     || [[ $dip == ::1 ]] || [[ $dip == fe80:* ]] || [[ $dip == f[cd]* ]]; then
     yn "目标是本机/内网地址 $dip，确认转发到公网？" n || return
   fi
@@ -1928,8 +1936,9 @@ listen_v6_note() { :; }
 prep_listen() { return 0; }
 
 # 出口优先：direct 出站（freedom，排除 block）的 sockopt.domainStrategy
+JQ_OB='def ob_direct: .protocol=="freedom" and ((.tag // "") != "block");'
 egress_get() {
-  case $(jq -r '.outbounds[]? | select(.protocol=="freedom" and (.tag // "") != "block") | .streamSettings.sockopt.domainStrategy // empty' "$CFG" 2>/dev/null | head -n 1) in
+  case $(jq -r "$JQ_OB"'.outbounds[]? | select(ob_direct) | .streamSettings.sockopt.domainStrategy // empty' "$CFG" 2>/dev/null | head -n 1) in
     useipv4v6) echo prefer4 ;;
     useipv6v4) echo prefer6 ;;
     forceipv4) echo only4 ;;
@@ -1949,14 +1958,12 @@ egress_apply() {
     *) err "无效的出口优先模式"; return 1 ;;
   esac
   if [ -z "$s" ]; then
-    jq_commit '
-      .outbounds |= map(if .protocol=="freedom" and ((.tag // "") != "block") then
-        del(.streamSettings.sockopt.domainStrategy) else . end)' || return 1
+    jq_commit "$JQ_OB"'
+      .outbounds |= map(if ob_direct then del(.streamSettings.sockopt.domainStrategy) else . end)' || return 1
     return 0
   fi
-  jq_commit --arg s "$s" '
-    .outbounds |= map(if .protocol=="freedom" and ((.tag // "") != "block") then
-      .streamSettings.sockopt.domainStrategy = $s else . end)' || return 1
+  jq_commit --arg s "$s" "$JQ_OB"'
+    .outbounds |= map(if ob_direct then .streamSettings.sockopt.domainStrategy = $s else . end)' || return 1
 }
 
 edit_summary() {  # $1=tag：打印当前摘要（screen 之后调用）
