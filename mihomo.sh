@@ -1638,7 +1638,7 @@ CFG_TIDY='
   def pick($ks): . as $o
     | (reduce $ks[] as $k ({}; if ($o|has($k)) then . + {($k): $o[$k]} else . end))
     + ($o | with_entries(.key as $k | select(($ks | index($k)) == null)));
-  def ib_order: ["name","type","port","listen","cipher","password","psk","version","mode","key","aead-method","table-type","transport","users","obfs","obfs-password","up","down","alpn","certificate","private-key","ws-path","grpc-service-name","xhttp-config","reality-config","padding-scheme","network","congestion-controller","udp"];
+  def ib_order: ["name","type","port","listen","cipher","password","psk","version","mode","key","aead-method","transport","users","obfs","obfs-password","up","down","certificate","private-key","ws-path","grpc-service-name","reality-config","network"];
   def rule_rank: if (.|startswith("SRC-GEOIP")) then 0 elif (.|startswith("MATCH")) then 2 else 1 end;
   def cfg_tidy:
     (if .rules then .rules |= (to_entries | sort_by([(.value|rule_rank), .key]) | map(.value)) else . end)
@@ -1825,7 +1825,7 @@ add_ss() {
   pw=$(openssl rand -base64 "$n")
   tag="ss-$port"
   ib=$(jq -nc --arg tag "$tag" --argjson port "$port" --arg m "$method" --arg p "$pw" \
-    '{name:$tag,type:"shadowsocks",port:($port|tostring),cipher:$m,password:$p,udp:true}')
+    '{name:$tag,type:"shadowsocks",port:($port|tostring),cipher:$m,password:$p}')
   commit_inbound "$tag" "$ib" '{}'
 }
 
@@ -1963,7 +1963,7 @@ add_snell() {
   psk=$(openssl rand -hex 16)
   tag="snell-$port"
   ib=$(jq -nc --arg tag "$tag" --argjson port "$port" --arg k "$psk" --arg m "$mode" \
-    '{name:$tag,type:"snell",port:($port|tostring),psk:$k,version:6,udp:true}
+    '{name:$tag,type:"snell",port:($port|tostring),psk:$k,version:6}
      + (if $m != "" then {mode:$m} else {} end)')
   commit_inbound "$tag" "$ib" '{}'
 }
@@ -2087,7 +2087,7 @@ link_of() {
     vmess)
       vj=$(jq -nc --arg ps "$tag$sfx" --arg add "$host" --argjson port "$port" --arg id "$cred" \
         --arg net "$net" --arg sec "$sec" --arg sni "$sni" --arg pth "$wsp" --arg svc "$gsvc" '
-        {v:"2", ps:$ps, add:$add, port:$port, id:$id, aid:"0", scy:"auto", net:$net,
+        {v:"2", ps:$ps, add:$add, port:$port, id:$id, aid:"0", scy:"aes-128-gcm", net:$net,
          type:(if $net=="grpc" then "gun" else "none" end),
          host:(if $net=="ws" then $sni else "" end),
          path:(if $net=="ws" then $pth elif $net=="grpc" then $svc else "" end),
