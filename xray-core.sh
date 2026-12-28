@@ -781,7 +781,7 @@ menu_net() {
     item 5 "nftables 转发"
     sel c
     case $c in
-      1) choose t "监听模式" "双栈监听" "仅 IPv4" "仅 IPv6" && set_listen "${lm[t-1]}" ;;
+      1) choose t "监听模式" "双栈" "仅 IPv4" "仅 IPv6" && set_listen "${lm[t-1]}" ;;
       2) choose t "出口优先" "默认（系统解析）" "优先 IPv4" "优先 IPv6" "仅 IPv4" "仅 IPv6" && set_egress "${eg[t-1]}" ;;
       3) if cn_enabled; then cn_set 0; else cn_set 1; fi ;;
       4) if bt_enabled; then bt_set 0; else bt_set 1; fi ;;
@@ -844,11 +844,12 @@ menu_inbounds() {  # 入站管理：列表 + 新增 + 单入站操作
 menu_inbound() {  # $1=tag：单入站操作
   local tag=$1 c
   while :; do
-    screen "入站 $tag"
+    screen "入站操作"
+    row 名称 "$tag"
     edit_summary "$tag" || return 0
-    item 1 "查看分享链接"
-    item 2 "修改"
-    item 3 "删除"
+    item 1 "查看链接"
+    item 2 "修改配置"
+    item 3 "删除入站"
     item 0 "返回"
     sel c
     case $c in
@@ -884,7 +885,7 @@ menu_cert() {
       printf '%-26s %s到期 %s · %s%s\n' "$d" "$D" "$(cert_end "$f")" "$t" "$N"
     done
     [ $any = 1 ] || dim "暂无证书"
-    item 1 "新增证书"
+    item 1 "添加证书"
     item 2 "删除证书"
     sel c
     case $c in
@@ -919,7 +920,7 @@ menu_svc() {
     item 1 "启动服务"
     item 2 "停止服务"
     item 3 "重启服务"
-    if [ "$INIT" = systemd ]; then item 4 "查看实时日志"; else item 4 "查看服务状态"; fi
+    if [ "$INIT" = systemd ]; then item 4 "实时日志"; else item 4 "服务状态"; fi
     item 5 "更新内核"
     sel c
     case $c in
@@ -1034,8 +1035,8 @@ menu_uninstall() {
     [ -f "$NFT_MARK" ] && row nftables "由本脚本安装"
     acme_cron && row acme.sh "已设置自动续期"
     rule
-    item 1 "完全卸载（删除服务、内核、配置、证书、用户）" "$R"
-    item 2 "仅移除内核（保留配置与证书）"
+    item 1 "完全卸载（含配置与证书）" "$R"
+    item 2 "仅移除内核（保留配置）"
     item 0 "返回"
     sel c
     case $c in
@@ -1494,7 +1495,7 @@ menu_main() {
     item 4 "服务管理"
     item 5 "送中检测"
     item 6 "卸载" "$R"
-    sel c 退出脚本
+    sel c 退出
     case $c in
       1) menu_inbounds ;;
       2) menu_net ;;
