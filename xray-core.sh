@@ -110,21 +110,24 @@ sel() {
 }
 
 screen() {
-  local name=$CORE_NAME ver=$XVER cnt=0 ports='' notice=$BUF hdr out
+  local name=$CORE_NAME ver=$XVER cnt=0 ports='' mode='' notice=$BUF hdr out
   BUF=
   cls
   if [ -f "$CFG" ]; then
     { IFS= read -r cnt; IFS= read -r ports; } < <(jq -r "$JQ_IB"'
       [(.inbounds|length),
-       ([.inbounds[] | "\(ib_port)/\(ib_port_disp)"] | if length > 3 then (.[0:3]|join(",")) + ",+" + ((length - 3)|tostring) else join(",") end)] | .[]' "$CFG" 2>/dev/null)
+       ([.inbounds[] | ib_port] as $ps
+        | if ($ps|length) > 3 then ($ps[0:3] | map(tostring) | join(", ")) + " 等 " + (($ps|length)|tostring) + " 个"
+          else $ps | map(tostring) | join(", ") end)] | .[]' "$CFG" 2>/dev/null)
     [[ $cnt =~ ^[0-9]+$ ]] || cnt=0
   fi
+  mode=$(listen_label "$(cur_listen)")
   hdr="$name"; out="${B}${name}${N}"
   if [ -n "$ver" ]; then hdr+=" v$ver"; out+=" ${D}v$ver${N}"; fi
   if is_up 2>/dev/null; then hdr+=" ● 运行中"; out+=" ${G}●${N} 运行中"
   else hdr+=" ○ 已停止"; out+=" ${R}○${N} 已停止"; fi
-  hdr+=" · 入站 $cnt"; out+=" ${D}· 入站 $cnt${N}"
-  if [ -n "$ports" ]; then hdr+=" · 端口 $ports"; out+=" ${D}· 端口 $ports${N}"; fi
+  hdr+=" · 监听 $mode · 入站 $cnt"; out+=" ${D}· 监听${N} $mode ${D}· 入站${N} $cnt"
+  if [ -n "$ports" ]; then hdr+=" · 端口 $ports"; out+=" ${D}· 端口${N} $ports"; fi
   printf '%s\n' "$out"
   [ -n "${1:-}" ] && printf '%s› %s%s\n' "$D" "$1" "$N"
   mkhr "$(wlen "$hdr")"; hr
@@ -450,7 +453,7 @@ port_busy() {
 ask_port() {
   local p d=$3 cur=${4:-} kl hint
   case $2 in tcp) kl=TCP ;; udp) kl=UDP ;; *) kl=TCP+UDP ;; esac
-  hint="端口${D}（${kl}${cur:+，当前 $cur}，0=返回）${N}"
+  hint="端口${D}（${kl}，0=返回）${N}"
   [ -n "$cur" ] || while port_busy "$d" "$2" q; do d=$(( RANDOM % 50000 + 10000 )); done
   while :; do
     ask p "$hint" "$d"
@@ -2075,7 +2078,7 @@ edit_options() {  # $1=tag：填充 EDIT_OPTS / EDIT_ACTS
 edit_path() {
   local tag=$1 cur path
   cur=$(jq -r --arg t "$tag" "$JQ_IB"'.inbounds[]|select(.tag==$t)|.streamSettings.xhttpSettings.path // ""' "$CFG")
-  ask path "XHTTP 路径${D}（当前 ${cur:-无}，0=返回）${N}" "$cur"
+  ask path "XHTTP 路径${D}（0=返回）${N}" "$cur"
   [ "$path" = 0 ] && return 1
   [[ $path == /* ]] || path=/$path
   [[ $path =~ ^/[A-Za-z0-9._~/-]*$ ]] || { err "路径含非法字符"; return 1; }
@@ -2086,7 +2089,7 @@ edit_path() {
 edit_sni() {
   local tag=$1 cur d
   cur=$(jq -r --arg t "$tag" "$JQ_IB"'.inbounds[]|select(.tag==$t)|.streamSettings.realitySettings.serverNames[0] // ""' "$CFG")
-  ask d "伪装域名${D}（当前 ${cur:-无}，0=返回）${N}" "$cur"
+  ask d "伪装域名${D}（0=返回）${N}" "$cur"
   [ "$d" = 0 ] && return 1
   d=${d#*://}; d=${d%%/*}; d=${d%%:*}
   valid_name "$d" || { err "域名无效"; return 1; }
