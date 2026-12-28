@@ -668,11 +668,9 @@ set_listen() {
 }
 
 # 修改入站：框架（下方适配层提供 edit_options / edit_summary / edit_<字段>）
-menu_edit() {
-  local tag f edited=0
-  screen "修改入站"
-  pick_tag || return
-  tag=$PICKED
+edit_menu() {  # $1=tag
+  local tag=$1 f edited=0
+  PICKED=$tag
   while :; do
     edit_options "$tag" || { err "入站不存在"; return 1; }
     screen "修改入站"
@@ -682,7 +680,9 @@ menu_edit() {
     tag=$PICKED
     edited=1
   done
-  [ $edited = 1 ] && show_link "$tag"
+  PICKED=$tag
+  if [ $edited = 1 ]; then show_link "$tag"; pause; fi
+  return 0
 }
 
 # 通用处理器：改端口（同步标签、跳跃规则）
@@ -767,16 +767,25 @@ edit_hop() {
 menu_net() {
   local c t lm=(dual v4 v6) eg=(default prefer4 prefer6 only4 only6)
   while :; do
-    screen "网络设置"
+    screen "网络与防护"
     row 监听模式 "$(listen_label "$(cur_listen)")"
     row 出口优先 "$(egress_label "$(egress_get)")"
+    row 禁止大陆直连 "$(switch_label cn_enabled)"
+    row "禁止 BT/PT" "$(switch_label bt_enabled)"
+    row nftables "$(nft_state) · 端口跳跃 $(hop_count) · 转发规则 $(relay_count)"
     dim "出口优先仅作用于域名解析，直连 IP 不受影响"
     item 1 "监听模式"
     item 2 "出口优先"
+    item 3 "禁止大陆直连"
+    item 4 "禁止 BT/PT"
+    item 5 "nftables 转发"
     sel c
     case $c in
       1) choose t "监听模式" "双栈监听" "仅 IPv4" "仅 IPv6" && set_listen "${lm[t-1]}" ;;
       2) choose t "出口优先" "默认（系统解析）" "优先 IPv4" "优先 IPv6" "仅 IPv4" "仅 IPv6" && set_egress "${eg[t-1]}" ;;
+      3) if cn_enabled; then cn_set 0; else cn_set 1; fi ;;
+      4) if bt_enabled; then bt_set 0; else bt_set 1; fi ;;
+      5) menu_relay ;;
       0) return ;;
       *) err "无效选择" ;;
     esac
@@ -802,46 +811,60 @@ menu_add() {
   "${PROTOS[$((c-1))]#*:}"
 }
 
-list_inbounds() {
-  local n
-  n=$(n_inb)
-  if [ "${n:-0}" -eq 0 ]; then inf "尚未新增入站"; return 1; fi
+inb_rows() {  # 打印带序号的入站列表（不含返回项）
   jq -r "$JQ_IB"'.inbounds|to_entries[]|(.key+1) as $i|.value as $v|[ $i, $v.tag, ($v|ib_desc), ($v|"\(ib_port)/\(ib_port_disp)") ]|@tsv' "$CFG" \
     | while IFS=$'\t' read -r i t desc prt; do
         printf '%s%2s%s %-24s %s%s%s %s\n' "$C" "$i" "$N" "$t" "$D" "$desc" "$N" "$prt"
       done
-  item 0 "返回"
 }
 
-pick_tag() {
-  local c
-  PICKED=
-  list_inbounds || return 1
+menu_inbounds() {  # 入站管理：列表 + 新增 + 单入站操作
+  local c n tag
   while :; do
-    ask c "序号${D}（0=返回）${N}" ""
-    if [[ $c =~ ^[0-9]{1,6}$ ]]; then
-      c=$((10#$c))
-      [ "$c" -eq 0 ] && return 1
-      PICKED=$(jq -r --argjson i "$((c-1))" '.inbounds[$i].tag//empty' "$CFG")
-      [ -n "$PICKED" ] && return 0
+    n=$(n_inb); [[ $n =~ ^[0-9]+$ ]] || n=0
+    screen "入站管理"
+    if [ "$n" -eq 0 ]; then dim "暂无入站"; else inb_rows; fi
+    item $((n + 1)) "新增入站"
+    item 0 "返回"
+    sel c
+    if [ "$c" = 0 ]; then
+      return 0
+    elif [[ $c =~ ^[0-9]+$ ]] && [ "$c" -eq $((n + 1)) ]; then
+      menu_add
+      pause
+    elif [[ $c =~ ^[0-9]+$ ]] && [ "$c" -ge 1 ] && [ "$c" -le "$n" ]; then
+      tag=$(jq -r --argjson i "$((c - 1))" '.inbounds[$i].tag // empty' "$CFG" 2>/dev/null)
+      [ -n "$tag" ] && menu_inbound "$tag"
+    else
+      err "无效选择"
     fi
-    bad "无效序号"
   done
 }
 
-menu_list() {
-  screen "入站列表"
-  pick_tag && show_link "$PICKED"
-}
-
-menu_del() {
-  screen "删除入站"
-  pick_tag || return
-  yn "确认删除 $PICKED？" n || return
-  jq_commit --arg t "$PICKED" 'del(.inbounds[]|select(.tag==$t))' || return
-  meta_del "$PICKED"
-  relay_apply_rules >/dev/null 2>&1 || true
-  ok "已删除"
+menu_inbound() {  # $1=tag：单入站操作
+  local tag=$1 c
+  while :; do
+    screen "入站 $tag"
+    edit_summary "$tag" || return 0
+    item 1 "查看分享链接"
+    item 2 "修改"
+    item 3 "删除"
+    item 0 "返回"
+    sel c
+    case $c in
+      1) show_link "$tag"; pause ;;
+      2) edit_menu "$tag"; tag=$PICKED ;;
+      3)
+        yn "确认删除 $tag？" n || continue
+        jq_commit --arg t "$tag" 'del(.inbounds[]|select(.tag==$t))' || continue
+        meta_del "$tag"
+        relay_apply_rules >/dev/null 2>&1 || true
+        ok "已删除"; pause
+        return 0 ;;
+      0) return 0 ;;
+      *) err "无效选择" ;;
+    esac
+  done
 }
 
 cert_in_use() {  # $1=证书路径：被任何入站引用则返回 0
@@ -897,12 +920,14 @@ menu_svc() {
     item 2 "停止服务"
     item 3 "重启服务"
     if [ "$INIT" = systemd ]; then item 4 "查看实时日志"; else item 4 "查看服务状态"; fi
+    item 5 "更新内核"
     sel c
     case $c in
       1) reload start ;;
       2) if svc stop; then ok "已停止"; else err "停止失败"; fi ;;
       3) reload ;;
       4) if [ "$INIT" = systemd ]; then logs_live; else svc_status; fi ;;
+      5) menu_update; pause ;;
       0) return ;;
       *) err "无效选择" ;;
     esac
@@ -934,32 +959,34 @@ menu_update() {
 
 acme_cron() { crontab -l 2>/dev/null | grep -qF "$ACME_HOME"; }
 
-menu_uninstall() {
-  local rmuser=0 rmgroup=0 rmnft=0 left=0 p rest
-  screen "卸载内核"
-  yn "确认卸载全部数据？" n || return
-  if [ -f "$MARK" ]; then
-    grep -qx user "$MARK" && rmuser=1
-    grep -qx group "$MARK" && rmgroup=1
-  fi
-  [ -f "$NFT_MARK" ] && rmnft=1
-  svc stop
-  relay_remove
-  rm -f /run/$SVC.pid
-  if [ $rmnft = 1 ]; then
-    nft_pkg_remove || warn "卸载 nftables 失败"
-  fi
-  [ -x "$ACME_HOME/acme.sh" ] && "$ACME_HOME/acme.sh" --home "$ACME_HOME" --uninstall >/dev/null 2>&1
-  if acme_cron; then
-    rest=$(crontab -l 2>/dev/null | grep -vF "$ACME_HOME")
-    if [ -n "$rest" ]; then printf '%s\n' "$rest" | crontab -; else crontab -r >/dev/null 2>&1; fi
-  fi
+acme_cron_clean() {
+  local rest
+  acme_cron || return 0
+  rest=$(crontab -l 2>/dev/null | grep -vF "$ACME_HOME")
+  if [ -n "$rest" ]; then printf '%s\n' "$rest" | crontab -; else crontab -r >/dev/null 2>&1; fi
+}
+
+svc_unit_remove() {  # 停用并移除本服务 unit
   init_do disable
-  rm -f /etc/systemd/system/$SVC.service /etc/init.d/$SVC
+  rm -f /etc/systemd/system/$SVC.service /etc/init.d/$SVC /run/$SVC.pid
   if [ "$INIT" = systemd ]; then
     systemctl daemon-reload
     systemctl reset-failed $SVC $NFT_SVC >/dev/null 2>&1
   fi
+}
+
+uninstall_full() {  # 完全卸载：服务、内核、配置、证书、用户
+  local rmuser=0 rmgroup=0 rmnft=0 left=0 p
+  [ -f "$MARK" ] && grep -qx user "$MARK" && rmuser=1
+  [ -f "$MARK" ] && grep -qx group "$MARK" && rmgroup=1
+  [ -f "$NFT_MARK" ] && rmnft=1
+  yn "确认完全卸载？将删除 $DIR（含配置、证书）" n || return
+  svc stop
+  relay_remove
+  svc_unit_remove
+  if [ $rmnft = 1 ]; then nft_pkg_remove || warn "卸载 nftables 失败"; fi
+  [ -x "$ACME_HOME/acme.sh" ] && "$ACME_HOME/acme.sh" --home "$ACME_HOME" --uninstall >/dev/null 2>&1
+  acme_cron_clean
   rm -rf "$DIR"
   if [ $rmuser = 1 ]; then
     pkill -u "$USR" >/dev/null 2>&1
@@ -981,8 +1008,43 @@ menu_uninstall() {
   if [ $rmgroup = 1 ] && grep -q "^$USR:" /etc/group; then warn "残留用户组 $USR"; left=1; fi
   if [ $rmnft = 1 ] && nft_present && ! nft_used_elsewhere; then warn "残留 nftables"; left=1; fi
   if acme_cron; then warn "残留定时任务"; left=1; fi
-  if [ $left = 0 ]; then ok "已卸载"; else err "有残留，请检查"; fi
+  if [ $left = 0 ]; then ok "已完全卸载"; else err "有残留，请检查"; fi
   exit 0
+}
+
+uninstall_keep() {  # 仅移除内核与服务，保留配置与证书
+  yn "确认移除内核与服务？配置与证书保留在 $DIR" n || return
+  svc stop
+  relay_remove
+  svc_unit_remove
+  rm -f "$BIN" "$BIN.new" "$DIR/.prev"
+  ok "已移除内核与服务，配置保留在 $DIR"
+  inf "重新运行脚本可重新安装内核（沿用现有配置）"
+  exit 0
+}
+
+menu_uninstall() {
+  local c
+  while :; do
+    screen "卸载"
+    row 内核 "$CORE_NAME${XVER:+ v$XVER}"
+    row 配置 "$DIR"
+    row 服务 "$SVC"
+    [ -f "$MARK" ] && grep -qx user "$MARK" && row 用户 "$USR"
+    [ -f "$NFT_MARK" ] && row nftables "由本脚本安装"
+    acme_cron && row acme.sh "已设置自动续期"
+    rule
+    item 1 "完全卸载（删除服务、内核、配置、证书、用户）" "$R"
+    item 2 "仅移除内核（保留配置与证书）"
+    item 0 "返回"
+    sel c
+    case $c in
+      1) uninstall_full ;;
+      2) uninstall_keep ;;
+      0) return ;;
+      *) err "无效选择" ;;
+    esac
+  done
 }
 
 nft_present() { hash -r 2>/dev/null; command -v nft >/dev/null 2>&1; }
@@ -1350,26 +1412,6 @@ menu_relay() {
   done
 }
 
-menu_guard() {
-  local c
-  while :; do
-    screen "防护与转发"
-    row "禁止大陆直连" "$(switch_label cn_enabled)"
-    row "禁止 BT/PT" "$(switch_label bt_enabled)"
-    row "nftables" "$(nft_state) · 端口跳跃 $(hop_count) · 转发规则 $(relay_count)"
-    item 1 "禁止大陆直连"
-    item 2 "禁止 BT/PT"
-    item 3 "nftables 转发"
-    sel c
-    case $c in
-      1) if cn_enabled; then cn_set 0; else cn_set 1; fi ;;
-      2) if bt_enabled; then bt_set 0; else bt_set 1; fi ;;
-      3) menu_relay ;;
-      0) return ;;
-      *) err "无效选择" ;;
-    esac
-  done
-}
 
 curl_err_text() {
   case $1 in
@@ -1446,30 +1488,20 @@ menu_main() {
   while :; do
     BUF=
     screen
-    item 1 "新增入站"
-    item 2 "查看入站"
-    item 3 "修改入站"
-    item 4 "删除入站"
-    item 5 "网络设置"
-    item 6 "证书管理"
-    item 7 "服务管理"
-    item 8 "更新内核"
-    item 9 "送中检测"
-    item 10 "防护与转发"
-    item 11 "卸载内核" "$R"
+    item 1 "入站管理"
+    item 2 "网络与防护"
+    item 3 "证书管理"
+    item 4 "服务管理"
+    item 5 "送中检测"
+    item 6 "卸载" "$R"
     sel c 退出脚本
     case $c in
-      1) menu_add; pause ;;
-      2) menu_list; pause ;;
-      3) menu_edit; pause ;;
-      4) menu_del; pause ;;
-      5) menu_net ;;
-      6) menu_cert ;;
-      7) menu_svc ;;
-      8) menu_update; pause ;;
-      9) menu_check; pause ;;
-      10) menu_guard ;;
-      11) menu_uninstall ;;
+      1) menu_inbounds ;;
+      2) menu_net ;;
+      3) menu_cert ;;
+      4) menu_svc ;;
+      5) menu_check; pause ;;
+      6) menu_uninstall ;;
       0) exit 0 ;;
       *) err "无效选择" ;;
     esac
