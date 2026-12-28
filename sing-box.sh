@@ -746,13 +746,18 @@ edit_uuid() {
 
 # 入站字段：重置密码 / PSK（Shadowsocks 按加密方式决定长度）
 edit_pw() {
-  local tag=$1 method n pw
-  method=$(jq -r --arg t "$tag" "$JQ_IB"'.inbounds[]|select(.tag==$t)|ib_method' "$CFG")
-  if [ -n "$method" ] && [ "$method" != null ]; then
-    case $method in *aes-128*) n=16 ;; *) n=32 ;; esac
-    pw=$(openssl rand -base64 "$n")
+  local tag=$1 method kind n pw
+  kind=$(jq -r --arg t "$tag" "$JQ_IB"'.inbounds[]|select(.tag==$t)|ib_pw_kind' "$CFG" 2>/dev/null)
+  if [ "$kind" = uuid ]; then
+    pw=$(cat /proc/sys/kernel/random/uuid)
   else
-    pw=$(openssl rand -hex 16)
+    method=$(jq -r --arg t "$tag" "$JQ_IB"'.inbounds[]|select(.tag==$t)|ib_method' "$CFG")
+    if [ -n "$method" ] && [ "$method" != null ]; then
+      case $method in *aes-128*) n=16 ;; *) n=32 ;; esac
+      pw=$(openssl rand -base64 "$n")
+    else
+      pw=$(openssl rand -hex 16)
+    fi
   fi
   jq_commit --arg t "$tag" --arg p "$pw" "$JQ_IB"'.inbounds |= map(if .tag==$t then ib_set_pw($p) else . end)' || return 1
   ok "认证信息已重置"
@@ -1609,6 +1614,7 @@ JQ_IB='
   def ib_set_uuid($v): .users[0].uuid = $v;
   def ib_set_pw($v): (if .type=="shadowsocks" then .password=$v elif .type=="snell" then .psk=$v else .users[0].password=$v end);
   def ib_method: .method;
+  def ib_pw_kind: "";
   def ib_hop_kind: (.type=="hysteria2");
 '
 JQ_CN_ON='(.route.rules // []) | any((.rule_set // "") == "geoip-cn" and .action == "reject")'

@@ -29,4 +29,5 @@ sing-box / xray-core / mihomo 通用功能：入站管理、监听模式、出�
 - 配置只保留必要字段，按固定字段顺序输出，仅适配最新版本内核。
 - 出口优先（网络与防护 → 出口优先）：默认 / 优先 IPv4 / 优先 IPv6 / 仅 IPv4 / 仅 IPv6，仅作用于域名解析。
 - 禁止大陆直连 / BT 同时约束 IPv4 与 IPv6 来源（mihomo 仅支持禁止大陆直连）。
-- mihomo.sh 以 `config.json` 为配置源，每次提交生成 `config.yaml` 供内核读取。
+- mihomo.sh 以 `config.json` 为配置源，每次提交生成 `config.yaml` 供内核读取；未启用内置 DNS 段，域名走系统解析。
+- mihomo.sh 的入站为 mihomo `listeners`；Sudoku / TrustTunnel / Trojan+REALITY 的分享输出为 mihomo 客户端 YAML 片段。
