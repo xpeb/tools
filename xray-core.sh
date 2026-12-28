@@ -1545,7 +1545,7 @@ CFG_TIDY='
   def inb_order: ["listen","port","protocol","settings","streamSettings","tag","sniffing"];
   def stream_order: ["method","xhttpSettings","hysteriaSettings","security","realitySettings","tlsSettings","sockopt"];
   def tls_order: ["alpn","minVersion","certificates"];
-  def sock_order: ["V6Only"];
+  def sock_order: ["domainStrategy","V6Only"];
   def out_order: ["protocol","settings","tag","streamSettings"];
   def rule_rank: if ((.protocol // []) | index("bittorrent")) then 0
     elif ((.sourceIP // []) | index("geoip:cn")) then 1 else 2 end;
@@ -1562,7 +1562,7 @@ CFG_TIDY='
           | (if (.protocol == "shadowsocks") and .settings then .settings |= pick(["network","method","password"]) else . end)
           | pick(inb_order)) else . end)
     | (if .outbounds then .outbounds |= map((if .streamSettings then stream_tidy else . end) | pick(out_order)) else . end)
-    | pick(["routing","inbounds","outbounds"]);
+    | pick(["log","routing","inbounds","outbounds"]);
 '
 
 
@@ -1607,7 +1607,8 @@ cfg_init() {
   mkdir -p "$DIR" "$CERTS"
   rm -f "$DIR/new.json" "$META.tmp" "$RELAY_NFT.tmp" 2>/dev/null
   [ -f "$CFG" ] || jq -n '
-    {inbounds:[],
+    {log:{logLevel:"warning",access:"none"},
+     inbounds:[],
      outbounds:[{protocol:"freedom"}]}' >"$CFG"
   [ -f "$META" ] || echo '{}' >"$META"
   fix_perms
@@ -1926,9 +1927,9 @@ listen_v6_note() { :; }
 
 prep_listen() { return 0; }
 
-# 出口优先：direct 出站（freedom，排除 block）的 domainStrategy
+# 出口优先：direct 出站（freedom，排除 block）的 sockopt.domainStrategy
 egress_get() {
-  case $(jq -r '.outbounds[]? | select(.protocol=="freedom" and (.tag // "") != "block") | .settings.domainStrategy // empty' "$CFG" 2>/dev/null | head -n 1) in
+  case $(jq -r '.outbounds[]? | select(.protocol=="freedom" and (.tag // "") != "block") | .streamSettings.sockopt.domainStrategy // empty' "$CFG" 2>/dev/null | head -n 1) in
     useipv4v6) echo prefer4 ;;
     useipv6v4) echo prefer6 ;;
     forceipv4) echo only4 ;;
@@ -1949,16 +1950,13 @@ egress_apply() {
   esac
   if [ -z "$s" ]; then
     jq_commit '
-      .outbounds |= map(if .protocol=="freedom" and ((.tag // "") != "block") and .settings then
-        (.settings |= del(.domainStrategy))
-        | (if (.settings | length) == 0 then del(.settings) else . end)
-        else . end)' || return 1
+      .outbounds |= map(if .protocol=="freedom" and ((.tag // "") != "block") then
+        del(.streamSettings.sockopt.domainStrategy) else . end)' || return 1
     return 0
   fi
   jq_commit --arg s "$s" '
     .outbounds |= map(if .protocol=="freedom" and ((.tag // "") != "block") then
-      (if .settings then .settings.domainStrategy = $s else .settings = {domainStrategy:$s} end)
-      else . end)' || return 1
+      .streamSettings.sockopt.domainStrategy = $s else . end)' || return 1
 }
 
 edit_summary() {  # $1=tag：打印当前摘要（screen 之后调用）

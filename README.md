@@ -7,7 +7,6 @@ Debian / Ubuntu（systemd）与 Alpine（OpenRC）的 VPS 服务端管理脚本�
 ```bash
 bash <(curl -fsSL https://raw.githubusercontent.com/xpeb/tools/main/sing-box.sh)     # sing-box
 bash <(curl -fsSL https://raw.githubusercontent.com/xpeb/tools/main/xray-core.sh)   # Xray-core
-bash <(curl -fsSL https://raw.githubusercontent.com/xpeb/tools/main/mieru.sh)       # Mieru (mita)
 bash <(curl -fsSL https://raw.githubusercontent.com/xpeb/tools/main/cliproxyapi.sh) # CLIProxyAPI
 bash <(curl -fsSL https://raw.githubusercontent.com/xpeb/tools/main/vps.sh)         # VPS 综合管理
 ```
@@ -18,7 +17,6 @@ bash <(curl -fsSL https://raw.githubusercontent.com/xpeb/tools/main/vps.sh)     
 | --- | --- |
 | `sing-box.sh` | VLESS（TCP / WS / gRPC，REALITY / TLS）、Shadowsocks、Hysteria2、AnyTLS、Snell（v6） |
 | `xray-core.sh` | VLESS（RAW / XHTTP，REALITY / TLS / Encryption）、Shadowsocks、Hysteria2 |
-| `mieru.sh` | Mieru (mita)：用户、端口 / 端口范围、系统设置、分享链接 |
 | `cliproxyapi.sh` | CLIProxyAPI 运维面板（本地 8317）、反代与 API Key |
 | `vps.sh` | VPS 综合管理：SSH、Fail2Ban、BBR、zRAM、Docker、系统清理、时区 |
 
@@ -26,7 +24,6 @@ sing-box / xray-core 通用功能：入站管理、监听模式、出口优先�
 
 ## 备注
 
-- 配置只保留必要字段，按固定字段顺序输出，仅适配新版内核。
+- 配置只保留必要字段，按固定字段顺序输出，仅适配最新版本内核。
 - 出口优先（网络设置 → 出口优先）：默认 / 优先 IPv4 / 优先 IPv6 / 仅 IPv4 / 仅 IPv6，仅作用于域名解析。
 - 禁止大陆直连 / BT 同时约束 IPv4 与 IPv6 来源。
-- mieru.sh 配置 `/usr/local/etc/mita/server_config.json`（含明文密码）；`mierus://` 链接可用 `mieru import config` 导入。
