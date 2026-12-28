@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ══════════════════════════════════════════════════════════════════
 # xray-core.sh — xray-core 一键脚本（单文件，无外部依赖）
-#   上半部分：通用（UI · 校验 · 服务 · 证书 · nft 转发 · 防护 · 送中 · 菜单）
+#   上半部分：通用（UI · 校验 · 服务 · 证书 · 监听/出口 · nft 转发 · 防护 · 送中 · 菜单）
 #   下半部分：xray-core 适配（路径 · jq 访问器 JQ_IB · 安装 · 配置差异 · 钩子）
 # ══════════════════════════════════════════════════════════════════
 
@@ -30,6 +30,7 @@ else
   R=; G=; Y=; C=; D=; B=; N=
 fi
 
+# ── UI 工具 ──
 cls()  { printf '\033[H\033[2J'; }
 
 mkhr() { printf -v HRS '%*s' "$1" ''; HRS=${HRS// /─}; }
@@ -130,6 +131,7 @@ screen() {
   if [ -n "$notice" ]; then printf '%s' "$notice"; hr; fi
 }
 
+# ── 环境检测与依赖 ──
 detect() {
   [ "$(id -u)" = 0 ] || { err "请以 root 身份运行"; exit 1; }
   # shellcheck disable=SC1091
@@ -189,8 +191,18 @@ get_ip() {
   return 0
 }
 
+fetch_file() {
+  local f=$1 t=$1.tmp u
+  shift
+  for u; do
+    if curl -fsSL -m300 "$u" -o "$t" 2>/dev/null && [ -s "$t" ] && mv -f "$t" "$f"; then return 0; fi
+  done
+  rm -f "$t"; return 1
+}
+
 refresh_ver() { XVER=$(core_version 2>/dev/null); }
 
+# ── 用户与权限 ──
 ensure_user() {
   local made_user=0 made_group=0 parent=${DIR%/*}
   [ -d "$parent" ] || install -d -m 755 "$parent"
@@ -239,6 +251,7 @@ set_cap() {
     || warn "setcap 失败，无法监听 <1024 端口"
 }
 
+# ── 服务管理（systemd / OpenRC） ──
 svc_write() {
   if [ "$INIT" = systemd ]; then
     cat >/etc/systemd/system/$SVC.service <<EOF
@@ -339,10 +352,10 @@ reload() {
   n=$(n_inb)
   [[ $n =~ ^[0-9]+$ ]] || { err "读取配置失败"; return 1; }
   if [ "$n" -eq 0 ]; then
-    if [ "$mode" = start ]; then err "尚未新增入站，无法启动"; return 1; fi
+    if [ "$mode" = start ]; then err "暂无入站，无法启动"; return 1; fi
     svc stop
     svc_disable
-    inf "尚未新增入站"
+    inf "暂无入站"
     return 0
   fi
   if [ "$mode" = keep ]; then
@@ -365,6 +378,7 @@ latest_tag() {
   echo "$t"
 }
 
+# ── 配置提交与 META ──
 n_inb() { jq '.inbounds|length' "$CFG" 2>/dev/null; }
 
 cfg_commit() {
@@ -405,6 +419,7 @@ meta_move() {
   meta_edit --arg o "$1" --arg n "$2" 'if has($o) then .[$n]=.[$o] | del(.[$o]) else . end'
 }
 
+# ── 端口与端口跳跃 ──
 port_used() {
   local h st='' k=udp; h=$(printf ':%04X' "$1")
   [ "$2" = tcp ] && { st=0A; k=tcp; }
@@ -501,6 +516,7 @@ hop_conflict() {
   return 1
 }
 
+# ── 域名与证书 ──
 gen_reality() {
   local o
   o=$(core_gen_keypair 2>&1) || return 1
@@ -630,6 +646,7 @@ is_self() {
   [ -n "$i" ] && [ "$i" = "$s" ]
 }
 
+# ── 监听模式与出口优先 ──
 cur_listen() {
   local m
   m=$(jq -r "$LMODE_DEF"'.inbounds[0] | if . == null then empty else lmode end' "$CFG" 2>/dev/null)
@@ -667,7 +684,8 @@ set_listen() {
   return 0
 }
 
-# 修改入站：框架（下方适配层提供 edit_options / edit_summary / edit_<字段>）
+# ── 入站编辑 ──
+# 修改入站：适配层提供 edit_options / edit_summary / edit_<字段>
 edit_menu() {  # $1=tag
   local tag=$1 f edited=0
   PICKED=$tag
@@ -685,12 +703,12 @@ edit_menu() {  # $1=tag
   return 0
 }
 
-# 通用处理器：改端口（同步标签、跳跃规则）
+# 入站字段：改端口（同步标签与跳跃规则）
 edit_port() {
   local tag=$1 port portk newport newtag
   IFS='|' read -r port portk < <(jq -r --arg t "$tag" "$JQ_IB"'.inbounds[]|select(.tag==$t)|"\(ib_port)|\(ib_port_kind)"' "$CFG")
   ask_new_port newport "$portk" "$port" || return 1
-  [ "$newport" = "$port" ] && { inf "端口未变化"; return 1; }
+  [ "$newport" = "$port" ] && { inf "未更改"; return 1; }
   newtag=$tag
   case $tag in *-"$port") newtag="${tag%-"$port"}-$newport" ;; esac
   if [ "$newtag" != "$tag" ] && jq -e --arg t "$newtag" '.inbounds|any(.tag==$t)' "$CFG" >/dev/null 2>&1; then
@@ -706,7 +724,7 @@ edit_port() {
   ok "端口已更新"
 }
 
-# 通用处理器：更换证书
+# 入站字段：更换证书
 edit_cert() {
   local tag=$1
   pick_cert || return 1
@@ -715,7 +733,7 @@ edit_cert() {
   ok "证书已更换"
 }
 
-# 通用处理器：重置 UUID
+# 入站字段：重置 UUID
 edit_uuid() {
   local tag=$1 id
   id=$(cat /proc/sys/kernel/random/uuid)
@@ -723,7 +741,7 @@ edit_uuid() {
   ok "UUID 已重置"
 }
 
-# 通用处理器：重置密码 / PSK（Shadowsocks 按加密方式生成对应长度）
+# 入站字段：重置密码 / PSK（Shadowsocks 按加密方式决定长度）
 edit_pw() {
   local tag=$1 method n pw
   method=$(jq -r --arg t "$tag" "$JQ_IB"'.inbounds[]|select(.tag==$t)|ib_method' "$CFG")
@@ -737,7 +755,7 @@ edit_pw() {
   ok "认证信息已重置"
 }
 
-# 通用处理器：端口跳跃（Hysteria2）
+# 入站字段：端口跳跃（Hysteria2）
 edit_hop() {
   local tag=$1 cur h prev port
   cur=$(jq -r --arg t "$tag" '.[$t].hop // ""' "$META" 2>/dev/null)
@@ -764,6 +782,7 @@ edit_hop() {
   done
 }
 
+# ── 网络与防护菜单 ──
 menu_net() {
   local c t lm=(dual v4 v6) eg=(default prefer4 prefer6 only4 only6)
   while :; do
@@ -792,6 +811,7 @@ menu_net() {
   done
 }
 
+# ── 入站管理菜单 ──
 commit_inbound() {
   local new mode
   mode=$(cur_listen); prep_listen "$mode" || return 1
@@ -868,6 +888,7 @@ menu_inbound() {  # $1=tag：单入站操作
   done
 }
 
+# ── 证书管理菜单 ──
 cert_in_use() {  # $1=证书路径：被任何入站引用则返回 0
   [ -n "$(jq -r --arg c "$1" "$CERT_REFS_JQ"'|index($c)//empty' "$CFG" 2>/dev/null)" ]
 }
@@ -913,6 +934,7 @@ menu_cert() {
   done
 }
 
+# ── 服务管理菜单 ──
 menu_svc() {
   local c
   while :; do
@@ -958,6 +980,7 @@ menu_update() {
   fi
 }
 
+# ── 卸载 ──
 acme_cron() { crontab -l 2>/dev/null | grep -qF "$ACME_HOME"; }
 
 acme_cron_clean() {
@@ -1048,6 +1071,7 @@ menu_uninstall() {
   done
 }
 
+# ── nftables 管理 ──
 nft_present() { hash -r 2>/dev/null; command -v nft >/dev/null 2>&1; }
 
 nft_install() {
@@ -1088,21 +1112,14 @@ nft_state() {
   else echo "已安装 · 无规则"; fi
 }
 
-fetch_file() {
-  local f=$1 t=$1.tmp u
-  shift
-  for u; do
-    if curl -fsSL -m300 "$u" -o "$t" 2>/dev/null && [ -s "$t" ] && mv -f "$t" "$f"; then return 0; fi
-  done
-  rm -f "$t"; return 1
-}
-
+# ── 防护开关（大陆直连 / BT） ──
 cn_enabled() { jq -e "$JQ_CN_ON" "$CFG" >/dev/null 2>&1; }
 
 bt_enabled() { jq -e "$JQ_BT_ON" "$CFG" >/dev/null 2>&1; }
 
 switch_label() { if "$1"; then printf '%s已开启%s' "$G" "$N"; else echo "已关闭"; fi; }
 
+# ── nftables 转发 ──
 # 内核 IP 转发：ipfwd <4|6> [on|off]，不传动作时输出当前值
 ipfwd() {
   local f key
@@ -1122,6 +1139,8 @@ ipfwd() {
 relay_lines() { [ -f "$RELAY_CONF" ] && awk 'NF==4' "$RELAY_CONF"; }
 
 relay_count() { relay_lines | wc -l | tr -d ' '; }
+
+proto_label() { case $1 in both) echo TCP+UDP ;; tcp) echo TCP ;; udp) echo UDP ;; *) echo "$1" ;; esac; }
 
 fwd_label() { [ "$(ipfwd "$1")" = 1 ] && printf '%s已开启%s' "$G" "$N" || echo 未开启; }
 
@@ -1344,7 +1363,7 @@ relay_add() {
   tgt=$dip
   [[ $dip == *:* ]] && tgt="[$dip]"
   new=$(cat "$RELAY_CONF" 2>/dev/null || true; printf '%s %s %s %s\n' "$kind" "$lp" "$dip" "$dp")
-  relay_set_content "$new" && ok "已添加：$lp/$kind → $tgt:$dp"
+  relay_set_content "$new" && ok "已添加：$(proto_label "$kind") $lp → $tgt:$dp"
 }
 
 relay_del() {
@@ -1392,7 +1411,7 @@ menu_relay() {
     while IFS= read -r l; do
       i=$((i+1))
       read -r p lp dip dp <<<"$l"
-      if [[ $dip == *:* ]]; then row "$i" "$lp/$p → [$dip]:$dp"; else row "$i" "$lp/$p → $dip:$dp"; fi
+      if [[ $dip == *:* ]]; then row "$i" "$(proto_label "$p") $lp → [$dip]:$dp"; else row "$i" "$(proto_label "$p") $lp → $dip:$dp"; fi
     done < <(relay_lines)
     [ $i -gt 0 ] || dim "暂无规则"
     item 1 "添加规则"
@@ -1414,6 +1433,7 @@ menu_relay() {
 }
 
 
+# ── 送中检测 ──
 curl_err_text() {
   case $1 in
     5) echo 代理错误 ;; 6) echo DNS 解析失败 ;; 7) echo 无法连接 ;; 28) echo 连接超时 ;;
@@ -1477,6 +1497,7 @@ menu_check() {
   fi
 }
 
+# ── 主菜单与入口 ──
 pause() {
   [ -n "$BUF" ] || return 0
   local _
@@ -1588,7 +1609,7 @@ JQ_IB='
 JQ_CN_ON='(.routing.rules // []) | any((.sourceIP // []) | index("geoip:cn"))'
 JQ_BT_ON='(.routing.rules // []) | any((.protocol // []) | index("bittorrent"))'
 CERT_REFS_JQ='[.inbounds[].streamSettings.tlsSettings.certificates[]?.certificateFile]'
-# ── 配置字段顺序：cfg_commit 时统一整理（顶层 / 入站 / streamSettings / 出站）──
+# ── 配置字段顺序：cfg_commit 时统一整理（顶层 / 路由规则 / 入站 / streamSettings / 出站）──
 CFG_TIDY='
   def pick($ks): . as $o
     | (reduce $ks[] as $k ({}; if ($o|has($k)) then . + {($k): $o[$k]} else . end))
@@ -1628,6 +1649,7 @@ BLOCK_DEF='def block_ensure: .outbounds |= (if any(.[]; .tag=="block") then . el
 CN_UA_CHROME='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36'
 CN_UA_IPHONE='Mozilla/5.0 (iPhone; CPU iPhone OS 27_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.0 Mobile/15E148 Safari/604.1'
 
+# ── 内核安装与初始化 ──
 xray_fetch() {
   local url=https://github.com/XTLS/Xray-core/releases/download/$1/Xray-linux-$ARCH.zip want got
   curl -fsSL -m300 -o "$2/x.zip" "$url" || { err "下载失败"; return 1; }
@@ -1691,6 +1713,7 @@ listen_jq() {
   echo ".listen=\"$l\" | $v | $LISTEN_TIDY"
 }
 
+# ── 入站创建 ──
 add_vless() {
   local t net sec port id flow="" dec=none d path="" ib m tag sid="" tlsmin=1.2
   choose t "传输方式" "RAW" "XHTTP" || return
@@ -1763,7 +1786,7 @@ add_vless() {
 
 add_ss() {
   local t method n port pw tag ib
-  warn "Xray 已标记 Shadowsocks 入站为 deprecated，官方建议迁往 VLESS Encryption"
+  warn "Shadowsocks 入站已被 Xray 标记为弃用，建议改用 VLESS Encryption"
   choose t "加密方式" "2022-blake3-aes-128-gcm" "2022-blake3-aes-256-gcm" "2022-blake3-chacha20-poly1305" || return
   case $t in
     1) method=2022-blake3-aes-128-gcm; n=16 ;;
@@ -1794,6 +1817,7 @@ add_hy2() {
   commit_inbound "$tag" "$ib" '{}'
 }
 
+# ── 分享链接 ──
 link_of() {
   local tag=$1 host=$2 sfx=${3:-} proto port cred flow sec net path sni sid pbk enc ssm ssp q pin name hop
   {
@@ -1878,6 +1902,7 @@ show_link() {
   inf "请确保防火墙已放行对应端口"
 }
 
+# ── 大陆直连 / BT 拦截 ──
 cn6_fetch() {
   local raw=$DIR/.cn6.raw tmp=$CN6_FILE.tmp
   if [ -s "$CN6_FILE" ] && [ -z "$(find "$CN6_FILE" -mtime +7 2>/dev/null)" ]; then return 0; fi
@@ -1978,7 +2003,8 @@ listen_v6_note() { :; }
 
 prep_listen() { return 0; }
 
-# 出口优先：direct 出站（freedom，排除 block）的 sockopt.domainStrategy
+# ── 出口优先 ──
+# direct 出站（freedom，排除 block）的 sockopt.domainStrategy
 JQ_OB='def ob_direct: .protocol=="freedom" and ((.tag // "") != "block");'
 egress_get() {
   case $(jq -r "$JQ_OB"'.outbounds[]? | select(ob_direct) | .streamSettings.sockopt.domainStrategy // empty' "$CFG" 2>/dev/null | head -n 1) in
@@ -2009,6 +2035,7 @@ egress_apply() {
     .outbounds |= map(if ob_direct then .streamSettings.sockopt.domainStrategy = $s else . end)' || return 1
 }
 
+# ── 修改入站字段 ──
 edit_summary() {  # $1=tag：打印当前摘要（screen 之后调用）
   local tag=$1 ty desc port portk hop
   IFS='|' read -r ty desc port portk < <(jq -r --arg t "$tag" "$JQ_IB"'.inbounds[]|select(.tag==$t)|"\(ib_kind)|\(ib_desc)|\(ib_port)|\(ib_port_disp)"' "$CFG")
@@ -2048,7 +2075,7 @@ edit_options() {  # $1=tag：填充 EDIT_OPTS / EDIT_ACTS
 edit_path() {
   local tag=$1 cur path
   cur=$(jq -r --arg t "$tag" "$JQ_IB"'.inbounds[]|select(.tag==$t)|.streamSettings.xhttpSettings.path // ""' "$CFG")
-  ask path "XHTTP 路径${D}（当前 $cur，0=返回）${N}" "$cur"
+  ask path "XHTTP 路径${D}（当前 ${cur:-无}，0=返回）${N}" "$cur"
   [ "$path" = 0 ] && return 1
   [[ $path == /* ]] || path=/$path
   [[ $path =~ ^/[A-Za-z0-9._~/-]*$ ]] || { err "路径含非法字符"; return 1; }
@@ -2059,7 +2086,7 @@ edit_path() {
 edit_sni() {
   local tag=$1 cur d
   cur=$(jq -r --arg t "$tag" "$JQ_IB"'.inbounds[]|select(.tag==$t)|.streamSettings.realitySettings.serverNames[0] // ""' "$CFG")
-  ask d "伪装域名${D}（当前 $cur，0=返回）${N}" "$cur"
+  ask d "伪装域名${D}（当前 ${cur:-无}，0=返回）${N}" "$cur"
   [ "$d" = 0 ] && return 1
   d=${d#*://}; d=${d%%/*}; d=${d%%:*}
   valid_name "$d" || { err "域名无效"; return 1; }
