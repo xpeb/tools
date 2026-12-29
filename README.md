@@ -25,7 +25,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/xpeb/tools/main/vps.sh)     
 | :--- | :--- |
 | **sing-box.sh** | VLESS（TCP / WS / gRPC，REALITY / TLS）· VMess（TCP / WS / gRPC，TLS / 无加密）· Trojan（TCP / WS / gRPC）· Shadowsocks · Hysteria2 · TUIC v5 · AnyTLS · Naive（HTTPS / QUIC）· Snell（v6） |
 | **xray-core.sh** | VLESS（RAW / XHTTP，REALITY / TLS / Encryption）· VMess（RAW / WS / gRPC，TLS / 无加密）· Trojan（RAW / WS / gRPC）· Shadowsocks · Hysteria2 |
-| **mihomo.sh** | Shadowsocks · VMess（TCP / WS / gRPC，TLS / 无加密）· VLESS（TCP / WS / gRPC / XHTTP，REALITY / TLS）· Trojan（TCP / WS / gRPC，TLS / REALITY）· AnyTLS · Snell（v6）· Mieru · Sudoku · TrustTunnel · TUIC v5 · Hysteria2 |
+| **mihomo.sh** | Shadowsocks · VMess（TCP / WS / gRPC，TLS / REALITY / 无加密）· VLESS（TCP / WS / gRPC / XHTTP，REALITY / TLS / Encryption）· Trojan（TCP / WS / gRPC，TLS / REALITY）· AnyTLS · Snell（v6）· Mieru · Sudoku · TrustTunnel · TUIC v5 · Hysteria2 |
 
 **通用功能**：入站管理 · 监听模式 · 出口优先 · 证书（自签 / 导入 / acme.sh）· 服务管理 · 送中检测 · 禁止大陆直连 / BT · 端口跳跃（Hysteria2）· nftables 转发 · 内核更新与回滚 · 卸载内核
 

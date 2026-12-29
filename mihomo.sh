@@ -1612,8 +1612,8 @@ JQ_IB='
   def ib_sec: (if (.["reality-config"]["private-key"] // "") != "" then "reality"
     elif (.certificate // "") != "" then "tls" else "none" end);
   def ib_desc: (if .type=="shadowsocks" then "Shadowsocks"
-    elif .type=="vmess" then "VMess·" + (ib_net|ascii_upcase) + "·" + (if (.certificate // "") != "" then "TLS" else "NONE" end)
-    elif .type=="vless" then "VLESS·" + (ib_net|ascii_upcase) + "·" + (if (.["reality-config"]["private-key"] // "") != "" then "REALITY" elif (.certificate // "") != "" then "TLS" else "NONE" end)
+    elif .type=="vmess" then "VMess·" + (ib_net|ascii_upcase) + "·" + (if (.["reality-config"]["private-key"] // "") != "" then "REALITY" elif (.certificate // "") != "" then "TLS" else "NONE" end)
+    elif .type=="vless" then "VLESS·" + (ib_net|ascii_upcase) + "·" + (if (.["reality-config"]["private-key"] // "") != "" then "REALITY" elif (.certificate // "") != "" then "TLS" else "NONE" end) + (if ((.decryption // "none") != "none") then "·ENC" else "" end)
     elif .type=="trojan" then "Trojan·" + (ib_net|ascii_upcase) + "·" + (if (.["reality-config"]["private-key"] // "") != "" then "REALITY" else "TLS" end)
     elif .type=="anytls" then "AnyTLS"
     elif .type=="snell" then "Snell v6" + (if ((.mode // "default") != "default") then "·" + (.mode|ascii_upcase) else "" end)
@@ -1646,7 +1646,7 @@ CFG_TIDY='
   def pick($ks): . as $o
     | (reduce $ks[] as $k ({}; if ($o|has($k)) then . + {($k): $o[$k]} else . end))
     + ($o | with_entries(.key as $k | select(($ks | index($k)) == null)));
-  def ib_order: ["name","type","port","listen","cipher","password","psk","version","mode","key","aead-method","transport","users","obfs","obfs-password","up","down","certificate","private-key","ws-path","grpc-service-name","xhttp-config","reality-config","network"];
+  def ib_order: ["name","type","port","listen","cipher","password","psk","version","mode","key","aead-method","transport","users","decryption","obfs","obfs-password","up","down","certificate","private-key","ws-path","grpc-service-name","xhttp-config","reality-config","network"];
   def rule_rank: if (.|startswith("SRC-GEOIP")) then 0 elif (.|startswith("MATCH")) then 2 else 1 end;
   def cfg_tidy:
     (if .rules then .rules |= (to_entries | sort_by([(.value|rule_rank), .key]) | map(.value)) else . end)
@@ -1765,6 +1765,19 @@ core_version() { "$BIN" -v 2>/dev/null | head -1 | awk '{print $3}' | sed 's/^v/
 
 core_gen_keypair() { "$BIN" generate reality-keypair; }
 
+core_gen_x25519() { "$BIN" generate vless-x25519; }
+
+core_gen_mlkem() { "$BIN" generate vless-mlkem768; }
+
+gen_vless_enc() {  # $1=1 X25519 / 2 ML-KEM-768；设置 DEC / ENC
+  local o
+  if [ "$1" = 2 ]; then o=$(core_gen_mlkem 2>&1) || return 1
+  else o=$(core_gen_x25519 2>&1) || return 1; fi
+  DEC=$(printf '%s\n' "$o" | sed -n 's/^\[Server\] decryption: "\(.*\)"$/\1/p' | head -n 1)
+  ENC=$(printf '%s\n' "$o" | sed -n 's/^\[Client\] encryption: "\(.*\)"$/\1/p' | head -n 1)
+  [ -n "$DEC" ] && [ -n "$ENC" ]
+}
+
 inb_after_add() { printf '%s\n' "$1"; }
 
 listen_v6_note() { inf "已绑定 $L6（变更需重设）"; }
@@ -1838,14 +1851,32 @@ add_ss() {
 }
 
 add_vmess() {
-  local t net sec port id path="" gsvc="" tag ib
+  local t net sec port id path="" gsvc="" d sid="" tag ib m='{}'
   choose t "传输方式" "TCP" "WebSocket" "gRPC" || return
   case $t in 1) net=tcp ;; 2) net=ws ;; 3) net=grpc ;; esac
-  choose t "安全类型" "TLS" "无加密" || return
-  case $t in 1) sec=tls ;; 2) sec=none ;; esac
-  [ "$sec" = tls ] && { pick_cert || return; }
-  [ "$sec" = none ] && warn "明文传输，建议仅内网使用"
-  ask_port port tcp 443 || return
+  choose t "安全类型" "TLS" "REALITY" "无加密" || return
+  case $t in 1) sec=tls ;; 2) sec=reality ;; 3) sec=none ;; esac
+  if [ "$sec" = none ] && [ "$net" != tcp ]; then err "WebSocket / gRPC 需要 TLS"; return; fi
+  case $sec in
+    tls)
+      pick_cert || return
+      ask_port port tcp 443 || return
+      ;;
+    reality)
+      ask_port port tcp 443 || return
+      [ "$port" != 443 ] && warn "建议使用 443 端口"
+      ask d "伪装域名${D}（TLS 1.3，0=返回）${N}" "addons.mozilla.org"
+      [ "$d" = 0 ] && return
+      d=${d#*://}; d=${d%%/*}; d=${d%%:*}
+      valid_name "$d" || { err "域名无效"; return; }
+      gen_reality || { err "REALITY 密钥失败"; return; }
+      sid=$(openssl rand -hex 8)
+      ;;
+    none)
+      warn "明文传输，建议仅内网使用"
+      ask_port port tcp 443 || return
+      ;;
+  esac
   case $net in
     ws) ask_ws_path path || return ;;
     grpc) ask_grpc_name gsvc || return ;;
@@ -1856,8 +1887,15 @@ add_vmess() {
     '{name:$tag,type:"vmess",port:($port|tostring),users:[{uuid:$id}]}')
   [ "$net" = ws ] && ib=$(jq -c --arg p "$path" '.["ws-path"]=$p' <<<"$ib")
   [ "$net" = grpc ] && ib=$(jq -c --arg s "$gsvc" '.["grpc-service-name"]=$s' <<<"$ib")
-  [ "$sec" = tls ] && ib=$(jq -c --argjson t "$(cert_json)" '. + $t' <<<"$ib")
-  commit_inbound "$tag" "$ib" '{}'
+  case $sec in
+    tls)
+      ib=$(jq -c --argjson t "$(cert_json)" '. + $t' <<<"$ib") ;;
+    reality)
+      ib=$(jq -c --arg d "$d:443" --arg s "$d" --arg k "$RPRIV" --arg i "$sid" '
+        .["reality-config"]={dest:$d,"private-key":$k,"short-id":[$i],"server-names":[$s]}' <<<"$ib")
+      m=$(jq -nc --arg p "$RPUB" '{pbk:$p}') ;;
+  esac
+  commit_inbound "$tag" "$ib" "$m"
 }
 
 add_vless() {
@@ -1867,8 +1905,8 @@ add_vless() {
   if [ "$net" = ws ]; then
     sec=tls
   else
-    choose t "安全类型" "REALITY" "TLS" || return
-    case $t in 1) sec=reality ;; 2) sec=tls ;; esac
+    choose t "安全类型" "REALITY" "TLS" "Encryption" "TLS + Encryption" || return
+    case $t in 1) sec=reality ;; 2) sec=tls ;; 3) sec=enc ;; 4) sec=tlsenc ;; esac
   fi
   case $sec in
     reality)
@@ -1885,13 +1923,19 @@ add_vless() {
       pick_cert || return
       ask_port port tcp 443 || return
       ;;
+    enc|tlsenc)
+      [ "$sec" = tlsenc ] && { pick_cert || return; }
+      choose t "认证方式" "X25519" "ML-KEM-768" || return
+      gen_vless_enc "$t" || { err "生成加密密钥失败"; return; }
+      ask_port port tcp 443 || return
+      ;;
   esac
   case $net in
     ws) ask_ws_path path || return ;;
     xhttp) ask_ws_path path "XHTTP 路径" || return ;;
     grpc) ask_grpc_name gsvc || return ;;
   esac
-  [ "$net" = tcp ] && flow=xtls-rprx-vision
+  { [ "$net" = tcp ] || [ "$sec" = enc ] || [ "$sec" = tlsenc ]; } && flow=xtls-rprx-vision
   id=$(cat /proc/sys/kernel/random/uuid)
   tag="vless-$net-$sec-$port"
   ib=$(jq -nc --arg tag "$tag" --argjson port "$port" --arg id "$id" --arg flow "$flow" '
@@ -1907,6 +1951,12 @@ add_vless() {
       m=$(jq -nc --arg p "$RPUB" '{pbk:$p}') ;;
     tls)
       ib=$(jq -c --argjson t "$(cert_json)" '. + $t' <<<"$ib") ;;
+    enc)
+      ib=$(jq -c --arg d "$DEC" '.decryption=$d' <<<"$ib")
+      m=$(jq -nc --arg e "$ENC" '{enc:$e}') ;;
+    tlsenc)
+      ib=$(jq -c --arg d "$DEC" --argjson t "$(cert_json)" '.decryption=$d | . + $t' <<<"$ib")
+      m=$(jq -nc --arg e "$ENC" '{enc:$e}') ;;
   esac
   commit_inbound "$tag" "$ib" "$m"
 }
@@ -2068,11 +2118,11 @@ add_hy2() {
 # ── 分享链接 ──
 link_of() {
   local tag=$1 host=$2 sfx=${3:-}
-  local ty port cred flow net sec sni sid pbk obfs obfs_pw key cipher user tr mh mode wsp gsvc aead hop xpath q pin name uh vj
+  local ty port cred flow net sec sni sid pbk obfs obfs_pw key cipher user tr mh mode wsp gsvc aead hop xpath enc q pin name uh vj
   {
     read -r ty; read -r port; read -r cred; read -r flow; read -r net; read -r sec; read -r sni; read -r sid
     read -r pbk; read -r obfs; read -r obfs_pw; read -r key; read -r cipher; read -r user; read -r tr; read -r mh
-    read -r mode; read -r wsp; read -r gsvc; read -r aead; read -r hop; read -r xpath
+    read -r mode; read -r wsp; read -r gsvc; read -r aead; read -r hop; read -r xpath; read -r enc
   } < <(jq -rs --arg t "$tag" '
     (.[0].listeners[]|select(.name==$t)) as $i | (.[1][$t] // {}) as $x
     | [ $i.type, ($i.port|tostring),
@@ -2087,7 +2137,7 @@ link_of() {
         (if ($i.users|type)=="object" then (($i.users // {})|to_entries[0].key // "") elif ($i.users|type)=="array" then (($i.users // [])[0].username // "") else "" end),
         ($i.transport // ""),
         ((($i.certificate // "")|split("/")|last // "")|sub("\\.crt$";"")),
-        ($i.mode // ""), ($i["ws-path"] // ""), ($i["grpc-service-name"] // ""), ($i["aead-method"] // ""), ($x.hop // ""), ($i["xhttp-config"].path // "") ] | .[]' "$CFG" "$META")
+        ($i.mode // ""), ($i["ws-path"] // ""), ($i["grpc-service-name"] // ""), ($i["aead-method"] // ""), ($x.hop // ""), ($i["xhttp-config"].path // ""), ($x.enc // "none") ] | .[]' "$CFG" "$META")
   [ -n "$ty" ] || return 1
   name=$(urlenc "$tag$sfx")
   uh=$host; [[ $host == *:* ]] && uh="[$host]"
@@ -2095,24 +2145,30 @@ link_of() {
     shadowsocks)
       echo "ss://$(urlenc "$cipher"):$(urlenc "$cred")@$uh:$port#$name" ;;
     vmess)
-      vj=$(jq -nc --arg ps "$tag$sfx" --arg add "$host" --argjson port "$port" --arg id "$cred" \
-        --arg net "$net" --arg sec "$sec" --arg sni "$sni" --arg pth "$wsp" --arg svc "$gsvc" '
-        {v:"2", ps:$ps, add:$add, port:$port, id:$id, aid:"0", scy:"aes-128-gcm", net:$net,
-         type:(if $net=="grpc" then "gun" else "none" end),
-         host:(if $net=="ws" then $sni else "" end),
-         path:(if $net=="ws" then $pth elif $net=="grpc" then $svc else "" end),
-         tls:(if $sec=="tls" then "tls" else "" end),
-         sni:(if $sec=="tls" then $sni else "" end)}
-        + (if $net=="ws" then {alpn:"http/1.1"} elif $net=="grpc" then {alpn:"h2"} else {} end)')
-      if [ "$sec" = tls ] && [ -n "$mh" ] && is_self "$CERTS/$mh.crt"; then
-        vj=$(jq -c '. + {allowInsecure:"true"}' <<<"$vj")
-      fi
-      echo "vmess://$(printf '%s' "$vj" | base64 | tr -d '\n')" ;;
+      if [ "$sec" = reality ]; then
+        printf '  - name: %s\n    type: vmess\n    server: %s\n    port: %s\n    uuid: %s\n    alterId: 0\n    cipher: auto\n    tls: true\n    servername: %s\n    client-fingerprint: chrome\n    reality-opts:\n      public-key: %s\n      short-id: %s\n' \
+          "$tag$sfx" "$host" "$port" "$cred" "$sni" "$pbk" "$sid"
+      else
+        vj=$(jq -nc --arg ps "$tag$sfx" --arg add "$host" --argjson port "$port" --arg id "$cred" \
+          --arg net "$net" --arg sec "$sec" --arg sni "$sni" --arg pth "$wsp" --arg svc "$gsvc" '
+          {v:"2", ps:$ps, add:$add, port:$port, id:$id, aid:"0", scy:"aes-128-gcm", net:$net,
+           type:(if $net=="grpc" then "gun" else "none" end),
+           host:(if $net=="ws" then $sni else "" end),
+           path:(if $net=="ws" then $pth elif $net=="grpc" then $svc else "" end),
+           tls:(if $sec=="tls" then "tls" else "" end),
+           sni:(if $sec=="tls" then $sni else "" end)}
+          + (if $net=="ws" then {alpn:"http/1.1"} elif $net=="grpc" then {alpn:"h2"} else {} end)')
+        if [ "$sec" = tls ] && [ -n "$mh" ] && is_self "$CERTS/$mh.crt"; then
+          vj=$(jq -c '. + {allowInsecure:"true"}' <<<"$vj")
+        fi
+        echo "vmess://$(printf '%s' "$vj" | base64 | tr -d '\n')"
+      fi ;;
     vless)
-      q="encryption=none&security=$sec&sni=$(urlenc "$sni")&fp=chrome"
+      q="encryption=$(urlenc "$enc")&security=$sec"
+      [ "$sec" != none ] && q+="&sni=$(urlenc "$sni")&fp=chrome"
       if [ "$sec" = reality ]; then
         q+="&pbk=$(urlenc "$pbk")&sid=$(urlenc "$sid")&spx=%2F"
-      elif [ -n "$mh" ] && is_self "$CERTS/$mh.crt"; then
+      elif [ "$sec" = tls ] && [ -n "$mh" ] && is_self "$CERTS/$mh.crt"; then
         pin=$(cert_pin "$CERTS/$mh.crt"); [ -n "$pin" ] && q+="&pcs=$pin"
       fi
       [ -n "$flow" ] && q+="&flow=$(urlenc "$flow")"
@@ -2197,7 +2253,7 @@ show_link() {
   [ "$ty" = snell ] && inf "Surge 节点配置"
   case $ty in
     sudoku|trusttunnel) inf "mihomo 客户端配置" ;;
-    trojan) [ "$sec" = reality ] && inf "mihomo 客户端配置" ;;
+    trojan|vmess) [ "$sec" = reality ] && inf "mihomo 客户端配置" ;;
   esac
   for h in "${hs[@]}"; do
     sfx=
@@ -2281,8 +2337,8 @@ edit_summary() {  # $1=tag：打印当前摘要（screen 之后调用）
 }
 
 edit_options() {  # $1=tag：填充 EDIT_OPTS / EDIT_ACTS
-  local tag=$1 proto sec net
-  IFS='|' read -r proto sec net < <(jq -r --arg t "$tag" "$JQ_IB"'.listeners[]|select(.name==$t)|"\(ib_type)|\(ib_sec)|\(ib_net)"' "$CFG")
+  local tag=$1 proto sec net dec
+  IFS='|' read -r proto sec net dec < <(jq -r --arg t "$tag" "$JQ_IB"'.listeners[]|select(.name==$t)|"\(ib_type)|\(ib_sec)|\(ib_net)|\(.decryption // "none")"' "$CFG")
   [ -n "$proto" ] || return 1
   EDIT_OPTS=("修改端口"); EDIT_ACTS=(port)
   case $proto in
@@ -2292,11 +2348,13 @@ edit_options() {  # $1=tag：填充 EDIT_OPTS / EDIT_ACTS
       [ "$net" = grpc ] && { EDIT_OPTS+=("修改 gRPC 服务名"); EDIT_ACTS+=(gsvc); }
       [ "$sec" = reality ] && { EDIT_OPTS+=("修改伪装域名"); EDIT_ACTS+=(sni); }
       [ "$sec" = tls ] && { EDIT_OPTS+=("更换证书"); EDIT_ACTS+=(cert); }
+      [ "$dec" != none ] && { EDIT_OPTS+=("重置加密密钥"); EDIT_ACTS+=(enc); }
       EDIT_OPTS+=("重置 UUID"); EDIT_ACTS+=(uuid)
       ;;
     vmess)
       [ "$net" = ws ] && { EDIT_OPTS+=("修改 WebSocket 路径"); EDIT_ACTS+=(path); }
       [ "$net" = grpc ] && { EDIT_OPTS+=("修改 gRPC 服务名"); EDIT_ACTS+=(gsvc); }
+      [ "$sec" = reality ] && { EDIT_OPTS+=("修改伪装域名"); EDIT_ACTS+=(sni); }
       [ "$sec" = tls ] && { EDIT_OPTS+=("更换证书"); EDIT_ACTS+=(cert); }
       EDIT_OPTS+=("重置 UUID"); EDIT_ACTS+=(uuid)
       ;;
@@ -2355,6 +2413,15 @@ edit_sni() {
       | .["reality-config"]["server-names"] = [$d]
     else . end)' || return 1
   ok "伪装域名已更新"
+}
+
+edit_enc() {
+  local tag=$1 t
+  choose t "认证方式" "X25519" "ML-KEM-768" || return 1
+  gen_vless_enc "$t" || { err "生成加密密钥失败"; return 1; }
+  jq_commit --arg t "$tag" --arg d "$DEC" '.listeners |= map(if .name==$t then .decryption=$d else . end)' || return 1
+  meta_edit --arg t "$tag" --arg e "$ENC" '.[$t] = ((.[$t] // {}) + {enc:$e})' || return 1
+  ok "加密密钥已重置"
 }
 
 edit_mode() {
