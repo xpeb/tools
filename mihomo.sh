@@ -115,8 +115,8 @@ screen() {
   cls
   if [ -f "$CFG" ]; then
     { IFS= read -r cnt; IFS= read -r ports; } < <(jq -r "$JQ_IB"'
-      [(.listeners|length),
-       ([.listeners[] | ib_port] as $ps
+      [(cfg_list|length),
+       ([cfg_list[] | ib_port] as $ps
         | if ($ps|length) > 3 then ($ps[0:3] | map(tostring) | join(", ")) + " 等 " + (($ps|length)|tostring) + " 个"
           else $ps | map(tostring) | join(", ") end)] | .[]' "$CFG" 2>/dev/null)
     [[ $cnt =~ ^[0-9]+$ ]] || cnt=0
@@ -228,9 +228,8 @@ fix_perms() {
   local f
   id "$USR" >/dev/null 2>&1 || return 0
   [ -d "$DIR" ] || return 0
-  chown root:"$USR" "$DIR" "$CERTS" 2>/dev/null; chmod 770 "$DIR" 2>/dev/null; chmod 750 "$CERTS" 2>/dev/null
+  chown root:"$USR" "$DIR" "$CERTS" 2>/dev/null; chmod 750 "$DIR" "$CERTS" 2>/dev/null
   if [ -f "$CFG" ]; then chown root:"$USR" "$CFG"; chmod 640 "$CFG"; fi
-  if [ -f "$YAML" ]; then chown root:"$USR" "$YAML"; chmod 640 "$YAML"; fi
   if [ -f "$META" ]; then chown root:root "$META"; chmod 600 "$META"; fi
   # chown 会清除 capability，仅属主不符时执行
   if [ -f "$BIN" ]; then
@@ -244,6 +243,7 @@ fix_perms() {
   done
   [ -d "$ACME_HOME" ] && chmod 700 "$ACME_HOME"
   set_cap
+  fix_perms_extra
 }
 
 set_cap() {
@@ -324,7 +324,7 @@ init_do() {
         disable) rc-update del "$u" default >/dev/null 2>&1 ;;
         up)      rc-service "$u" status 2>/dev/null | grep -q started ;;
         logs)    dim "OpenRC 不记录日志" ;;
-        tail)    dim "OpenRC 不记录日志，可运行 $BIN run -c $CFG 查看输出" ;;
+        tail)    dim "OpenRC 不记录日志，可运行 $BIN $SVC_ARGS 查看输出" ;;
       esac ;;
   esac
 }
@@ -383,22 +383,20 @@ latest_tag() {
 }
 
 # ── 配置提交与 META ──
-n_inb() { jq '.listeners|length' "$CFG" 2>/dev/null; }
+n_inb() { jq "$JQ_IB"'cfg_list|length' "$CFG" 2>/dev/null; }
 
 cfg_commit() {
-  local jt=$DIR/new.json yt=$DIR/new.yaml out old oldy
-  printf '%s\n' "$1" | jq "$CFG_TIDY"' cfg_tidy' >"$jt" 2>/dev/null || { err "JSON 无效"; rm -f "$jt"; return 1; }
-  jq -r "$YAML_DEF"' yq("")' "$jt" >"$yt" 2>/dev/null || { err "YAML 生成失败"; rm -f "$jt" "$yt"; return 1; }
-  if ! out=$(core_check "$yt" 2>&1); then
-    err "配置校验失败"; printf '%s\n' "$out" | tail -n 8 | pipe_say; rm -f "$jt" "$yt"; return 1
+  local t=$DIR/new.json out old
+  printf '%s\n' "$1" | jq "$CFG_TIDY"' cfg_tidy' >"$t" 2>/dev/null || { err "JSON 无效"; rm -f "$t"; return 1; }
+  if ! out=$(cfg_check_tmp "$t" 2>&1); then
+    err "配置校验失败"; printf '%s\n' "$out" | tail -n 8 | pipe_say; rm -f "$t"; return 1
   fi
-  old=$(cat "$CFG" 2>/dev/null || true); oldy=$(cat "$YAML" 2>/dev/null || true)
-  mv -f "$jt" "$CFG" || { err "保存失败"; return 1; }
-  mv -f "$yt" "$YAML" || { err "保存失败"; return 1; }
+  old=$(cat "$CFG" 2>/dev/null || true)
+  cfg_install "$t" || { err "保存失败"; return 1; }
   fix_perms
   if ! out=$(reload keep 2>&1); then
     if [ -n "$old" ]; then
-      printf '%s\n' "$old" > "$CFG"; printf '%s\n' "$oldy" > "$YAML"; fix_perms
+      printf '%s\n' "$old" > "$CFG"; cfg_resync >/dev/null 2>&1 || true; fix_perms
       reload >/dev/null 2>&1 || warn "原配置恢复后服务仍无法启动，请检查"
       err "配置应用失败，已回滚"
     else
@@ -440,7 +438,7 @@ port_busy() {
     if [ "$e" = both ] || [ "$k" = both ] || [ "$e" = "$k" ]; then
       [ -n "$q" ] || bad "端口 $p 已被入站使用"; return 0
     fi
-  done < <(jq -r --argjson p "$p" "$JQ_IB"'.listeners[]|select(ib_port==$p)|ib_port_kind' "$CFG")
+  done < <(jq -r --argjson p "$p" "$JQ_IB"'cfg_list[]|select(ib_port==$p)|ib_port_kind' "$CFG")
   while read -r h; do
     [ -n "$h" ] || continue
     if [ "$k" != tcp ] && hop_has_port "$h" "$p"; then [ -n "$q" ] || bad "端口 $p 在端口跳跃范围内"; return 0; fi
@@ -487,10 +485,10 @@ hop_has_port() {
 hop_rules() {
   jq -rs "$JQ_IB"'
     (.[1] // {}) as $m
-    | .[0].listeners[] | select(ib_hop_kind) as $i
-    | ($m[$i.name].hop // "") as $h
+    | (.[0]|cfg_list)[] | select(ib_hop_kind) as $i
+    | ($m[$i|it].hop // "") as $h
     | select($h != "")
-    | "\($h) \(ib_port) \($i.name) \(ib_listen)"' "$CFG" "$META" 2>/dev/null
+    | "\($h) \(ib_port) \($i|it) \(ib_listen)"' "$CFG" "$META" 2>/dev/null
 }
 
 hop_count() { hop_rules | grep -c . || true; }
@@ -509,7 +507,7 @@ hop_conflict() {
     [ -n "$t" ] || continue
     [ "$t" = "$tag" ] && continue
     if [ "$p" -ge "$a" ] && [ "$p" -le "$b" ]; then bad "范围包含入站 $t 的端口 $p"; return 0; fi
-  done < <(jq -r "$JQ_IB"'.listeners[] | select(ib_port_kind != "tcp") | "\(.name)\t\(ib_port)"' "$CFG" 2>/dev/null)
+  done < <(jq -r "$JQ_IB"'cfg_list[] | select(ib_port_kind != "tcp") | "\(it)\t\(ib_port)"' "$CFG" 2>/dev/null)
   while IFS=$'\t' read -r t h; do
     if [ -z "$t" ] || [ -z "$h" ]; then continue; fi
     [ "$t" = "$tag" ] && continue
@@ -655,7 +653,7 @@ is_self() {
 # ── 监听模式与出口优先 ──
 cur_listen() {
   local m
-  m=$(jq -r "$LMODE_DEF"'.listeners[0] | if . == null then empty else lmode end' "$CFG" 2>/dev/null)
+  m=$(jq -r "$LMODE_DEF""$JQ_IB"'cfg_list[0] | if . == null then empty else lmode end' "$CFG" 2>/dev/null)
   [ -n "$m" ] || { has_v6_global && m=dual || m=v4; }
   echo "$m"
 }
@@ -683,7 +681,7 @@ set_egress() {
 set_listen() {
   if [ "$1" = v6 ] && ! has_v6_global; then err "系统未启用全局 IPv6"; return 1; fi
   prep_listen "$1" || return 1
-  jq_commit ".listeners |= map($(listen_jq "$1"))" || return 1
+  jq_commit "$JQ_IB""cfg_list |= map($(listen_jq "$1"))" || return 1
   [ "$(hop_count)" -gt 0 ] && { relay_apply_rules >/dev/null 2>&1 || warn "端口跳跃规则更新失败"; }
   ok "监听：$(listen_label "$1")"
   [ "$1" = v6 ] && listen_v6_note
@@ -712,16 +710,16 @@ edit_menu() {  # $1=tag
 # 入站字段：改端口（同步标签与跳跃规则）
 edit_port() {
   local tag=$1 port portk newport newtag
-  IFS='|' read -r port portk < <(jq -r --arg t "$tag" "$JQ_IB"'.listeners[]|select(.name==$t)|"\(ib_port)|\(ib_port_kind)"' "$CFG")
+  IFS='|' read -r port portk < <(jq -r --arg t "$tag" "$JQ_IB"'cfg_list[]|select(it==$t)|"\(ib_port)|\(ib_port_kind)"' "$CFG")
   ask_new_port newport "$portk" "$port" || return 1
   [ "$newport" = "$port" ] && { inf "未更改"; return 1; }
   newtag=$tag
   case $tag in *-"$port") newtag="${tag%-"$port"}-$newport" ;; esac
-  if [ "$newtag" != "$tag" ] && jq -e --arg t "$newtag" '.listeners|any(.name==$t)' "$CFG" >/dev/null 2>&1; then
+  if [ "$newtag" != "$tag" ] && jq -e --arg t "$newtag" "$JQ_IB"'cfg_list|any(it==$t)' "$CFG" >/dev/null 2>&1; then
     err "标签 $newtag 已存在"; return 1
   fi
   jq_commit --arg old "$tag" --arg new "$newtag" --argjson np "$newport" "$JQ_IB"'
-    .listeners |= map(if .name==$old then .name=$new | ib_set_port($np) else . end)' || return 1
+    cfg_list |= map(if it==$old then it=$new | ib_set_port($np) else . end)' || return 1
   [ "$newtag" != "$tag" ] && meta_move "$tag" "$newtag"
   PICKED=$newtag
   if [ -n "$(jq -r --arg t "$newtag" '.[$t].hop // empty' "$META" 2>/dev/null)" ]; then
@@ -735,7 +733,7 @@ edit_cert() {
   local tag=$1
   pick_cert || return 1
   jq_commit --arg t "$tag" --arg c "$CERTS/$CERT_DOMAIN.crt" --arg k "$CERTS/$CERT_DOMAIN.key" "$JQ_IB"'
-    .listeners |= map(if .name==$t then ib_set_cert($c;$k) else . end)' || return 1
+    cfg_list |= map(if it==$t then ib_set_cert($c;$k) else . end)' || return 1
   ok "证书已更换"
 }
 
@@ -743,18 +741,18 @@ edit_cert() {
 edit_uuid() {
   local tag=$1 id
   id=$(cat /proc/sys/kernel/random/uuid)
-  jq_commit --arg t "$tag" --arg v "$id" "$JQ_IB"'.listeners |= map(if .name==$t then ib_set_uuid($v) else . end)' || return 1
+  jq_commit --arg t "$tag" --arg v "$id" "$JQ_IB"'cfg_list |= map(if it==$t then ib_set_uuid($v) else . end)' || return 1
   ok "UUID 已重置"
 }
 
 # 入站字段：重置密码 / PSK（Shadowsocks 按加密方式决定长度）
 edit_pw() {
   local tag=$1 method kind n pw
-  kind=$(jq -r --arg t "$tag" "$JQ_IB"'.listeners[]|select(.name==$t)|ib_pw_kind' "$CFG" 2>/dev/null)
+  kind=$(jq -r --arg t "$tag" "$JQ_IB"'cfg_list[]|select(it==$t)|ib_pw_kind' "$CFG" 2>/dev/null)
   if [ "$kind" = uuid ]; then
     pw=$(cat /proc/sys/kernel/random/uuid)
   else
-    method=$(jq -r --arg t "$tag" "$JQ_IB"'.listeners[]|select(.name==$t)|ib_method' "$CFG")
+    method=$(jq -r --arg t "$tag" "$JQ_IB"'cfg_list[]|select(it==$t)|ib_method' "$CFG")
     if [ -n "$method" ] && [ "$method" != null ]; then
       case $method in *aes-128*) n=16 ;; *) n=32 ;; esac
       pw=$(openssl rand -base64 "$n")
@@ -762,7 +760,7 @@ edit_pw() {
       pw=$(openssl rand -hex 16)
     fi
   fi
-  jq_commit --arg t "$tag" --arg p "$pw" "$JQ_IB"'.listeners |= map(if .name==$t then ib_set_pw($p) else . end)' || return 1
+  jq_commit --arg t "$tag" --arg p "$pw" "$JQ_IB"'cfg_list |= map(if it==$t then ib_set_pw($p) else . end)' || return 1
   ok "认证信息已重置"
 }
 
@@ -770,7 +768,7 @@ edit_pw() {
 edit_hop() {
   local tag=$1 cur h prev port
   cur=$(jq -r --arg t "$tag" '.[$t].hop // ""' "$META" 2>/dev/null)
-  port=$(jq -r --arg t "$tag" "$JQ_IB"'.listeners[]|select(.name==$t)|ib_port' "$CFG")
+  port=$(jq -r --arg t "$tag" "$JQ_IB"'cfg_list[]|select(it==$t)|ib_port' "$CFG")
   while :; do
     ask h "端口跳跃范围${D}（如 20000-50000，- 关闭，0=返回）${N}" "${cur:--}"
     [ "$h" = 0 ] && return 1
@@ -826,7 +824,7 @@ menu_net() {
 commit_inbound() {
   local new mode
   mode=$(cur_listen); prep_listen "$mode" || return 1
-  new=$(jq --argjson i "$2" ".listeners += [\$i | $(listen_jq "$mode")]" "$CFG") || { err "配置生成失败"; return 1; }
+  new=$(jq --argjson i "$2" "$JQ_IB"'cfg_list += [$i | '"$(listen_jq "$mode")"']' "$CFG") || { err "配置生成失败"; return 1; }
   new=$(inb_after_add "$new") || return 1
   cfg_commit "$new" || return 1
   is_up || reload start
@@ -843,7 +841,7 @@ menu_add() {
 }
 
 inb_rows() {  # 打印带序号的入站列表（不含返回项）
-  jq -r "$JQ_IB"'.listeners|to_entries[]|(.key+1) as $i|.value as $v|[ $i, $v.name, ($v|ib_desc), ($v|"\(ib_port)/\(ib_port_disp)") ]|@tsv' "$CFG" \
+  jq -r "$JQ_IB"'cfg_list|to_entries[]|(.key+1) as $i|.value as $v|[ $i, ($v|it), ($v|ib_desc), ($v|"\(ib_port)/\(ib_port_disp)") ]|@tsv' "$CFG" \
     | while IFS=$'\t' read -r i t desc prt; do
         printf '%s%2s%s %-24s %s%s%s %s\n' "$C" "$i" "$N" "$t" "$D" "$desc" "$N" "$prt"
       done
@@ -864,7 +862,7 @@ menu_inbounds() {  # 入站管理：列表 + 新增 + 单入站操作
       menu_add
       pause
     elif [[ $c =~ ^[0-9]+$ ]] && [ "$c" -ge 1 ] && [ "$c" -le "$n" ]; then
-      tag=$(jq -r --argjson i "$((c - 1))" '.listeners[$i].name // empty' "$CFG" 2>/dev/null)
+      tag=$(jq -r --argjson i "$((c - 1))" "$JQ_IB"'(cfg_list[$i]|it) // empty' "$CFG" 2>/dev/null)
       [ -n "$tag" ] && menu_inbound "$tag"
     else
       err "无效选择"
@@ -888,7 +886,7 @@ menu_inbound() {  # $1=tag：单入站操作
       2) edit_menu "$tag"; tag=$PICKED ;;
       3)
         yn "确认删除 $tag？" n || continue
-        jq_commit --arg t "$tag" 'del(.listeners[]|select(.name==$t))' || continue
+        jq_commit --arg t "$tag" "$JQ_IB"'del(cfg_list[]|select(it==$t))' || continue
         meta_del "$tag"
         relay_apply_rules >/dev/null 2>&1 || true
         ok "已删除"; pause
@@ -1566,8 +1564,6 @@ main() {
 }
 
 
-
-
 # ══════════════════════════════════════════════════════════════════
 # 内核适配层（以下为 mihomo 专属：路径 / jq 访问器 / 安装 / 配置生成 / 钩子）
 # ══════════════════════════════════════════════════════════════════
@@ -1577,6 +1573,7 @@ SVC=mihomo
 DIR=/usr/local/etc/mihomo
 BIN=$DIR/mihomo
 CFG=$DIR/config.json
+SVC_ARGS="-d $DIR"
 YAML=$DIR/config.yaml
 META=$DIR/meta.json
 CERTS=$DIR/certs
@@ -1589,7 +1586,6 @@ RELAY_IPFWD6=$DIR/relay.ipfwd6
 NFT_MARK=$DIR/.nft-installed
 NFT_TABLE=mihomo_relay
 NFT_SVC=$SVC-relay
-SVC_ARGS="-d $DIR"
 
 CORE_NAME=mihomo; CORE_SCRIPT=mihomo.sh; CORE_REPO=MetaCubeX/mihomo
 CORE_DESC="mihomo"; CORE_DOC="https://wiki.metacubex.one"
@@ -1601,6 +1597,8 @@ PROTOS=(Shadowsocks:add_ss VMess:add_vmess VLESS:add_vless Trojan:add_trojan Any
 
 # ── jq 访问器：把 mihomo 配置结构收敛到 ib_*，通用部分只认 ib_* ──
 JQ_IB='
+  def cfg_list: .listeners;
+  def it: .name;
   def ib_type: .type;
   def ib_kind: .type;
   def ib_port: (.port | tonumber);
@@ -1760,6 +1758,11 @@ core_arch() {
 }
 
 core_check() { "$BIN" -d "$DIR" -t -f "$1"; }
+core_check() { "$BIN" -d "$DIR" -t -f "$1"; }
+fix_perms_extra() { chmod 770 "$DIR" 2>/dev/null; if [ -f "$YAML" ]; then chown root:"$USR" "$YAML"; chmod 640 "$YAML"; fi; }
+cfg_check_tmp() { yaml_of "$1" > "$DIR/new.yaml" || return 1; core_check "$DIR/new.yaml"; }
+cfg_install() { mv -f "$1" "$CFG" || return 1; mv -f "$DIR/new.yaml" "$YAML"; }
+cfg_resync() { yaml_of "$CFG" > "$YAML"; }
 
 core_version() { "$BIN" -v 2>/dev/null | head -1 | awk '{print $3}' | sed 's/^v//'; }
 
@@ -1854,9 +1857,13 @@ add_vmess() {
   local t net sec port id path="" gsvc="" d sid="" tag ib m='{}'
   choose t "传输方式" "TCP" "WebSocket" "gRPC" || return
   case $t in 1) net=tcp ;; 2) net=ws ;; 3) net=grpc ;; esac
-  choose t "安全类型" "TLS" "REALITY" "无加密" || return
-  case $t in 1) sec=tls ;; 2) sec=reality ;; 3) sec=none ;; esac
-  if [ "$sec" = none ] && [ "$net" != tcp ]; then err "WebSocket / gRPC 需要 TLS"; return; fi
+  if [ "$net" = ws ]; then
+    sec=tls
+  else
+    choose t "安全类型" "TLS" "REALITY" "无加密" || return
+    case $t in 1) sec=tls ;; 2) sec=reality ;; 3) sec=none ;; esac
+    if [ "$sec" = none ] && [ "$net" != tcp ]; then err "无加密仅限 TCP"; return; fi
+  fi
   case $sec in
     tls)
       pick_cert || return
@@ -1935,7 +1942,7 @@ add_vless() {
     xhttp) ask_ws_path path "XHTTP 路径" || return ;;
     grpc) ask_grpc_name gsvc || return ;;
   esac
-  { [ "$net" = tcp ] || [ "$sec" = enc ] || [ "$sec" = tlsenc ]; } && flow=xtls-rprx-vision
+  if [ "$net" = tcp ] || { [ "$net" = xhttp ] && { [ "$sec" = enc ] || [ "$sec" = tlsenc ]; }; }; then flow=xtls-rprx-vision; fi
   id=$(cat /proc/sys/kernel/random/uuid)
   tag="vless-$net-$sec-$port"
   ib=$(jq -nc --arg tag "$tag" --argjson port "$port" --arg id "$id" --arg flow "$flow" '
@@ -2146,8 +2153,13 @@ link_of() {
       echo "ss://$(urlenc "$cipher"):$(urlenc "$cred")@$uh:$port#$name" ;;
     vmess)
       if [ "$sec" = reality ]; then
-        printf '  - name: %s\n    type: vmess\n    server: %s\n    port: %s\n    uuid: %s\n    alterId: 0\n    cipher: auto\n    tls: true\n    servername: %s\n    client-fingerprint: chrome\n    reality-opts:\n      public-key: %s\n      short-id: %s\n' \
-          "$tag$sfx" "$host" "$port" "$cred" "$sni" "$pbk" "$sid"
+        local sn=""
+        case $net in
+          grpc) sn=$(printf '    network: grpc\n    grpc-opts:\n      grpc-service-name: %s\n' "$gsvc") ;;
+          ws) sn=$(printf '    network: ws\n    ws-opts:\n      path: %s\n' "$wsp") ;;
+        esac
+        printf '  - name: %s\n    type: vmess\n    server: %s\n    port: %s\n    uuid: %s\n    alterId: 0\n    cipher: auto\n    tls: true\n    servername: %s\n    client-fingerprint: chrome\n    reality-opts:\n      public-key: %s\n      short-id: %s\n%s' \
+          "$tag$sfx" "$host" "$port" "$cred" "$sni" "$pbk" "$sid" "$sn"
       else
         vj=$(jq -nc --arg ps "$tag$sfx" --arg add "$host" --argjson port "$port" --arg id "$cred" \
           --arg net "$net" --arg sec "$sec" --arg sni "$sni" --arg pth "$wsp" --arg svc "$gsvc" '
@@ -2181,8 +2193,13 @@ link_of() {
       echo "vless://$cred@$uh:$port?$q#$name" ;;
     trojan)
       if [ "$sec" = reality ]; then
-        printf '  - name: %s\n    type: trojan\n    server: %s\n    port: %s\n    password: %s\n    sni: %s\n    client-fingerprint: chrome\n    reality-opts:\n      public-key: %s\n      short-id: %s\n' \
-          "$tag$sfx" "$host" "$port" "$cred" "$sni" "$pbk" "$sid"
+        local sn=""
+        case $net in
+          grpc) sn=$(printf '    network: grpc\n    grpc-opts:\n      grpc-service-name: %s\n' "$gsvc") ;;
+          ws) sn=$(printf '    network: ws\n    ws-opts:\n      path: %s\n' "$wsp") ;;
+        esac
+        printf '  - name: %s\n    type: trojan\n    server: %s\n    port: %s\n    password: %s\n    sni: %s\n    client-fingerprint: chrome\n    reality-opts:\n      public-key: %s\n      short-id: %s\n%s' \
+          "$tag$sfx" "$host" "$port" "$cred" "$sni" "$pbk" "$sid" "$sn"
       else
         q="sni=$(urlenc "$sni")"
         [ -n "$mh" ] && is_self "$CERTS/$mh.crt" && q+="&allowInsecure=1"
@@ -2204,7 +2221,8 @@ link_of() {
         echo "$tag$sfx = snell, $host, $port, psk=$cred, version=6"
       fi ;;
     mieru)
-      echo "mierus://$(urlenc "$user"):$(urlenc "$cred")@$uh?profile=default&mtu=1400&multiplexing=MULTIPLEXING_LOW&handshake-mode=HANDSHAKE_STANDARD&port=$port&protocol=$(urlenc "${tr:-TCP}")" ;;
+      printf '  - name: %s\n    type: mieru\n    server: %s\n    port: %s\n    transport: %s\n    username: %s\n    password: %s\n' \
+        "$tag$sfx" "$host" "$port" "${tr:-TCP}" "$user" "$cred" ;;
     sudoku)
       printf '  - name: %s\n    type: sudoku\n    server: %s\n    port: %s\n    key: %s\n    aead-method: %s\n' \
         "$tag$sfx" "$host" "$port" "$key" "${aead:-chacha20-poly1305}" ;;
@@ -2252,7 +2270,7 @@ show_link() {
   fi
   [ "$ty" = snell ] && inf "Surge 节点配置"
   case $ty in
-    sudoku|trusttunnel) inf "mihomo 客户端配置" ;;
+    mieru|sudoku|trusttunnel) inf "mihomo 客户端配置" ;;
     trojan|vmess) [ "$sec" = reality ] && inf "mihomo 客户端配置" ;;
   esac
   for h in "${hs[@]}"; do

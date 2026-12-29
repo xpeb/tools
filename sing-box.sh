@@ -115,8 +115,8 @@ screen() {
   cls
   if [ -f "$CFG" ]; then
     { IFS= read -r cnt; IFS= read -r ports; } < <(jq -r "$JQ_IB"'
-      [(.inbounds|length),
-       ([.inbounds[] | ib_port] as $ps
+      [(cfg_list|length),
+       ([cfg_list[] | ib_port] as $ps
         | if ($ps|length) > 3 then ($ps[0:3] | map(tostring) | join(", ")) + " 等 " + (($ps|length)|tostring) + " 个"
           else $ps | map(tostring) | join(", ") end)] | .[]' "$CFG" 2>/dev/null)
     [[ $cnt =~ ^[0-9]+$ ]] || cnt=0
@@ -243,6 +243,7 @@ fix_perms() {
   done
   [ -d "$ACME_HOME" ] && chmod 700 "$ACME_HOME"
   set_cap
+  fix_perms_extra
 }
 
 set_cap() {
@@ -268,7 +269,7 @@ Wants=network-online.target
 Type=simple
 User=$USR
 Group=$USR
-ExecStart=$BIN run -c $CFG
+ExecStart=$BIN $SVC_ARGS
 Restart=on-failure
 RestartSec=3
 LimitNOFILE=1048576
@@ -287,7 +288,7 @@ EOF
 name="$SVC"
 description="$CORE_DESC Service"
 command="$BIN"
-command_args="run -c $CFG"
+command_args="$SVC_ARGS"
 command_user="$USR:$USR"
 command_background=true
 pidfile="/run/$SVC.pid"
@@ -323,7 +324,7 @@ init_do() {
         disable) rc-update del "$u" default >/dev/null 2>&1 ;;
         up)      rc-service "$u" status 2>/dev/null | grep -q started ;;
         logs)    dim "OpenRC 不记录日志" ;;
-        tail)    dim "OpenRC 不记录日志，可运行 $BIN run -c $CFG 查看输出" ;;
+        tail)    dim "OpenRC 不记录日志，可运行 $BIN $SVC_ARGS 查看输出" ;;
       esac ;;
   esac
 }
@@ -382,20 +383,20 @@ latest_tag() {
 }
 
 # ── 配置提交与 META ──
-n_inb() { jq '.inbounds|length' "$CFG" 2>/dev/null; }
+n_inb() { jq "$JQ_IB"'cfg_list|length' "$CFG" 2>/dev/null; }
 
 cfg_commit() {
   local t=$DIR/new.json out old
   printf '%s\n' "$1" | jq "$CFG_TIDY"' cfg_tidy' >"$t" 2>/dev/null || { err "JSON 无效"; rm -f "$t"; return 1; }
-  if ! out=$(core_check "$t" 2>&1); then
+  if ! out=$(cfg_check_tmp "$t" 2>&1); then
     err "配置校验失败"; printf '%s\n' "$out" | tail -n 8 | pipe_say; rm -f "$t"; return 1
   fi
   old=$(cat "$CFG" 2>/dev/null || true)
-  mv -f "$t" "$CFG" || { err "保存失败"; return 1; }
+  cfg_install "$t" || { err "保存失败"; return 1; }
   fix_perms
   if ! out=$(reload keep 2>&1); then
     if [ -n "$old" ]; then
-      printf '%s\n' "$old" > "$CFG"; fix_perms
+      printf '%s\n' "$old" > "$CFG"; cfg_resync >/dev/null 2>&1 || true; fix_perms
       reload >/dev/null 2>&1 || warn "原配置恢复后服务仍无法启动，请检查"
       err "配置应用失败，已回滚"
     else
@@ -437,7 +438,7 @@ port_busy() {
     if [ "$e" = both ] || [ "$k" = both ] || [ "$e" = "$k" ]; then
       [ -n "$q" ] || bad "端口 $p 已被入站使用"; return 0
     fi
-  done < <(jq -r --argjson p "$p" "$JQ_IB"'.inbounds[]|select(ib_port==$p)|ib_port_kind' "$CFG")
+  done < <(jq -r --argjson p "$p" "$JQ_IB"'cfg_list[]|select(ib_port==$p)|ib_port_kind' "$CFG")
   while read -r h; do
     [ -n "$h" ] || continue
     if [ "$k" != tcp ] && hop_has_port "$h" "$p"; then [ -n "$q" ] || bad "端口 $p 在端口跳跃范围内"; return 0; fi
@@ -484,10 +485,10 @@ hop_has_port() {
 hop_rules() {
   jq -rs "$JQ_IB"'
     (.[1] // {}) as $m
-    | .[0].inbounds[] | select(ib_hop_kind) as $i
-    | ($m[$i.tag].hop // "") as $h
+    | (.[0]|cfg_list)[] | select(ib_hop_kind) as $i
+    | ($m[$i|it].hop // "") as $h
     | select($h != "")
-    | "\($h) \(ib_port) \($i.tag) \(ib_listen)"' "$CFG" "$META" 2>/dev/null
+    | "\($h) \(ib_port) \($i|it) \(ib_listen)"' "$CFG" "$META" 2>/dev/null
 }
 
 hop_count() { hop_rules | grep -c . || true; }
@@ -506,7 +507,7 @@ hop_conflict() {
     [ -n "$t" ] || continue
     [ "$t" = "$tag" ] && continue
     if [ "$p" -ge "$a" ] && [ "$p" -le "$b" ]; then bad "范围包含入站 $t 的端口 $p"; return 0; fi
-  done < <(jq -r "$JQ_IB"'.inbounds[] | select(ib_hop_kind or ib_type=="shadowsocks") | "\(.tag)\t\(ib_port)"' "$CFG" 2>/dev/null)
+  done < <(jq -r "$JQ_IB"'cfg_list[] | select(ib_port_kind != "tcp") | "\(it)\t\(ib_port)"' "$CFG" 2>/dev/null)
   while IFS=$'\t' read -r t h; do
     if [ -z "$t" ] || [ -z "$h" ]; then continue; fi
     [ "$t" = "$tag" ] && continue
@@ -652,7 +653,7 @@ is_self() {
 # ── 监听模式与出口优先 ──
 cur_listen() {
   local m
-  m=$(jq -r "$LMODE_DEF"'.inbounds[0] | if . == null then empty else lmode end' "$CFG" 2>/dev/null)
+  m=$(jq -r "$LMODE_DEF""$JQ_IB"'cfg_list[0] | if . == null then empty else lmode end' "$CFG" 2>/dev/null)
   [ -n "$m" ] || { has_v6_global && m=dual || m=v4; }
   echo "$m"
 }
@@ -680,7 +681,7 @@ set_egress() {
 set_listen() {
   if [ "$1" = v6 ] && ! has_v6_global; then err "系统未启用全局 IPv6"; return 1; fi
   prep_listen "$1" || return 1
-  jq_commit ".inbounds |= map($(listen_jq "$1"))" || return 1
+  jq_commit "$JQ_IB""cfg_list |= map($(listen_jq "$1"))" || return 1
   [ "$(hop_count)" -gt 0 ] && { relay_apply_rules >/dev/null 2>&1 || warn "端口跳跃规则更新失败"; }
   ok "监听：$(listen_label "$1")"
   [ "$1" = v6 ] && listen_v6_note
@@ -709,16 +710,16 @@ edit_menu() {  # $1=tag
 # 入站字段：改端口（同步标签与跳跃规则）
 edit_port() {
   local tag=$1 port portk newport newtag
-  IFS='|' read -r port portk < <(jq -r --arg t "$tag" "$JQ_IB"'.inbounds[]|select(.tag==$t)|"\(ib_port)|\(ib_port_kind)"' "$CFG")
+  IFS='|' read -r port portk < <(jq -r --arg t "$tag" "$JQ_IB"'cfg_list[]|select(it==$t)|"\(ib_port)|\(ib_port_kind)"' "$CFG")
   ask_new_port newport "$portk" "$port" || return 1
   [ "$newport" = "$port" ] && { inf "未更改"; return 1; }
   newtag=$tag
   case $tag in *-"$port") newtag="${tag%-"$port"}-$newport" ;; esac
-  if [ "$newtag" != "$tag" ] && jq -e --arg t "$newtag" '.inbounds|any(.tag==$t)' "$CFG" >/dev/null 2>&1; then
+  if [ "$newtag" != "$tag" ] && jq -e --arg t "$newtag" "$JQ_IB"'cfg_list|any(it==$t)' "$CFG" >/dev/null 2>&1; then
     err "标签 $newtag 已存在"; return 1
   fi
   jq_commit --arg old "$tag" --arg new "$newtag" --argjson np "$newport" "$JQ_IB"'
-    .inbounds |= map(if .tag==$old then .tag=$new | ib_set_port($np) else . end)' || return 1
+    cfg_list |= map(if it==$old then it=$new | ib_set_port($np) else . end)' || return 1
   [ "$newtag" != "$tag" ] && meta_move "$tag" "$newtag"
   PICKED=$newtag
   if [ -n "$(jq -r --arg t "$newtag" '.[$t].hop // empty' "$META" 2>/dev/null)" ]; then
@@ -732,7 +733,7 @@ edit_cert() {
   local tag=$1
   pick_cert || return 1
   jq_commit --arg t "$tag" --arg c "$CERTS/$CERT_DOMAIN.crt" --arg k "$CERTS/$CERT_DOMAIN.key" "$JQ_IB"'
-    .inbounds |= map(if .tag==$t then ib_set_cert($c;$k) else . end)' || return 1
+    cfg_list |= map(if it==$t then ib_set_cert($c;$k) else . end)' || return 1
   ok "证书已更换"
 }
 
@@ -740,18 +741,18 @@ edit_cert() {
 edit_uuid() {
   local tag=$1 id
   id=$(cat /proc/sys/kernel/random/uuid)
-  jq_commit --arg t "$tag" --arg v "$id" "$JQ_IB"'.inbounds |= map(if .tag==$t then ib_set_uuid($v) else . end)' || return 1
+  jq_commit --arg t "$tag" --arg v "$id" "$JQ_IB"'cfg_list |= map(if it==$t then ib_set_uuid($v) else . end)' || return 1
   ok "UUID 已重置"
 }
 
 # 入站字段：重置密码 / PSK（Shadowsocks 按加密方式决定长度）
 edit_pw() {
   local tag=$1 method kind n pw
-  kind=$(jq -r --arg t "$tag" "$JQ_IB"'.inbounds[]|select(.tag==$t)|ib_pw_kind' "$CFG" 2>/dev/null)
+  kind=$(jq -r --arg t "$tag" "$JQ_IB"'cfg_list[]|select(it==$t)|ib_pw_kind' "$CFG" 2>/dev/null)
   if [ "$kind" = uuid ]; then
     pw=$(cat /proc/sys/kernel/random/uuid)
   else
-    method=$(jq -r --arg t "$tag" "$JQ_IB"'.inbounds[]|select(.tag==$t)|ib_method' "$CFG")
+    method=$(jq -r --arg t "$tag" "$JQ_IB"'cfg_list[]|select(it==$t)|ib_method' "$CFG")
     if [ -n "$method" ] && [ "$method" != null ]; then
       case $method in *aes-128*) n=16 ;; *) n=32 ;; esac
       pw=$(openssl rand -base64 "$n")
@@ -759,7 +760,7 @@ edit_pw() {
       pw=$(openssl rand -hex 16)
     fi
   fi
-  jq_commit --arg t "$tag" --arg p "$pw" "$JQ_IB"'.inbounds |= map(if .tag==$t then ib_set_pw($p) else . end)' || return 1
+  jq_commit --arg t "$tag" --arg p "$pw" "$JQ_IB"'cfg_list |= map(if it==$t then ib_set_pw($p) else . end)' || return 1
   ok "认证信息已重置"
 }
 
@@ -767,7 +768,7 @@ edit_pw() {
 edit_hop() {
   local tag=$1 cur h prev port
   cur=$(jq -r --arg t "$tag" '.[$t].hop // ""' "$META" 2>/dev/null)
-  port=$(jq -r --arg t "$tag" "$JQ_IB"'.inbounds[]|select(.tag==$t)|ib_port' "$CFG")
+  port=$(jq -r --arg t "$tag" "$JQ_IB"'cfg_list[]|select(it==$t)|ib_port' "$CFG")
   while :; do
     ask h "端口跳跃范围${D}（如 20000-50000，- 关闭，0=返回）${N}" "${cur:--}"
     [ "$h" = 0 ] && return 1
@@ -823,7 +824,7 @@ menu_net() {
 commit_inbound() {
   local new mode
   mode=$(cur_listen); prep_listen "$mode" || return 1
-  new=$(jq --argjson i "$2" ".inbounds += [\$i | $(listen_jq "$mode")]" "$CFG") || { err "配置生成失败"; return 1; }
+  new=$(jq --argjson i "$2" "$JQ_IB"'cfg_list += [$i | '"$(listen_jq "$mode")"']' "$CFG") || { err "配置生成失败"; return 1; }
   new=$(inb_after_add "$new") || return 1
   cfg_commit "$new" || return 1
   is_up || reload start
@@ -840,7 +841,7 @@ menu_add() {
 }
 
 inb_rows() {  # 打印带序号的入站列表（不含返回项）
-  jq -r "$JQ_IB"'.inbounds|to_entries[]|(.key+1) as $i|.value as $v|[ $i, $v.tag, ($v|ib_desc), ($v|"\(ib_port)/\(ib_port_disp)") ]|@tsv' "$CFG" \
+  jq -r "$JQ_IB"'cfg_list|to_entries[]|(.key+1) as $i|.value as $v|[ $i, ($v|it), ($v|ib_desc), ($v|"\(ib_port)/\(ib_port_disp)") ]|@tsv' "$CFG" \
     | while IFS=$'\t' read -r i t desc prt; do
         printf '%s%2s%s %-24s %s%s%s %s\n' "$C" "$i" "$N" "$t" "$D" "$desc" "$N" "$prt"
       done
@@ -861,7 +862,7 @@ menu_inbounds() {  # 入站管理：列表 + 新增 + 单入站操作
       menu_add
       pause
     elif [[ $c =~ ^[0-9]+$ ]] && [ "$c" -ge 1 ] && [ "$c" -le "$n" ]; then
-      tag=$(jq -r --argjson i "$((c - 1))" '.inbounds[$i].tag // empty' "$CFG" 2>/dev/null)
+      tag=$(jq -r --argjson i "$((c - 1))" "$JQ_IB"'(cfg_list[$i]|it) // empty' "$CFG" 2>/dev/null)
       [ -n "$tag" ] && menu_inbound "$tag"
     else
       err "无效选择"
@@ -885,7 +886,7 @@ menu_inbound() {  # $1=tag：单入站操作
       2) edit_menu "$tag"; tag=$PICKED ;;
       3)
         yn "确认删除 $tag？" n || continue
-        jq_commit --arg t "$tag" 'del(.inbounds[]|select(.tag==$t))' || continue
+        jq_commit --arg t "$tag" "$JQ_IB"'del(cfg_list[]|select(it==$t))' || continue
         meta_del "$tag"
         relay_apply_rules >/dev/null 2>&1 || true
         ok "已删除"; pause
@@ -1572,6 +1573,7 @@ SVC=sing-box
 DIR=/usr/local/etc/sing-box
 BIN=$DIR/sing-box
 CFG=$DIR/config.json
+SVC_ARGS="run -c $CFG"
 META=$DIR/meta.json
 CERTS=$DIR/certs
 ACME_HOME=$DIR/.acme
@@ -1595,6 +1597,8 @@ PROTOS=(VLESS:add_vless VMess:add_vmess Trojan:add_trojan Shadowsocks:add_ss Hys
 
 # ── jq 访问器：把 sing-box 配置结构收敛到 ib_*，通用部分只认 ib_* ──
 JQ_IB='
+  def cfg_list: .inbounds;
+  def it: .tag;
   def ib_type: .type;
   def ib_kind: .type;
   def ib_port: .listen_port;
@@ -1894,13 +1898,13 @@ add_vmess() {
 
 add_trojan() {
   local t net sec port pw tag ib path="" gsvc="" d sid="" alpn='[]' m='{}'
-  choose t "传输方式" "TCP" "WebSocket" "gRPC" "HTTPUpgrade" || return
-  case $t in 1) net=tcp ;; 2) net=ws ;; 3) net=grpc ;; 4) net=httpupgrade ;; esac
+  choose t "传输方式" "TCP" "WebSocket" "gRPC" || return
+  case $t in 1) net=tcp ;; 2) net=ws ;; 3) net=grpc ;; esac
   case $net in
-    ws|httpupgrade) alpn='["http/1.1"]' ;;
+    ws) alpn='["http/1.1"]' ;;
     grpc) alpn='["h2"]' ;;
   esac
-  if [ "$net" = ws ] || [ "$net" = httpupgrade ]; then
+  if [ "$net" = ws ]; then
     sec=tls
   else
     choose t "安全类型" "TLS" "REALITY" || return
@@ -1924,7 +1928,6 @@ add_trojan() {
   esac
   case $net in
     ws) ask_ws_path path || return ;;
-    httpupgrade) ask_ws_path path "HTTPUpgrade 路径" || return ;;
     grpc) ask_grpc_name gsvc || return ;;
   esac
   pw=$(openssl rand -hex 16)
@@ -1933,7 +1936,6 @@ add_trojan() {
     '{type:"trojan",tag:$tag,listen_port:$port,users:[{password:$pw}]}')
   case $net in
     ws)   ib=$(jq -c --arg p "$path" '.transport={type:"ws",path:$p}' <<<"$ib") ;;
-    httpupgrade) ib=$(jq -c --arg p "$path" '.transport={type:"httpupgrade",path:$p}' <<<"$ib") ;;
     grpc) ib=$(jq -c --arg s "$gsvc" '.transport={type:"grpc",service_name:$s}' <<<"$ib") ;;
   esac
   case $sec in
@@ -2267,6 +2269,11 @@ core_arch() {
 }
 
 core_check() { "$BIN" check -c "$1"; }
+core_check() { "$BIN" check -c "$1"; }
+fix_perms_extra() { :; }
+cfg_check_tmp() { core_check "$1"; }
+cfg_install() { mv -f "$1" "$CFG"; }
+cfg_resync() { :; }
 
 core_version() { "$BIN" version 2>/dev/null | head -1 | awk '{print $3}'; }
 
@@ -2347,7 +2354,6 @@ edit_options() {  # $1=tag：填充 EDIT_OPTS / EDIT_ACTS
       ;;
     trojan)
       [ "$net" = ws ] && { EDIT_OPTS+=("修改 WebSocket 路径"); EDIT_ACTS+=(path); }
-      [ "$net" = httpupgrade ] && { EDIT_OPTS+=("修改 HTTPUpgrade 路径"); EDIT_ACTS+=(path); }
       [ "$net" = grpc ] && { EDIT_OPTS+=("修改 gRPC 服务名"); EDIT_ACTS+=(gsvc); }
       if [ "$sec" = reality ]; then EDIT_OPTS+=("修改伪装域名"); EDIT_ACTS+=(sni)
       else EDIT_OPTS+=("更换证书"); EDIT_ACTS+=(cert); fi
