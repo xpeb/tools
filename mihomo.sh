@@ -1607,14 +1607,14 @@ JQ_IB='
   def ib_set_port($p): .port = ($p|tostring);
   def ib_listen: (.listen // "");
   def ib_net: (if (.type=="vless" or .type=="vmess" or .type=="trojan") then
-      (if .["ws-path"] then "ws" elif .["grpc-service-name"] then "grpc" else "tcp" end)
+      (if (.["xhttp-config"]|type)=="object" then "xhttp" elif .["ws-path"] then "ws" elif .["grpc-service-name"] then "grpc" else "tcp" end)
     elif .type=="mieru" then ((.transport // "TCP")|ascii_downcase) else "" end);
   def ib_sec: (if (.["reality-config"]["private-key"] // "") != "" then "reality"
     elif (.certificate // "") != "" then "tls" else "none" end);
   def ib_desc: (if .type=="shadowsocks" then "Shadowsocks"
-    elif .type=="vmess" then "VMess·" + ((if .["ws-path"] then "ws" elif .["grpc-service-name"] then "grpc" else "tcp" end)|ascii_upcase) + "·" + (if (.certificate // "") != "" then "TLS" else "NONE" end)
-    elif .type=="vless" then "VLESS·" + ((if .["ws-path"] then "ws" elif .["grpc-service-name"] then "grpc" else "tcp" end)|ascii_upcase) + "·" + (if (.["reality-config"]["private-key"] // "") != "" then "REALITY" elif (.certificate // "") != "" then "TLS" else "NONE" end)
-    elif .type=="trojan" then "Trojan·" + ((if .["ws-path"] then "ws" elif .["grpc-service-name"] then "grpc" else "tcp" end)|ascii_upcase) + "·" + (if (.["reality-config"]["private-key"] // "") != "" then "REALITY" else "TLS" end)
+    elif .type=="vmess" then "VMess·" + (ib_net|ascii_upcase) + "·" + (if (.certificate // "") != "" then "TLS" else "NONE" end)
+    elif .type=="vless" then "VLESS·" + (ib_net|ascii_upcase) + "·" + (if (.["reality-config"]["private-key"] // "") != "" then "REALITY" elif (.certificate // "") != "" then "TLS" else "NONE" end)
+    elif .type=="trojan" then "Trojan·" + (ib_net|ascii_upcase) + "·" + (if (.["reality-config"]["private-key"] // "") != "" then "REALITY" else "TLS" end)
     elif .type=="anytls" then "AnyTLS"
     elif .type=="snell" then "Snell v6" + (if ((.mode // "default") != "default") then "·" + (.mode|ascii_upcase) else "" end)
     elif .type=="mieru" then "Mieru·" + (.transport // "TCP")
@@ -1646,7 +1646,7 @@ CFG_TIDY='
   def pick($ks): . as $o
     | (reduce $ks[] as $k ({}; if ($o|has($k)) then . + {($k): $o[$k]} else . end))
     + ($o | with_entries(.key as $k | select(($ks | index($k)) == null)));
-  def ib_order: ["name","type","port","listen","cipher","password","psk","version","mode","key","aead-method","transport","users","obfs","obfs-password","up","down","certificate","private-key","ws-path","grpc-service-name","reality-config","network"];
+  def ib_order: ["name","type","port","listen","cipher","password","psk","version","mode","key","aead-method","transport","users","obfs","obfs-password","up","down","certificate","private-key","ws-path","grpc-service-name","xhttp-config","reality-config","network"];
   def rule_rank: if (.|startswith("SRC-GEOIP")) then 0 elif (.|startswith("MATCH")) then 2 else 1 end;
   def cfg_tidy:
     (if .rules then .rules |= (to_entries | sort_by([(.value|rule_rank), .key]) | map(.value)) else . end)
@@ -1804,9 +1804,9 @@ egress_apply() {
 # ── 入站创建 ──
 cert_json() { jq -nc --arg c "$CERTS/$CERT_DOMAIN.crt" --arg k "$CERTS/$CERT_DOMAIN.key" '{certificate:$c,"private-key":$k}'; }
 
-ask_ws_path() {
-  local v
-  ask v "WebSocket 路径${D}（0=返回）${N}" "/$(openssl rand -hex 4)"
+ask_ws_path() {  # $1=变量名  [$2=提示标签]
+  local v lb=${2:-WebSocket 路径}
+  ask v "$lb${D}（0=返回）${N}" "/$(openssl rand -hex 4)"
   [ "$v" = 0 ] && return 1
   [[ $v == /* ]] || v="/$v"
   [[ $v =~ ^/[A-Za-z0-9._~/-]*$ ]] || { err "路径含非法字符"; return 1; }
@@ -1862,8 +1862,8 @@ add_vmess() {
 
 add_vless() {
   local t net sec port id flow="" d path="" gsvc="" tag sid="" ib m='{}'
-  choose t "传输方式" "TCP" "WebSocket" "gRPC" || return
-  case $t in 1) net=tcp ;; 2) net=ws ;; 3) net=grpc ;; esac
+  choose t "传输方式" "TCP" "WebSocket" "gRPC" "XHTTP" || return
+  case $t in 1) net=tcp ;; 2) net=ws ;; 3) net=grpc ;; 4) net=xhttp ;; esac
   if [ "$net" = ws ]; then
     sec=tls
   else
@@ -1888,6 +1888,7 @@ add_vless() {
   esac
   case $net in
     ws) ask_ws_path path || return ;;
+    xhttp) ask_ws_path path "XHTTP 路径" || return ;;
     grpc) ask_grpc_name gsvc || return ;;
   esac
   [ "$net" = tcp ] && flow=xtls-rprx-vision
@@ -1898,6 +1899,7 @@ add_vless() {
      users:[({uuid:$id} + (if $flow!="" then {flow:$flow} else {} end))]}')
   [ "$net" = ws ] && ib=$(jq -c --arg p "$path" '.["ws-path"]=$p' <<<"$ib")
   [ "$net" = grpc ] && ib=$(jq -c --arg s "$gsvc" '.["grpc-service-name"]=$s' <<<"$ib")
+  [ "$net" = xhttp ] && ib=$(jq -c --arg p "$path" '.["xhttp-config"]={path:$p}' <<<"$ib")
   case $sec in
     reality)
       ib=$(jq -c --arg d "$d:443" --arg s "$d" --arg k "$RPRIV" --arg i "$sid" '
@@ -2066,17 +2068,17 @@ add_hy2() {
 # ── 分享链接 ──
 link_of() {
   local tag=$1 host=$2 sfx=${3:-}
-  local ty port cred flow net sec sni sid pbk obfs obfs_pw key cipher user tr mh mode wsp gsvc aead hop q pin name uh vj
+  local ty port cred flow net sec sni sid pbk obfs obfs_pw key cipher user tr mh mode wsp gsvc aead hop xpath q pin name uh vj
   {
     read -r ty; read -r port; read -r cred; read -r flow; read -r net; read -r sec; read -r sni; read -r sid
     read -r pbk; read -r obfs; read -r obfs_pw; read -r key; read -r cipher; read -r user; read -r tr; read -r mh
-    read -r mode; read -r wsp; read -r gsvc; read -r aead; read -r hop
+    read -r mode; read -r wsp; read -r gsvc; read -r aead; read -r hop; read -r xpath
   } < <(jq -rs --arg t "$tag" '
     (.[0].listeners[]|select(.name==$t)) as $i | (.[1][$t] // {}) as $x
     | [ $i.type, ($i.port|tostring),
         ($i.password // $i.psk // $i.key // (if ($i.users|type)=="object" then (($i.users // {})|to_entries[0].value // "") elif ($i.users|type)=="array" then (($i.users // [])[0].password // ($i.users // [])[0].uuid // "") else "" end)),
         (if ($i.users|type)=="array" then (($i.users // [])[0].flow // "") else "" end),
-        (if $i["ws-path"] then "ws" elif $i["grpc-service-name"] then "grpc" else "tcp" end),
+        (if ($i["xhttp-config"]|type)=="object" then "xhttp" elif $i["ws-path"] then "ws" elif $i["grpc-service-name"] then "grpc" else "tcp" end),
         (if (($i["reality-config"]["private-key"] // "")) != "" then "reality" elif ($i.certificate // "") != "" then "tls" else "none" end),
         (if ($i["reality-config"]|type)=="object" then ($i["reality-config"]["server-names"][0] // "") else ((($i.certificate // "")|split("/")|last // "")|sub("\\.crt$";"")) end),
         ($i["reality-config"]["short-id"][0] // ""), ($x.pbk // ""),
@@ -2085,7 +2087,7 @@ link_of() {
         (if ($i.users|type)=="object" then (($i.users // {})|to_entries[0].key // "") elif ($i.users|type)=="array" then (($i.users // [])[0].username // "") else "" end),
         ($i.transport // ""),
         ((($i.certificate // "")|split("/")|last // "")|sub("\\.crt$";"")),
-        ($i.mode // ""), ($i["ws-path"] // ""), ($i["grpc-service-name"] // ""), ($i["aead-method"] // ""), ($x.hop // "") ] | .[]' "$CFG" "$META")
+        ($i.mode // ""), ($i["ws-path"] // ""), ($i["grpc-service-name"] // ""), ($i["aead-method"] // ""), ($x.hop // ""), ($i["xhttp-config"].path // "") ] | .[]' "$CFG" "$META")
   [ -n "$ty" ] || return 1
   name=$(urlenc "$tag$sfx")
   uh=$host; [[ $host == *:* ]] && uh="[$host]"
@@ -2117,6 +2119,7 @@ link_of() {
       case $net in
         ws)   q+="&type=ws&path=$(urlenc "$wsp")&host=$(urlenc "$sni")" ;;
         grpc) q+="&type=grpc&serviceName=$(urlenc "$gsvc")&mode=gun" ;;
+        xhttp) q+="&type=xhttp&mode=auto&path=$(urlenc "$xpath")"; [ -n "$sni" ] && q+="&host=$(urlenc "$sni")" ;;
         *)    q+="&type=tcp" ;;
       esac
       echo "vless://$cred@$uh:$port?$q#$name" ;;
@@ -2285,6 +2288,7 @@ edit_options() {  # $1=tag：填充 EDIT_OPTS / EDIT_ACTS
   case $proto in
     vless)
       [ "$net" = ws ] && { EDIT_OPTS+=("修改 WebSocket 路径"); EDIT_ACTS+=(path); }
+      [ "$net" = xhttp ] && { EDIT_OPTS+=("修改 XHTTP 路径"); EDIT_ACTS+=(path); }
       [ "$net" = grpc ] && { EDIT_OPTS+=("修改 gRPC 服务名"); EDIT_ACTS+=(gsvc); }
       [ "$sec" = reality ] && { EDIT_OPTS+=("修改伪装域名"); EDIT_ACTS+=(sni); }
       [ "$sec" = tls ] && { EDIT_OPTS+=("更换证书"); EDIT_ACTS+=(cert); }
@@ -2368,14 +2372,18 @@ edit_mode() {
 }
 
 edit_path() {
-  local tag=$1 cur p
-  cur=$(jq -r --arg t "$tag" "$JQ_IB"'.listeners[]|select(.name==$t)|.["ws-path"] // ""' "$CFG")
-  ask p "WebSocket 路径${D}（0=返回）${N}" "$cur"
+  local tag=$1 cur p field label
+  IFS='|' read -r cur field label < <(jq -r --arg t "$tag" "$JQ_IB"'.listeners[]|select(.name==$t)|if (.["xhttp-config"]|type)=="object" then "\(.["xhttp-config"].path // "")|xhttp-config|XHTTP 路径" else "\(.["ws-path"] // "")|ws|WebSocket 路径" end' "$CFG")
+  ask p "${label}${D}（0=返回）${N}" "$cur"
   [ "$p" = 0 ] && return 1
   [[ $p == /* ]] || p="/$p"
   [[ $p =~ ^/[A-Za-z0-9._~/-]*$ ]] || { err "路径含非法字符"; return 1; }
-  jq_commit --arg t "$tag" --arg p "$p" '.listeners |= map(if .name==$t then .["ws-path"]=$p else . end)' || return 1
-  ok "WebSocket 路径已更新"
+  if [ "$field" = xhttp-config ]; then
+    jq_commit --arg t "$tag" --arg p "$p" '.listeners |= map(if .name==$t then .["xhttp-config"].path=$p else . end)' || return 1
+  else
+    jq_commit --arg t "$tag" --arg p "$p" '.listeners |= map(if .name==$t then .["ws-path"]=$p else . end)' || return 1
+  fi
+  ok "${label}已更新"
 }
 
 edit_gsvc() {
