@@ -801,18 +801,21 @@ menu_net() {
     row 监听模式 "$(listen_label "$(cur_listen)")"
     row 出口优先 "$(egress_label "$(egress_get)")"
     row 禁止大陆直连 "$(switch_label cn_enabled)"
+    row "禁止 BT/PT" "$(switch_label bt_enabled)"
     row nftables "$(nft_state) · 端口跳跃 $(hop_count) · 转发规则 $(relay_count)"
     dim "出口优先仅作用于域名解析，直连 IP 不受影响"
     item 1 "监听模式"
     item 2 "出口优先"
     item 3 "禁止大陆直连"
-    item 4 "nftables 转发"
+    item 4 "禁止 BT/PT"
+    item 5 "nftables 转发"
     sel c
     case $c in
       1) choose t "监听模式" "双栈" "仅 IPv4" "仅 IPv6" && set_listen "${lm[t-1]}" ;;
       2) choose t "出口优先" "默认（系统解析）" "优先 IPv4" "优先 IPv6" "仅 IPv4" "仅 IPv6" && set_egress "${eg[t-1]}" ;;
       3) if cn_enabled; then cn_set 0; else cn_set 1; fi ;;
-      4) menu_relay ;;
+      4) if bt_enabled; then bt_set 0; else bt_set 1; fi ;;
+      5) menu_relay ;;
       0) return ;;
       *) err "无效选择" ;;
     esac
@@ -1120,8 +1123,10 @@ nft_state() {
   else echo "已安装 · 无规则"; fi
 }
 
-# ── 防护开关（大陆直连） ──
+# ── 防护开关（大陆直连 / BT） ──
 cn_enabled() { jq -e "$JQ_CN_ON" "$CFG" >/dev/null 2>&1; }
+
+bt_enabled() { jq -e "$JQ_BT_ON" "$CFG" >/dev/null 2>&1; }
 
 switch_label() { if "$1"; then printf '%s已开启%s' "$G" "$N"; else echo "已关闭"; fi; }
 
@@ -1633,6 +1638,9 @@ JQ_IB='
   def ib_hop_kind: (.type=="hysteria2");
 '
 JQ_CN_ON='(.rules // []) | any(. == "SRC-GEOIP,CN,REJECT")'
+JQ_BT_ON='(.rules // []) | any(. == "GEOSITE,category-public-tracker,REJECT")'
+# ── 禁止 BT/PT 规则：公共 tracker（GeoSite）、DHT 引导域名、经典端口 6881-6889 ──
+BT_RULES='["GEOSITE,category-public-tracker,REJECT","DOMAIN,router.bittorrent.com,REJECT","DOMAIN,router.utorrent.com,REJECT","DOMAIN,dht.transmissionbt.com,REJECT","DOMAIN,router.bitcomet.com,REJECT","DOMAIN,dht.libtorrent.org,REJECT","AND,((NETWORK,tcp),(DST-PORT,6881-6889)),REJECT","AND,((NETWORK,udp),(DST-PORT,6881-6889)),REJECT"]'
 # ── 配置字段顺序：cfg_commit 时统一整理（顶层 / 规则 / 监听）──
 CFG_TIDY='
   def pick($ks): . as $o
@@ -2224,6 +2232,33 @@ cn_set() {
   else
     jq_commit '
       if .rules then .rules |= map(select(. != "SRC-GEOIP,CN,REJECT")) else . end' || return 1
+  fi
+  if [ "$on" = 1 ]; then ok "已开启"; else ok "已关闭"; fi
+}
+
+# ── 禁止 BT/PT（公共 tracker 域名 + DHT 引导域名 + 经典端口）──
+bt_geo_ok() { [ -s "$DIR/GeoSite.dat" ] && [ -z "$(find "$DIR/GeoSite.dat" -mtime +30 2>/dev/null)" ]; }
+
+bt_set() {
+  local on=$1
+  if [ "$on" = 1 ]; then
+    if ! bt_geo_ok; then
+      dim "下载 GeoSite.dat…"
+      if fetch_file "$DIR/GeoSite.dat" \
+          https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geosite.dat \
+          https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geosite.dat; then
+        chmod 644 "$DIR/GeoSite.dat"
+      elif [ -s "$DIR/GeoSite.dat" ]; then
+        warn "GeoSite.dat 更新失败，使用本地缓存"
+      else
+        err "下载 GeoSite.dat 失败"; return 1
+      fi
+    fi
+    jq_commit --argjson bt "$BT_RULES" '
+      .rules = ($bt + ((.rules // []) | map(select(. as $r | ($bt | index($r)) | not))))' || return 1
+  else
+    jq_commit --argjson bt "$BT_RULES" '
+      if .rules then .rules |= map(select(. as $r | ($bt | index($r)) | not)) else . end' || return 1
   fi
   if [ "$on" = 1 ]; then ok "已开启"; else ok "已关闭"; fi
 }
