@@ -1604,8 +1604,8 @@ JQ_IB='
   def ib_net: (.streamSettings.method // "raw");
   def ib_sec: (.streamSettings.security // "none");
   def ib_desc: (if .protocol=="vless" then "VLESS·\((.streamSettings.method // "raw")|ascii_upcase)·" + (if .streamSettings.security=="reality" then "REALITY" elif .streamSettings.security=="tls" then "TLS" else "NONE" end) + (if ((.settings.decryption // "none") != "none") then "·ENC" else "" end)
-    elif .protocol=="vmess" then "VMess·\((.streamSettings.method // "raw")|ascii_upcase)·" + (if .streamSettings.security=="tls" then "TLS" else "NONE" end)
-    elif .protocol=="trojan" then "Trojan·\((.streamSettings.method // "raw")|ascii_upcase)·TLS"
+    elif .protocol=="vmess" then "VMess·\((.streamSettings.method // "raw")|ascii_upcase)·" + (if .streamSettings.security=="reality" then "REALITY" elif .streamSettings.security=="tls" then "TLS" else "NONE" end)
+    elif .protocol=="trojan" then "Trojan·\((.streamSettings.method // "raw")|ascii_upcase)·" + (if .streamSettings.security=="reality" then "REALITY" else "TLS" end)
     elif .protocol=="shadowsocks" then "Shadowsocks" else "Hysteria2" end);
   def ib_port_kind: (if .protocol=="hysteria" then "udp" elif .protocol=="shadowsocks" then "both" else "tcp" end);
   def ib_port_disp: (if ib_port_kind == "both" then "tcp+udp" else ib_port_kind end);
@@ -1626,7 +1626,7 @@ CFG_TIDY='
     | (reduce $ks[] as $k ({}; if ($o|has($k)) then . + {($k): $o[$k]} else . end))
     + ($o | with_entries(.key as $k | select(($ks | index($k)) == null)));
   def inb_order: ["listen","port","protocol","settings","streamSettings","tag","sniffing"];
-  def stream_order: ["method","xhttpSettings","wsSettings","grpcSettings","hysteriaSettings","security","realitySettings","tlsSettings","sockopt"];
+  def stream_order: ["method","xhttpSettings","wsSettings","grpcSettings","httpupgradeSettings","hysteriaSettings","security","realitySettings","tlsSettings","sockopt"];
   def tls_order: ["alpn","minVersion","certificates"];
   def sock_order: ["domainStrategy","V6Only"];
   def out_order: ["protocol","settings","tag","streamSettings"];
@@ -1726,11 +1726,20 @@ listen_jq() {
 
 # ── 入站创建 ──
 add_vless() {
-  local t net sec port id flow="" dec=none d path="" ib m tag sid="" tlsmin=1.2
-  choose t "传输方式" "RAW" "XHTTP" || return
-  case $t in 1) net=raw ;; 2) net=xhttp ;; esac
-  choose t "安全类型" "REALITY" "TLS" "Encryption" "TLS + Encryption" || return
-  case $t in 1) sec=reality ;; 2) sec=tls ;; 3) sec=enc ;; 4) sec=tlsenc ;; esac
+  local t net sec port id flow="" dec=none d path="" gsvc="" ib m tag sid="" tlsmin=1.2 alpn='["h2","http/1.1"]'
+  choose t "传输方式" "RAW" "WebSocket" "gRPC" "XHTTP" "HTTPUpgrade" || return
+  case $t in 1) net=raw ;; 2) net=ws ;; 3) net=grpc ;; 4) net=xhttp ;; 5) net=httpupgrade ;; esac
+  case $net in
+    ws|httpupgrade) alpn='["http/1.1"]' ;;
+    grpc) alpn='["h2"]' ;;
+  esac
+  if [ "$net" = ws ] || [ "$net" = httpupgrade ]; then
+    choose t "安全类型" "TLS" "Encryption" "TLS + Encryption" || return
+    case $t in 1) sec=tls ;; 2) sec=enc ;; 3) sec=tlsenc ;; esac
+  else
+    choose t "安全类型" "REALITY" "TLS" "Encryption" "TLS + Encryption" || return
+    case $t in 1) sec=reality ;; 2) sec=tls ;; 3) sec=enc ;; 4) sec=tlsenc ;; esac
+  fi
 
   case $sec in
     reality)
@@ -1756,23 +1765,29 @@ add_vless() {
       ;;
   esac
 
-  if [ "$net" = xhttp ]; then
-    ask path "XHTTP 路径${D}（0=返回）${N}" "/$(openssl rand -hex 4)"
-    [ "$path" = 0 ] && return
-    [[ $path == /* ]] || path=/$path
-    [[ $path =~ ^/[A-Za-z0-9._~/-]*$ ]] || { err "路径含非法字符"; return; }
+  case $net in
+    ws) ask_ws_path path || return ;;
+    httpupgrade) ask_ws_path path "HTTPUpgrade 路径" || return ;;
+    xhttp) ask_ws_path path "XHTTP 路径" || return ;;
+    grpc) ask_grpc_name gsvc || return ;;
+  esac
+  if [ "$net" = raw ] || { [ "$net" = xhttp ] && { [ "$sec" = enc ] || [ "$sec" = tlsenc ]; }; }; then
+    flow=xtls-rprx-vision
   fi
-  if [ "$sec" = enc ] || [ "$sec" = tlsenc ] || [ "$net" = raw ]; then flow=xtls-rprx-vision; fi
 
   id=$(cat /proc/sys/kernel/random/uuid)
   tag="vless-$net-$sec-$port"
 
   ib=$(jq -nc --arg tag "$tag" --argjson port "$port" --arg id "$id" --arg flow "$flow" \
-        --arg dec "$dec" --arg net "$net" '
+        --arg dec "$dec" '
     {tag:$tag, port:$port, protocol:"vless",
-     settings:{users:[({id:$id} + (if $flow!="" then {flow:$flow} else {} end))], decryption:$dec}}
-     + (if $net == "xhttp" then {streamSettings:{method:"xhttp"}} else {} end)')
-  [ "$net" = xhttp ] && ib=$(jq -c --arg p "$path" '.streamSettings.xhttpSettings={path:$p}' <<<"$ib")
+     settings:{users:[({id:$id} + (if $flow!="" then {flow:$flow} else {} end))], decryption:$dec}}')
+  case $net in
+    ws)   ib=$(jq -c --arg p "$path" '.streamSettings={method:"ws", wsSettings:{path:$p}}' <<<"$ib") ;;
+    httpupgrade) ib=$(jq -c --arg p "$path" '.streamSettings={method:"httpupgrade", httpupgradeSettings:{path:$p}}' <<<"$ib") ;;
+    xhttp) ib=$(jq -c --arg p "$path" '.streamSettings={method:"xhttp", xhttpSettings:{path:$p}}' <<<"$ib") ;;
+    grpc) ib=$(jq -c --arg s "$gsvc" '.streamSettings={method:"grpc", grpcSettings:{serviceName:$s}}' <<<"$ib") ;;
+  esac
 
   case $sec in
     reality)
@@ -1782,7 +1797,7 @@ add_vless() {
       m=$(jq -nc --arg p "$RPUB" '{pbk:$p}') ;;
     tls|tlsenc)
       { [ "$net" = raw ] || [ "$sec" = tlsenc ]; } && tlsmin=1.3
-      ib=$(jq -c --argjson t "$(tls_json '["h2","http/1.1"]' "$tlsmin")" \
+      ib=$(jq -c --argjson t "$(tls_json "$alpn" "$tlsmin")" \
         '.streamSettings.security="tls" | .streamSettings.tlsSettings=$t' <<<"$ib")
       if [ "$sec" = tlsenc ]; then
         m=$(jq -nc --arg e "$ENC" '{enc:$e}')
@@ -1795,9 +1810,9 @@ add_vless() {
   commit_inbound "$tag" "$ib" "$m"
 }
 
-ask_ws_path() {
-  local v
-  ask v "WebSocket 路径${D}（0=返回）${N}" "/$(openssl rand -hex 4)"
+ask_ws_path() {  # $1=变量名  [$2=提示标签]
+  local v lb=${2:-WebSocket 路径}
+  ask v "$lb${D}（0=返回）${N}" "/$(openssl rand -hex 4)"
   [ "$v" = 0 ] && return 1
   [[ $v == /* ]] || v="/$v"
   [[ $v =~ ^/[A-Za-z0-9._~/-]*$ ]] || { err "路径含非法字符"; return 1; }
@@ -1813,18 +1828,45 @@ ask_grpc_name() {
 }
 
 add_vmess() {
-  local t net sec port id tag ib path="" gsvc="" alpn='["h2","http/1.1"]'
-  choose t "传输方式" "RAW" "WebSocket" "gRPC" || return
-  case $t in 1) net=raw ;; 2) net=ws ;; 3) net=grpc ;; esac
-  choose t "安全类型" "TLS" "无加密" || return
-  case $t in 1) sec=tls ;; 2) sec=none ;; esac
-  if [ "$sec" = none ] && [ "$net" != raw ]; then err "WebSocket / gRPC 需要 TLS"; return; fi
-  [ "$sec" = tls ] && { pick_cert || return; }
-  [ "$sec" = none ] && warn "明文传输，建议仅内网使用"
-  ask_port port tcp 443 || return
+  local t net sec port id tag ib path="" gsvc="" d sid="" alpn='["h2","http/1.1"]' m='{}'
+  choose t "传输方式" "RAW" "WebSocket" "gRPC" "XHTTP" "HTTPUpgrade" || return
+  case $t in 1) net=raw ;; 2) net=ws ;; 3) net=grpc ;; 4) net=xhttp ;; 5) net=httpupgrade ;; esac
   case $net in
-    ws) ask_ws_path path || return; alpn='["http/1.1"]' ;;
-    grpc) ask_grpc_name gsvc || return; alpn='["h2"]' ;;
+    ws|httpupgrade) alpn='["http/1.1"]' ;;
+    grpc) alpn='["h2"]' ;;
+  esac
+  if [ "$net" = ws ] || [ "$net" = httpupgrade ]; then
+    sec=tls
+  else
+    choose t "安全类型" "TLS" "REALITY" "无加密" || return
+    case $t in 1) sec=tls ;; 2) sec=reality ;; 3) sec=none ;; esac
+    if [ "$sec" = none ] && [ "$net" != raw ]; then err "gRPC / XHTTP 需要 TLS"; return; fi
+  fi
+  case $sec in
+    tls)
+      pick_cert || return
+      ask_port port tcp 443 || return
+      ;;
+    reality)
+      ask_port port tcp 443 || return
+      [ "$port" != 443 ] && warn "建议使用 443 端口"
+      ask d "伪装域名${D}（TLS 1.3，0=返回）${N}" "addons.mozilla.org"
+      [ "$d" = 0 ] && return
+      d=${d#*://}; d=${d%%/*}; d=${d%%:*}
+      valid_name "$d" || { err "域名无效"; return; }
+      gen_reality || { err "REALITY 密钥失败"; return; }
+      sid=$(openssl rand -hex 8)
+      ;;
+    none)
+      warn "明文传输，建议仅内网使用"
+      ask_port port tcp 443 || return
+      ;;
+  esac
+  case $net in
+    ws) ask_ws_path path || return ;;
+    httpupgrade) ask_ws_path path "HTTPUpgrade 路径" || return ;;
+    xhttp) ask_ws_path path "XHTTP 路径" || return ;;
+    grpc) ask_grpc_name gsvc || return ;;
   esac
   id=$(cat /proc/sys/kernel/random/uuid)
   tag="vmess-$net-$sec-$port"
@@ -1832,32 +1874,78 @@ add_vmess() {
     '{tag:$tag, port:$port, protocol:"vmess", settings:{users:[{id:$id}]}}')
   case $net in
     ws)   ib=$(jq -c --arg p "$path" '.streamSettings={method:"ws", wsSettings:{path:$p}}' <<<"$ib") ;;
+    httpupgrade) ib=$(jq -c --arg p "$path" '.streamSettings={method:"httpupgrade", httpupgradeSettings:{path:$p}}' <<<"$ib") ;;
+    xhttp) ib=$(jq -c --arg p "$path" '.streamSettings={method:"xhttp", xhttpSettings:{path:$p}}' <<<"$ib") ;;
     grpc) ib=$(jq -c --arg s "$gsvc" '.streamSettings={method:"grpc", grpcSettings:{serviceName:$s}}' <<<"$ib") ;;
   esac
-  [ "$sec" = tls ] && ib=$(jq -c --argjson t "$(tls_json "$alpn" "1.2")" '.streamSettings.security="tls" | .streamSettings.tlsSettings=$t' <<<"$ib")
-  commit_inbound "$tag" "$ib" '{}'
+  case $sec in
+    tls)
+      ib=$(jq -c --argjson t "$(tls_json "$alpn" "1.2")" '.streamSettings.security="tls" | .streamSettings.tlsSettings=$t' <<<"$ib") ;;
+    reality)
+      ib=$(jq -c --arg t "$d:443" --arg s "$d" --arg k "$RPRIV" --arg i "$sid" '
+        .streamSettings.security="reality"
+        | .streamSettings.realitySettings={target:$t,serverNames:[$s],privateKey:$k,shortIds:[$i]}' <<<"$ib")
+      m=$(jq -nc --arg p "$RPUB" '{pbk:$p}') ;;
+  esac
+  commit_inbound "$tag" "$ib" "$m"
 }
 
 add_trojan() {
-  local t net port pw tag ib path="" gsvc="" alpn='["h2","http/1.1"]'
-  choose t "传输方式" "RAW" "WebSocket" "gRPC" || return
-  case $t in 1) net=raw ;; 2) net=ws ;; 3) net=grpc ;; esac
-  pick_cert || return
-  ask_port port tcp 443 || return
+  local t net sec port pw tag ib path="" gsvc="" d sid="" alpn='["h2","http/1.1"]' m='{}'
+  choose t "传输方式" "RAW" "WebSocket" "gRPC" "XHTTP" "HTTPUpgrade" || return
+  case $t in 1) net=raw ;; 2) net=ws ;; 3) net=grpc ;; 4) net=xhttp ;; 5) net=httpupgrade ;; esac
   case $net in
-    ws) ask_ws_path path || return; alpn='["http/1.1"]' ;;
-    grpc) ask_grpc_name gsvc || return; alpn='["h2"]' ;;
+    ws|httpupgrade) alpn='["http/1.1"]' ;;
+    grpc) alpn='["h2"]' ;;
+  esac
+  if [ "$net" = ws ] || [ "$net" = httpupgrade ]; then
+    sec=tls
+  else
+    choose t "安全类型" "TLS" "REALITY" || return
+    case $t in 1) sec=tls ;; 2) sec=reality ;; esac
+  fi
+  case $sec in
+    tls)
+      pick_cert || return
+      ask_port port tcp 443 || return
+      ;;
+    reality)
+      ask_port port tcp 443 || return
+      [ "$port" != 443 ] && warn "建议使用 443 端口"
+      ask d "伪装域名${D}（TLS 1.3，0=返回）${N}" "addons.mozilla.org"
+      [ "$d" = 0 ] && return
+      d=${d#*://}; d=${d%%/*}; d=${d%%:*}
+      valid_name "$d" || { err "域名无效"; return; }
+      gen_reality || { err "REALITY 密钥失败"; return; }
+      sid=$(openssl rand -hex 8)
+      ;;
+  esac
+  case $net in
+    ws) ask_ws_path path || return ;;
+    httpupgrade) ask_ws_path path "HTTPUpgrade 路径" || return ;;
+    xhttp) ask_ws_path path "XHTTP 路径" || return ;;
+    grpc) ask_grpc_name gsvc || return ;;
   esac
   pw=$(openssl rand -hex 16)
-  tag="trojan-$net-$port"
+  tag="trojan-$net-$sec-$port"
   ib=$(jq -nc --arg tag "$tag" --argjson port "$port" --arg pw "$pw" \
     '{tag:$tag, port:$port, protocol:"trojan", settings:{users:[{password:$pw}]}}')
   case $net in
     ws)   ib=$(jq -c --arg p "$path" '.streamSettings={method:"ws", wsSettings:{path:$p}}' <<<"$ib") ;;
+    httpupgrade) ib=$(jq -c --arg p "$path" '.streamSettings={method:"httpupgrade", httpupgradeSettings:{path:$p}}' <<<"$ib") ;;
+    xhttp) ib=$(jq -c --arg p "$path" '.streamSettings={method:"xhttp", xhttpSettings:{path:$p}}' <<<"$ib") ;;
     grpc) ib=$(jq -c --arg s "$gsvc" '.streamSettings={method:"grpc", grpcSettings:{serviceName:$s}}' <<<"$ib") ;;
   esac
-  ib=$(jq -c --argjson t "$(tls_json "$alpn" "1.2")" '.streamSettings.security="tls" | .streamSettings.tlsSettings=$t' <<<"$ib")
-  commit_inbound "$tag" "$ib" '{}'
+  case $sec in
+    tls)
+      ib=$(jq -c --argjson t "$(tls_json "$alpn" "1.2")" '.streamSettings.security="tls" | .streamSettings.tlsSettings=$t' <<<"$ib") ;;
+    reality)
+      ib=$(jq -c --arg t "$d:443" --arg s "$d" --arg k "$RPRIV" --arg i "$sid" '
+        .streamSettings.security="reality"
+        | .streamSettings.realitySettings={target:$t,serverNames:[$s],privateKey:$k,shortIds:[$i]}' <<<"$ib")
+      m=$(jq -nc --arg p "$RPUB" '{pbk:$p}') ;;
+  esac
+  commit_inbound "$tag" "$ib" "$m"
 }
 
 add_ss() {
@@ -1895,11 +1983,11 @@ add_hy2() {
 
 # ── 分享链接 ──
 link_of() {
-  local tag=$1 host=$2 sfx=${3:-} proto port cred flow sec net path sni sid pbk enc ssm ssp q pin name hop wspath gsvc upass vj
+  local tag=$1 host=$2 sfx=${3:-} proto port cred flow sec net path sni sid pbk enc ssm ssp q pin name hop wspath gsvc upass vj hupath alpn sn
   {
     read -r proto; read -r port; read -r cred; read -r flow; read -r sec; read -r net; read -r path
     read -r sni; read -r sid; read -r pbk; read -r enc; read -r ssm; read -r ssp; read -r hop
-    read -r wspath; read -r gsvc; read -r upass
+    read -r wspath; read -r gsvc; read -r upass; read -r hupath
   } < <(jq -rs --arg t "$tag" '
     (.[0].inbounds[]|select(.tag==$t)) as $i | (.[1][$t] // {}) as $x
     | $i.streamSettings as $s | $i.settings.users[0] as $u
@@ -1911,7 +1999,8 @@ link_of() {
         ($s.realitySettings.shortIds[0] // ""),
         ($x.pbk // ""), ($x.enc // "none"),
         ($i.settings.method // ""), ($i.settings.password // ""), ($x.hop // ""),
-        ($s.wsSettings.path // ""), ($s.grpcSettings.serviceName // ""), ($u.password // "") ] | .[]' "$CFG" "$META")
+        ($s.wsSettings.path // ""), ($s.grpcSettings.serviceName // ""), ($u.password // ""),
+        ($s.httpupgradeSettings.path // "") ] | .[]' "$CFG" "$META")
   [ -n "$proto" ] || return 1
   [[ $host == *:* ]] && host="[$host]"
   name=$(urlenc "$tag$sfx")
@@ -1919,38 +2008,73 @@ link_of() {
     vless)
       q="encryption=$(urlenc "$enc")&security=$sec"
       [ -n "$flow" ] && q+="&flow=$(urlenc "$flow")"
-      if [ "$net" = xhttp ]; then q+="&type=xhttp&mode=auto&path=$(urlenc "$path")"; [ -n "$sni" ] && q+="&host=$(urlenc "$sni")"; else q+="&type=tcp"; fi
+      case $net in
+        xhttp) q+="&type=xhttp&mode=auto&path=$(urlenc "$path")"; [ -n "$sni" ] && q+="&host=$(urlenc "$sni")" ;;
+        ws) q+="&type=ws&path=$(urlenc "$wspath")"; [ -n "$sni" ] && q+="&host=$(urlenc "$sni")" ;;
+        httpupgrade) q+="&type=httpupgrade&path=$(urlenc "$hupath")"; [ -n "$sni" ] && q+="&host=$(urlenc "$sni")" ;;
+        grpc) q+="&type=grpc&serviceName=$(urlenc "$gsvc")&mode=gun" ;;
+        *) q+="&type=tcp" ;;
+      esac
       case $sec in
         reality) q+="&sni=$(urlenc "$sni")&fp=chrome&pbk=$(urlenc "$pbk")&sid=$(urlenc "$sid")&spx=%2F" ;;
         tls)
-          q+="&sni=$(urlenc "$sni")&fp=chrome&alpn=$(urlenc "h2,http/1.1")"
+          alpn="h2,http/1.1"
+          case $net in ws|httpupgrade) alpn="http/1.1" ;; grpc) alpn="h2" ;; esac
+          q+="&sni=$(urlenc "$sni")&fp=chrome&alpn=$(urlenc "$alpn")"
           if is_self "$CERTS/$sni.crt"; then pin=$(cert_pin "$CERTS/$sni.crt"); [ -n "$pin" ] && q+="&pcs=$pin"; fi ;;
       esac
       echo "vless://$cred@$host:$port?$q#$name" ;;
     vmess)
-      vj=$(jq -nc --arg ps "$tag$sfx" --arg add "$host" --argjson port "$port" --arg id "$cred" \
-        --arg net "${net:-raw}" --arg sec "$sec" --arg sni "$sni" --arg pth "$wspath" --arg svc "$gsvc" '
-        {v:"2", ps:$ps, add:$add, port:$port, id:$id, aid:"0", scy:"aes-128-gcm",
-         net:(if $net=="raw" or $net=="" then "tcp" else $net end),
-         type:(if $net=="grpc" then "gun" else "none" end),
-         host:(if $net=="ws" then $sni else "" end),
-         path:(if $net=="ws" then $pth elif $net=="grpc" then $svc else "" end),
-         tls:(if $sec=="tls" then "tls" else "" end),
-         sni:(if $sec=="tls" then $sni else "" end)}
-        + (if $net=="ws" then {alpn:"http/1.1"} elif $net=="grpc" then {alpn:"h2"} else {} end)')
-      if [ "$sec" = tls ] && [ -n "$sni" ] && is_self "$CERTS/$sni.crt"; then
-        vj=$(jq -c '. + {allowInsecure:"true"}' <<<"$vj")
-      fi
-      echo "vmess://$(printf '%s' "$vj" | base64 | tr -d '\n')" ;;
+      if [ "$sec" = reality ]; then
+        sn=""
+        case $net in
+          grpc) sn=$(printf '    network: grpc\n    grpc-opts:\n      grpc-service-name: %s\n' "$gsvc") ;;
+          ws) sn=$(printf '    network: ws\n    ws-opts:\n      path: %s\n' "$wspath") ;;
+          httpupgrade) sn=$(printf '    network: ws\n    ws-opts:\n      path: %s\n      v2ray-http-upgrade: true\n' "$hupath") ;;
+          xhttp) sn=$(printf '    network: xhttp\n    xhttp-opts:\n      path: %s\n' "$path") ;;
+        esac
+        printf '  - name: %s\n    type: vmess\n    server: %s\n    port: %s\n    uuid: %s\n    alterId: 0\n    cipher: auto\n    tls: true\n    servername: %s\n    client-fingerprint: chrome\n    reality-opts:\n      public-key: %s\n      short-id: %s\n%s' \
+          "$tag$sfx" "$host" "$port" "$cred" "$sni" "$pbk" "$sid" "$sn"
+      else
+        vj=$(jq -nc --arg ps "$tag$sfx" --arg add "$host" --argjson port "$port" --arg id "$cred" \
+          --arg net "${net:-raw}" --arg sec "$sec" --arg sni "$sni" --arg pth "$wspath" --arg svc "$gsvc" \
+          --arg xp "$path" --arg hp "$hupath" '
+          {v:"2", ps:$ps, add:$add, port:$port, id:$id, aid:"0", scy:"aes-128-gcm",
+           net:(if $net=="raw" or $net=="" then "tcp" else $net end),
+           type:(if $net=="grpc" then "gun" else "none" end),
+           host:(if $net=="ws" or $net=="httpupgrade" then $sni else "" end),
+           path:(if $net=="ws" then $pth elif $net=="grpc" then $svc elif $net=="xhttp" then $xp elif $net=="httpupgrade" then $hp else "" end),
+           tls:(if $sec=="tls" then "tls" else "" end),
+           sni:(if $sec=="tls" then $sni else "" end)}
+          + (if $net=="ws" or $net=="httpupgrade" then {alpn:"http/1.1"} elif $net=="grpc" then {alpn:"h2"} else {} end)')
+        if [ "$sec" = tls ] && [ -n "$sni" ] && is_self "$CERTS/$sni.crt"; then
+          vj=$(jq -c '. + {allowInsecure:"true"}' <<<"$vj")
+        fi
+        echo "vmess://$(printf '%s' "$vj" | base64 | tr -d '\n')"
+      fi ;;
     trojan)
-      q="sni=$(urlenc "$sni")"
-      [ -n "$sni" ] && is_self "$CERTS/$sni.crt" && q+="&allowInsecure=1"
-      case $net in
-        ws)   q+="&type=ws&path=$(urlenc "$wspath")&host=$(urlenc "$sni")" ;;
-        grpc) q+="&type=grpc&serviceName=$(urlenc "$gsvc")" ;;
-        *)    q+="&type=tcp" ;;
-      esac
-      echo "trojan://$(urlenc "$upass")@$host:$port?$q#$name" ;;
+      if [ "$sec" = reality ]; then
+        sn=""
+        case $net in
+          grpc) sn=$(printf '    network: grpc\n    grpc-opts:\n      grpc-service-name: %s\n' "$gsvc") ;;
+          ws) sn=$(printf '    network: ws\n    ws-opts:\n      path: %s\n' "$wspath") ;;
+          httpupgrade) sn=$(printf '    network: ws\n    ws-opts:\n      path: %s\n      v2ray-http-upgrade: true\n' "$hupath") ;;
+          xhttp) sn=$(printf '    network: xhttp\n    xhttp-opts:\n      path: %s\n' "$path") ;;
+        esac
+        printf '  - name: %s\n    type: trojan\n    server: %s\n    port: %s\n    password: %s\n    sni: %s\n    client-fingerprint: chrome\n    reality-opts:\n      public-key: %s\n      short-id: %s\n%s' \
+          "$tag$sfx" "$host" "$port" "$upass" "$sni" "$pbk" "$sid" "$sn"
+      else
+        q="sni=$(urlenc "$sni")"
+        [ -n "$sni" ] && is_self "$CERTS/$sni.crt" && q+="&allowInsecure=1"
+        case $net in
+          ws)   q+="&type=ws&path=$(urlenc "$wspath")&host=$(urlenc "$sni")" ;;
+          httpupgrade) q+="&type=httpupgrade&path=$(urlenc "$hupath")&host=$(urlenc "$sni")" ;;
+          xhttp) q+="&type=xhttp&path=$(urlenc "$path")" ;;
+          grpc) q+="&type=grpc&serviceName=$(urlenc "$gsvc")" ;;
+          *)    q+="&type=tcp" ;;
+        esac
+        echo "trojan://$(urlenc "$upass")@$host:$port?$q#$name"
+      fi ;;
     shadowsocks)
       echo "ss://$(urlenc "$ssm"):$(urlenc "$ssp")@$host:$port#$name" ;;
     hysteria)
@@ -1966,12 +2090,12 @@ link_of() {
 }
 
 show_link() {
-  local tag=$1 mode ty desc port mh hop h hs=() sfx
-  IFS=$'\t' read -r mode ty desc port mh hop < <(jq -rs --arg t "$tag" "$JQ_IB$LMODE_DEF"'
+  local tag=$1 mode ty desc port mh hop sec h hs=() sfx
+  IFS=$'\x1f' read -r mode ty desc port mh hop sec < <(jq -rs --arg t "$tag" "$JQ_IB$LMODE_DEF"'
     (.[1] // {}) as $m | .[0].inbounds[]|select(.tag==$t) |
     [ lmode, ib_kind, ib_desc, "\(ib_port)/\(ib_port_disp)",
       (if ib_sec == "reality" then "" else (ib_cert | split("/") | last // "" | sub("\\.crt$"; "")) end),
-      ($m[$t].hop // "") ] | join("\t")' "$CFG" "$META")
+      ($m[$t].hop // ""), ib_sec ] | join("\u001f")' "$CFG" "$META")
   [ -n "$mode" ] || { err "未找到入站"; return 1; }
   [ "${2:-}" = new ] && { ok "已创建"; rule; }
   kv 名称 "$tag"
@@ -1987,6 +2111,9 @@ show_link() {
     case $mode in v4) hs=($IP4) ;; v6) hs=($IP6) ;; *) hs=($IP4 $IP6) ;; esac
     [ ${#hs[@]} -gt 0 ] || hs=(YOUR_IP)
   fi
+  case $ty in
+    vmess|trojan) [ "$sec" = reality ] && inf "mihomo 客户端配置" ;;
+  esac
   for h in "${hs[@]}"; do
     sfx=
     if [ ${#hs[@]} -gt 1 ]; then
@@ -2160,23 +2287,38 @@ edit_options() {  # $1=tag：填充 EDIT_OPTS / EDIT_ACTS
   EDIT_OPTS=("修改端口"); EDIT_ACTS=(port)
   case $proto in
     vless)
-      [ "$net" = xhttp ] && { EDIT_OPTS+=("修改 XHTTP 路径"); EDIT_ACTS+=(path); }
+      case $net in
+        ws) EDIT_OPTS+=("修改 WebSocket 路径"); EDIT_ACTS+=(path) ;;
+        httpupgrade) EDIT_OPTS+=("修改 HTTPUpgrade 路径"); EDIT_ACTS+=(path) ;;
+        xhttp) EDIT_OPTS+=("修改 XHTTP 路径"); EDIT_ACTS+=(path) ;;
+        grpc) EDIT_OPTS+=("修改 gRPC 服务名"); EDIT_ACTS+=(gsvc) ;;
+      esac
       [ "$sec" = reality ] && { EDIT_OPTS+=("修改伪装域名"); EDIT_ACTS+=(sni); }
-      [ "$sec" = tls ] && { EDIT_OPTS+=("更换证书"); EDIT_ACTS+=(cert); }
+      { [ "$sec" = tls ] || [ "$sec" = tlsenc ]; } && { EDIT_OPTS+=("更换证书"); EDIT_ACTS+=(cert); }
       [ "$dec" != none ] && { EDIT_OPTS+=("重置加密密钥"); EDIT_ACTS+=(enc); }
       EDIT_OPTS+=("重置 UUID"); EDIT_ACTS+=(uuid)
       ;;
     shadowsocks) EDIT_OPTS+=("重置密码"); EDIT_ACTS+=(pw) ;;
     vmess)
-      [ "$net" = ws ] && { EDIT_OPTS+=("修改 WebSocket 路径"); EDIT_ACTS+=(path); }
-      [ "$net" = grpc ] && { EDIT_OPTS+=("修改 gRPC 服务名"); EDIT_ACTS+=(gsvc); }
+      case $net in
+        ws) EDIT_OPTS+=("修改 WebSocket 路径"); EDIT_ACTS+=(path) ;;
+        httpupgrade) EDIT_OPTS+=("修改 HTTPUpgrade 路径"); EDIT_ACTS+=(path) ;;
+        xhttp) EDIT_OPTS+=("修改 XHTTP 路径"); EDIT_ACTS+=(path) ;;
+        grpc) EDIT_OPTS+=("修改 gRPC 服务名"); EDIT_ACTS+=(gsvc) ;;
+      esac
+      [ "$sec" = reality ] && { EDIT_OPTS+=("修改伪装域名"); EDIT_ACTS+=(sni); }
       [ "$sec" = tls ] && { EDIT_OPTS+=("更换证书"); EDIT_ACTS+=(cert); }
       EDIT_OPTS+=("重置 UUID"); EDIT_ACTS+=(uuid)
       ;;
     trojan)
-      [ "$net" = ws ] && { EDIT_OPTS+=("修改 WebSocket 路径"); EDIT_ACTS+=(path); }
-      [ "$net" = grpc ] && { EDIT_OPTS+=("修改 gRPC 服务名"); EDIT_ACTS+=(gsvc); }
-      EDIT_OPTS+=("更换证书"); EDIT_ACTS+=(cert)
+      case $net in
+        ws) EDIT_OPTS+=("修改 WebSocket 路径"); EDIT_ACTS+=(path) ;;
+        httpupgrade) EDIT_OPTS+=("修改 HTTPUpgrade 路径"); EDIT_ACTS+=(path) ;;
+        xhttp) EDIT_OPTS+=("修改 XHTTP 路径"); EDIT_ACTS+=(path) ;;
+        grpc) EDIT_OPTS+=("修改 gRPC 服务名"); EDIT_ACTS+=(gsvc) ;;
+      esac
+      if [ "$sec" = reality ]; then EDIT_OPTS+=("修改伪装域名"); EDIT_ACTS+=(sni)
+      else EDIT_OPTS+=("更换证书"); EDIT_ACTS+=(cert); fi
       EDIT_OPTS+=("重置密码"); EDIT_ACTS+=(pw)
       ;;
     hysteria)
@@ -2190,13 +2332,16 @@ edit_options() {  # $1=tag：填充 EDIT_OPTS / EDIT_ACTS
 
 edit_path() {
   local tag=$1 cur path field label
-  IFS='|' read -r cur field label < <(jq -r --arg t "$tag" "$JQ_IB"'.inbounds[]|select(.tag==$t)|if .streamSettings.method=="ws" then "\(.streamSettings.wsSettings.path // "")|wsSettings|WebSocket 路径" else "\(.streamSettings.xhttpSettings.path // "")|xhttpSettings|XHTTP 路径" end' "$CFG")
+  IFS='|' read -r cur field label < <(jq -r --arg t "$tag" "$JQ_IB"'.inbounds[]|select(.tag==$t)|.streamSettings.method as $m
+    | if $m=="ws" then "\(.streamSettings.wsSettings.path // "")|wsSettings|WebSocket 路径"
+      elif $m=="httpupgrade" then "\(.streamSettings.httpupgradeSettings.path // "")|httpupgradeSettings|HTTPUpgrade 路径"
+      else "\(.streamSettings.xhttpSettings.path // "")|xhttpSettings|XHTTP 路径" end' "$CFG")
   ask path "${label}${D}（0=返回）${N}" "$cur"
   [ "$path" = 0 ] && return 1
   [[ $path == /* ]] || path=/$path
   [[ $path =~ ^/[A-Za-z0-9._~/-]*$ ]] || { err "路径含非法字符"; return 1; }
   jq_commit --arg t "$tag" --arg f "$field" --arg p "$path" '.inbounds |= map(if .tag==$t then .streamSettings[$f].path=$p else . end)' || return 1
-  ok "路径已更新"
+  ok "${label}已更新"
 }
 
 edit_gsvc() {
