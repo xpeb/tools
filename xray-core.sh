@@ -2135,8 +2135,8 @@ JQ_IB='
   def ib_port_disp: (if ib_port_kind == "both" then "tcp+udp" else ib_port_kind end);
   def ib_cert: (.streamSettings.tlsSettings.certificates[0].certificateFile // "");
   def ib_set_cert($c;$k): .streamSettings.tlsSettings.certificates = [{certificateFile:$c,keyFile:$k}];
-  def ib_set_uuid($v): .settings.users[0].id = $v;
-  def ib_set_pw($v): (if .protocol=="shadowsocks" then .settings.password=$v elif .protocol=="trojan" then .settings.users[0].password=$v else .settings.users[0].auth=$v end);
+  def ib_set_uuid($v): .settings.clients[0].id = $v;
+  def ib_set_pw($v): (if .protocol=="shadowsocks" then .settings.password=$v elif .protocol=="trojan" then .settings.clients[0].password=$v else .settings.clients[0].auth=$v end);
   def ib_method: .settings.method;
   def ib_set_method($m): .settings.method=$m;
   def ib_pw_kind: "";
@@ -2148,12 +2148,11 @@ CERT_REFS_JQ='[.inbounds[].streamSettings.tlsSettings.certificates[]?.certificat
 # ── 配置字段顺序：cfg_commit 时统一整理（顶层 / 路由规则 / 入站 / streamSettings / 出站）──
 CFG_TIDY='
   def pick($ks): . as $o
-    | (reduce $ks[] as $k ({}; if ($o|has($k)) then . + {($k): $o[$k]} else . end))
-    + ($o | with_entries(.key as $k | select(($ks | index($k)) == null)));
+    | reduce $ks[] as $k ({}; if ($o|has($k)) then . + {($k): $o[$k]} else . end);
   def inb_order: ["listen","port","protocol","settings","streamSettings","tag","sniffing"];
   def stream_order: ["method","xhttpSettings","wsSettings","grpcSettings","httpupgradeSettings","hysteriaSettings","security","realitySettings","tlsSettings","sockopt"];
   def tls_order: ["alpn","minVersion","certificates"];
-  def sock_order: ["domainStrategy","V6Only"];
+  def sock_order: ["domainStrategy","v6only"];
   def out_order: ["protocol","settings","tag","streamSettings"];
   def rule_rank: if ((.protocol // []) | index("bittorrent")) then 0
     elif ((.sourceIP // []) | index("geoip:cn")) then 1 else 2 end;
@@ -2173,7 +2172,7 @@ CFG_TIDY='
     | pick(["log","routing","inbounds","outbounds"]);
 '
 
-LMODE_DEF='def lmode: if .streamSettings.sockopt.V6Only == true then "v6"
+LMODE_DEF='def lmode: if .streamSettings.sockopt.v6only == true then "v6"
   elif .listen == "::" then "dual" else "v4" end; '
 LISTEN_TIDY='(if (.streamSettings.sockopt // null) == {} then del(.streamSettings.sockopt) else . end)
   | (if (.streamSettings // null) == {} then del(.streamSettings) else . end)'
@@ -2260,10 +2259,10 @@ tls_json() { # $1=alpn  $2=最低 TLS 版本（留空/1.2、默认 alpn 均不�
 }
 
 listen_jq() {
-  local l='::' v='del(.streamSettings.sockopt.V6Only)'
+  local l='::' v='del(.streamSettings.sockopt.v6only)'
   case $1 in
     v4) l='0.0.0.0' ;;
-    v6) v='.streamSettings.sockopt.V6Only=true' ;;
+    v6) v='.streamSettings.sockopt.v6only=true' ;;
   esac
   echo ".listen=\"$l\" | $v | $LISTEN_TIDY"
 }
@@ -2336,7 +2335,7 @@ add_vless() {
   ib=$(jq -nc --arg tag "$tag" --argjson port "$port" --arg id "$id" --arg flow "$flow" \
     --arg dec "$dec" '
     {tag:$tag, port:$port, protocol:"vless",
-     settings:{users:[({id:$id} + (if $flow!="" then {flow:$flow} else {} end))], decryption:$dec}}')
+     settings:{clients:[({id:$id} + (if $flow!="" then {flow:$flow} else {} end))], decryption:$dec}}')
   case $net in
     ws) ib=$(jq -c --arg p "$path" '.streamSettings={method:"ws", wsSettings:{path:$p}}' <<<"$ib") ;;
     httpupgrade) ib=$(jq -c --arg p "$path" '.streamSettings={method:"httpupgrade", httpupgradeSettings:{path:$p}}' <<<"$ib") ;;
@@ -2446,7 +2445,7 @@ add_vmess() {
   id=$(cat /proc/sys/kernel/random/uuid)
   tag="vmess-$net-$sec-$port"
   ib=$(jq -nc --arg tag "$tag" --argjson port "$port" --arg id "$id" \
-    '{tag:$tag, port:$port, protocol:"vmess", settings:{users:[{id:$id}]}}')
+    '{tag:$tag, port:$port, protocol:"vmess", settings:{clients:[{id:$id}]}}')
   case $net in
     ws) ib=$(jq -c --arg p "$path" '.streamSettings={method:"ws", wsSettings:{path:$p}}' <<<"$ib") ;;
     httpupgrade) ib=$(jq -c --arg p "$path" '.streamSettings={method:"httpupgrade", httpupgradeSettings:{path:$p}}' <<<"$ib") ;;
@@ -2513,7 +2512,7 @@ add_trojan() {
   pw=$(openssl rand -hex 16)
   tag="trojan-$net-$sec-$port"
   ib=$(jq -nc --arg tag "$tag" --argjson port "$port" --arg pw "$pw" \
-    '{tag:$tag, port:$port, protocol:"trojan", settings:{users:[{password:$pw}]}}')
+    '{tag:$tag, port:$port, protocol:"trojan", settings:{clients:[{password:$pw}]}}')
   case $net in
     ws) ib=$(jq -c --arg p "$path" '.streamSettings={method:"ws", wsSettings:{path:$p}}' <<<"$ib") ;;
     xhttp) ib=$(jq -c --arg p "$path" '.streamSettings={method:"xhttp", xhttpSettings:{path:$p}}' <<<"$ib") ;;
@@ -2569,7 +2568,7 @@ add_hy2() {
   ib=$(jq -nc --arg tag "$tag" --argjson port "$port" --arg a "$auth" \
     --argjson tls "$(tls_json '[]')" '
     {tag:$tag, port:$port, protocol:"hysteria",
-     settings:{version:2,users:[{auth:$a}]},
+     settings:{version:2,clients:[{auth:$a}]},
      streamSettings:{method:"hysteria",security:"tls",tlsSettings:$tls,
                      hysteriaSettings:{version:2}}}')
   commit_inbound "$tag" "$ib" '{}'
@@ -2599,7 +2598,7 @@ link_of() {
     read -r hupath
   } < <(jq -rs --arg t "$tag" '
     (.[0].inbounds[]|select(.tag==$t)) as $i | (.[1][$t] // {}) as $x
-    | $i.streamSettings as $s | $i.settings.users[0] as $u
+    | $i.streamSettings as $s | $i.settings.clients[0] as $u
     | [ $i.protocol, ($i.port|tostring),
         ($u.id // $u.auth // ""), ($u.flow // ""),
         ($s.security // "none"), ($s.method // ""), ($s.xhttpSettings.path // ""),
@@ -2656,7 +2655,7 @@ link_of() {
           httpupgrade) sn=$(printf '    network: ws\n    ws-opts:\n      path: %s\n      v2ray-http-upgrade: true\n' "$hupath") ;;
           xhttp) sn=$(printf '    network: xhttp\n    xhttp-opts:\n      path: %s\n' "$path") ;;
         esac
-        printf '  - name: %s\n    type: vmess\n    server: %s\n    port: %s\n    uuid: %s\n    alterId: 0\n    cipher: auto\n    tls: true\n    servername: %s\n    client-fingerprint: chrome\n    reality-opts:\n      public-key: %s\n      short-id: %s\n%s' \
+        printf '  - name: %s\n    type: vmess\n    server: %s\n    port: %s\n    uuid: %s\n    cipher: auto\n    tls: true\n    servername: %s\n    client-fingerprint: chrome\n    reality-opts:\n      public-key: %s\n      short-id: %s\n%s' \
           "$tag$sfx" "$host" "$port" "$cred" "$sni" "$pbk" "$sid" "$sn"
       else
         vj=$(jq -nc --arg ps "$tag$sfx" --arg add "$host" --argjson port "$port" --arg id "$cred" \
@@ -2940,7 +2939,7 @@ edit_summary() { # $1=tag：打印当前摘要（screen 之后调用）
       (if .protocol=="shadowsocks" then ["加密方式", .settings.method] else empty end),
       (if ((.settings.decryption // "none") != "none") then ["加密", "已启用"] else empty end),
       (if .protocol=="hysteria" then ["端口跳跃", ($m.hop // "" | if . == "" then "关闭" else . end)] else empty end),
-      (if ((.settings.users[0].flow // "") != "") then ["流控", .settings.users[0].flow] else empty end)
+      (if ((.settings.clients[0].flow // "") != "") then ["流控", .settings.clients[0].flow] else empty end)
     | @tsv' "$CFG" "$META")
   return 0
 }

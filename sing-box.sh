@@ -2154,8 +2154,7 @@ ROUTE_DEF='def route_clean: (if (.rules // []) == [] then del(.rules) else . end
 # ── 配置字段顺序：cfg_commit 时统一整理（顶层 / dns / route / 入站 / tls）──
 CFG_TIDY='
   def pick($ks): . as $o
-    | (reduce $ks[] as $k ({}; if ($o|has($k)) then . + {($k): $o[$k]} else . end))
-    + ($o | with_entries(.key as $k | select(($ks | index($k)) == null)));
+    | reduce $ks[] as $k ({}; if ($o|has($k)) then . + {($k): $o[$k]} else . end);
   def ib_order: ["type","tag","listen","listen_port","users","network","version","psk","mode","method","password","obfs","up_mbps","down_mbps","tls","transport"];
   def tls_order: ["enabled","server_name","alpn","min_version","certificate_path","key_path","reality"];
   def rule_rank: if (.action // "") == "sniff" then 0
@@ -2166,7 +2165,7 @@ CFG_TIDY='
     | (if .route then .route |= pick(["rules","rule_set"]) else . end)
     | (if .dns then .dns |= pick(["strategy"]) else . end)
     | (if .inbounds then .inbounds |= map((if .tls then .tls |= pick(tls_order) else . end) | pick(ib_order)) else . end)
-    | pick(["log","dns","inbounds","outbounds","route"]);
+    | pick(["log","dns","inbounds","route"]);
 '
 CERT_REFS_JQ='[.inbounds[].tls.certificate_path?]'
 
@@ -2711,7 +2710,7 @@ link_of() {
           ws) sn=$(printf '    network: ws\n    ws-opts:\n      path: %s\n' "$path") ;;
           httpupgrade) sn=$(printf '    network: ws\n    ws-opts:\n      path: %s\n      v2ray-http-upgrade: true\n' "$path") ;;
         esac
-        printf '  - name: %s\n    type: vmess\n    server: %s\n    port: %s\n    uuid: %s\n    alterId: 0\n    cipher: auto\n    tls: true\n    servername: %s\n    client-fingerprint: chrome\n    reality-opts:\n      public-key: %s\n      short-id: %s\n%s' \
+        printf '  - name: %s\n    type: vmess\n    server: %s\n    port: %s\n    uuid: %s\n    cipher: auto\n    tls: true\n    servername: %s\n    client-fingerprint: chrome\n    reality-opts:\n      public-key: %s\n      short-id: %s\n%s' \
           "$tag$sfx" "$host" "$port" "$cred" "$sni" "$pbk" "$sid" "$sn"
       else
         vj=$(jq -nc --arg ps "$tag$sfx" --arg add "$host" --argjson port "$port" --arg id "$cred" \

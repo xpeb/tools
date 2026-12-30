@@ -2161,8 +2161,7 @@ BT_RULES='["GEOSITE,category-public-tracker,REJECT","DOMAIN,router.bittorrent.co
 # ── 配置字段顺序：cfg_commit 时统一整理（顶层 / 规则 / 监听）──
 CFG_TIDY='
   def pick($ks): . as $o
-    | (reduce $ks[] as $k ({}; if ($o|has($k)) then . + {($k): $o[$k]} else . end))
-    + ($o | with_entries(.key as $k | select(($ks | index($k)) == null)));
+    | reduce $ks[] as $k ({}; if ($o|has($k)) then . + {($k): $o[$k]} else . end);
   def ib_order: ["name","type","port","listen","cipher","password","psk","version","mode","key","aead-method","transport","users","decryption","obfs","obfs-password","up","down","certificate","private-key","ws-path","grpc-service-name","xhttp-config","reality-config","network"];
   def rule_rank: if (.|startswith("SRC-GEOIP")) then 0 elif (.|startswith("MATCH")) then 2 else 1 end;
   def cfg_tidy:
@@ -2812,7 +2811,7 @@ link_of() {
           grpc) sn=$(printf '    network: grpc\n    grpc-opts:\n      grpc-service-name: %s\n' "$gsvc") ;;
           ws) sn=$(printf '    network: ws\n    ws-opts:\n      path: %s\n' "$wsp") ;;
         esac
-        printf '  - name: %s\n    type: vmess\n    server: %s\n    port: %s\n    uuid: %s\n    alterId: 0\n    cipher: auto\n    tls: true\n    servername: %s\n    client-fingerprint: chrome\n    reality-opts:\n      public-key: %s\n      short-id: %s\n%s' \
+        printf '  - name: %s\n    type: vmess\n    server: %s\n    port: %s\n    uuid: %s\n    cipher: auto\n    tls: true\n    servername: %s\n    client-fingerprint: chrome\n    reality-opts:\n      public-key: %s\n      short-id: %s\n%s' \
           "$tag$sfx" "$host" "$port" "$cred" "$sni" "$pbk" "$sid" "$sn"
       else
         vj=$(jq -nc --arg ps "$tag$sfx" --arg add "$host" --argjson port "$port" --arg id "$cred" \
