@@ -40,7 +40,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/xpeb/tools/main/vps.sh)     
 
 > `tsubasa-server` / `tsubasa-client` 只用于单个应用的 UDP（如 WireGuard、游戏），不做 TCP 加速；需要 TCP 走流模式时用 `tsubasa-tun`（服务端 `-streams`）+ yamabiko 客户端。
 >
-> `tsubasa-tun` 需要 `/dev/net/tun`；`-gateway` / `-firewall` 依赖 `nftables`（或 `iptables`），脚本会自动安装依赖并校验配置，热重载失败时自动回滚。
+> `tsubasa-tun` 需要 `/dev/net/tun`；`-gateway` / `-firewall` 依赖 `nftables`（或 `iptables`），脚本会自动安装依赖并校验配置，热重载失败时自动回滚。下载内核时强制校验发布签名（Ed25519，公钥与 tsubasa 源码一致）与 SHA256；UDP 转发类服务可在服务管理中切换为以非 root 运行（systemd DynamicUser / OpenRC 专用用户 + 最小权限）。
 
 ## 运维工具
 

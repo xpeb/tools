@@ -19,6 +19,8 @@ export DEBIAN_FRONTEND=noninteractive
 # ── 常量 ──
 CORE_SCRIPT=tsubasa.sh
 CORE_REPO=AFK-in-RL/tsubasa
+# 发布签名公钥（Ed25519，与 tsubasa 源码 internal/update/update.go 中 author 一致）
+CORE_PUBKEY='MCowBQYDK2VwAyEA7tXwC482GPdghpxmsA3+QikhSb1YNlTJG3cONZZF/pc='
 CORE_DOC=https://github.com/AFK-in-RL/tsubasa
 DIR=/etc/tsubasa
 BIN_DIR=/usr/local/bin
@@ -31,6 +33,8 @@ CLI_ENV=$DIR/client.env
 MID_CFG=$DIR/middle.toml
 PEERS_CFG=$DIR/peers.toml
 PREV_DIR=$DIR/.prev
+NONROOT_FILE=$DIR/nonroot
+NONROOT_USER=tsubasa
 BINS=(tsubasa-tun tsubasa-server tsubasa-client tsubasa-middle)
 
 # ── 通用状态 ──
@@ -271,13 +275,13 @@ pkg() {
 }
 
 deps() {
-  local c need=0 pk=(curl tar ca-certificates iproute2 nftables)
-  for c in curl tar ip sha256sum nft sysctl; do command -v "$c" >/dev/null 2>&1 || need=1; done
+  local c need=0 pk=(curl tar ca-certificates iproute2 nftables openssl)
+  for c in curl tar ip sha256sum nft sysctl openssl; do command -v "$c" >/dev/null 2>&1 || need=1; done
   [ $need = 0 ] && return 0
   if ! command -v sysctl >/dev/null 2>&1 && [ "$PM" = apt ]; then pk+=(procps); fi
   dim "安装依赖…"
   if ! pkg "${pk[@]}"; then
-    pkg curl tar ca-certificates iproute2 || {
+    pkg curl tar ca-certificates iproute2 openssl || {
       err "依赖安装失败"
       exit 1
     }
@@ -677,6 +681,7 @@ openrc_up() { # OpenRC：状态 started 且进程确实在运行（supervise-dae
     c=$(cat "/proc/$p/task/$p/children" 2>/dev/null)
     c=${c%% *}
     [ -n "$c" ] || return 1
+    grep -q '^State:[[:space:]]*Z' "/proc/$c/status" 2>/dev/null && return 1
   else
     [ -d "/proc/$p" ] || return 1
   fi
@@ -810,6 +815,85 @@ svc_desc() {
   esac
 }
 
+svc_nonroot() { # 该服务是否配置为非 root 运行
+  [ -f "$NONROOT_FILE" ] && grep -qx "$1" "$NONROOT_FILE" 2>/dev/null
+}
+
+svc_nonroot_set() { # svc 1|0
+  local tmp
+  mkdir -p "$DIR"
+  [ -f "$NONROOT_FILE" ] || : >"$NONROOT_FILE"
+  chmod 600 "$NONROOT_FILE"
+  tmp=$(mktemp "$NONROOT_FILE.XXXXXX") || return 1
+  if [ "$2" = 1 ]; then
+    {
+      grep -vx "$1" "$NONROOT_FILE" 2>/dev/null
+      echo "$1"
+    } >"$tmp"
+  else
+    grep -vx "$1" "$NONROOT_FILE" 2>/dev/null >"$tmp" || true
+  fi
+  chmod 600 "$tmp"
+  mv -f "$tmp" "$NONROOT_FILE"
+}
+
+nonroot_user_ensure() { # OpenRC 需要真实系统用户
+  if ! id "$NONROOT_USER" >/dev/null 2>&1; then
+    if [ -f /etc/alpine-release ] && command -v adduser >/dev/null 2>&1; then
+      addgroup -S "$NONROOT_USER" >/dev/null 2>&1 || true
+      adduser -S -D -G "$NONROOT_USER" -s /sbin/nologin "$NONROOT_USER" >/dev/null 2>&1 || true
+      rmdir "/home/$NONROOT_USER" 2>/dev/null || true
+    elif command -v useradd >/dev/null 2>&1; then
+      useradd --system --no-create-home --shell /usr/sbin/nologin --user-group "$NONROOT_USER" >/dev/null 2>&1 || true
+    fi
+  fi
+  id "$NONROOT_USER" >/dev/null 2>&1
+}
+
+openrc_nonroot_perms() { # OpenRC：非 root 服务需要的文件权限（配置/日志可读）
+  local svc f g any=0
+  for svc in tsubasa-server tsubasa-client tsubasa-middle; do
+    if svc_nonroot "$svc"; then any=1; fi
+  done
+  if [ $any = 0 ]; then
+    chmod 700 "$DIR" 2>/dev/null || true
+    chgrp root "$DIR" 2>/dev/null || true
+    return 0
+  fi
+  nonroot_user_ensure || {
+    err "无法创建非 root 用户 $NONROOT_USER"
+    return 1
+  }
+  chgrp "$NONROOT_USER" "$DIR" 2>/dev/null || true
+  chmod 750 "$DIR"
+  for svc in tsubasa-server tsubasa-client tsubasa-middle; do
+    case $svc in
+      tsubasa-server) f=$SRV_CFG ;;
+      tsubasa-middle) f=$MID_CFG ;;
+      tsubasa-client) f=$CLI_CFG ;;
+    esac
+    if svc_nonroot "$svc"; then
+      for g in "$f" "$CLI_ENV"; do
+        [ "$svc" = tsubasa-client ] || [ "$g" = "$f" ] || continue
+        [ -f "$g" ] || continue
+        chgrp "$NONROOT_USER" "$g" 2>/dev/null || true
+        chmod 640 "$g"
+      done
+      touch "/var/log/$svc.log" 2>/dev/null || true
+      chown "$NONROOT_USER:$NONROOT_USER" "/var/log/$svc.log" 2>/dev/null || true
+      chmod 640 "/var/log/$svc.log" 2>/dev/null || true
+    else
+      for g in "$f" "$CLI_ENV"; do
+        [ "$svc" = tsubasa-client ] || [ "$g" = "$f" ] || continue
+        [ -f "$g" ] || continue
+        chown root:root "$g" 2>/dev/null || true
+        chmod 600 "$g"
+      done
+    fi
+  done
+  return 0
+}
+
 write_units() {
   local svc exec desc u
   if [ "$INIT" = systemd ]; then
@@ -819,7 +903,27 @@ write_units() {
       u=/etc/systemd/system/$svc.service
       {
         printf '[Unit]\nDescription=%s\nDocumentation=%s\nAfter=network-online.target\nWants=network-online.target\n\n' "$desc" "$CORE_DOC"
-        printf '[Service]\nType=exec\nExecStart=%s\n' "$exec"
+        printf '[Service]\nType=exec\n'
+        if [ "$svc" != tsubasa-tun ] && svc_nonroot "$svc"; then
+          case $svc in
+            tsubasa-server)
+              # shellcheck disable=SC2016 # ${CREDENTIALS_DIRECTORY} 由 systemd 在运行时展开
+              printf 'ExecStart=%s -config ${CREDENTIALS_DIRECTORY}/server.toml\n' "$BIN_DIR/$svc"
+              printf 'LoadCredential=server.toml:%s\n' "$SRV_CFG"
+              ;;
+            tsubasa-middle)
+              # shellcheck disable=SC2016 # ${CREDENTIALS_DIRECTORY} 由 systemd 在运行时展开
+              printf 'ExecStart=%s -config ${CREDENTIALS_DIRECTORY}/middle.toml\n' "$BIN_DIR/$svc"
+              printf 'LoadCredential=middle.toml:%s\n' "$MID_CFG"
+              ;;
+            tsubasa-client)
+              printf 'ExecStart=%s\n' "$RUNNER"
+              printf 'LoadCredential=client.env:%s\n' "$CLI_ENV"
+              ;;
+          esac
+        else
+          printf 'ExecStart=%s\n' "$exec"
+        fi
         if [ "$svc" = tsubasa-tun ]; then
           printf "ExecReload=/bin/kill -HUP \$MAINPID\n"
           printf 'Restart=on-failure\nRestartSec=5s\nKillSignal=SIGTERM\nTimeoutStopSec=20s\nLimitNOFILE=1048576\n'
@@ -833,6 +937,11 @@ write_units() {
           printf 'ProtectControlGroups=yes\nRestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK AF_PACKET\n'
           printf 'RestrictNamespaces=yes\nRestrictSUIDSGID=yes\nLockPersonality=yes\nMemoryDenyWriteExecute=yes\n'
           printf 'SystemCallFilter=@system-service\nSystemCallErrorNumber=EPERM\n'
+          if svc_nonroot "$svc"; then
+            printf 'DynamicUser=yes\n'
+            printf 'AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE\n'
+            printf 'CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE\n'
+          fi
         fi
         printf '\n[Install]\nWantedBy=multi-user.target\n'
       } >"$u"
@@ -854,6 +963,9 @@ write_units() {
             *\ *) printf 'command_args="%s"\n' "${exec#* }" ;;
           esac
         fi
+        if [ "$svc" != tsubasa-tun ] && svc_nonroot "$svc"; then
+          printf 'command_user="%s"\ncapabilities="^cap_net_admin,^cap_net_raw,^cap_net_bind_service"\n' "$NONROOT_USER"
+        fi
         printf 'supervisor=supervise-daemon\nrespawn_delay=5\nrespawn_max=0\npidfile="/run/%s.pid"\n' "$svc"
         printf 'output_log="/var/log/%s.log"\nerror_log="/var/log/%s.log"\n' "$svc" "$svc"
         printf 'rc_ulimit="-n 1048576"\n\ndepend() {\n\tneed net\n\tafter firewall\n}\n'
@@ -873,6 +985,7 @@ EOF
       } >"$u"
       chmod 755 "$u"
     done
+    openrc_nonroot_perms || true
   else
     err "未知 init 系统（INIT=$INIT）"
     return 1
@@ -884,7 +997,11 @@ write_runner() {
   cat >"$RUNNER" <<'EOF'
 #!/bin/sh
 set -a
-. /etc/tsubasa/client.env
+envf=/etc/tsubasa/client.env
+if [ -n "${CREDENTIALS_DIRECTORY:-}" ] && [ -f "$CREDENTIALS_DIRECTORY/client.env" ]; then
+  envf="$CREDENTIALS_DIRECTORY/client.env"
+fi
+. "$envf"
 set +a
 exec /usr/local/bin/tsubasa-client $TSUBASA_FLAGS
 EOF
@@ -892,6 +1009,27 @@ EOF
 }
 
 # ── 安装 / 更新内核 ──
+verify_sums_sig() { # sums 文件 sig(base64) 文件 → 0 签名有效
+  local sums=$1 sig=$2 tmp out rc
+  if ! command -v openssl >/dev/null 2>&1; then
+    printf '缺少 openssl，无法校验发布签名\n'
+    return 1
+  fi
+  tmp=$(mktemp -d) || return 1
+  printf -- '-----BEGIN PUBLIC KEY-----\n%s\n-----END PUBLIC KEY-----\n' "$CORE_PUBKEY" >"$tmp/key.pem"
+  if ! base64 -d "$sig" >"$tmp/sig.bin" 2>/dev/null || [ ! -s "$tmp/sig.bin" ]; then
+    printf '签名文件无法解码\n'
+    rm -rf "$tmp"
+    return 1
+  fi
+  out=$(openssl pkeyutl -verify -pubin -inkey "$tmp/key.pem" -rawin -in "$sums" -sigfile "$tmp/sig.bin" 2>&1)
+  rc=$?
+  rm -rf "$tmp"
+  [ $rc = 0 ] && return 0
+  printf '%s\n' "$out" | tail -n 2
+  return 1
+}
+
 core_install() {
   local ver=${1:-} name tmp d b fail=0
   [ -n "$ver" ] || ver=$(latest_tag) || {
@@ -906,21 +1044,34 @@ core_install() {
     rm -rf "$tmp"
     return 1
   fi
-  if fetch_file "$tmp/sums" "https://github.com/$CORE_REPO/releases/download/v$ver/SHA256SUMS-$ver"; then
-    local want got
-    want=$(awk -v n="$name" '{ f=$2; sub(/^\*/, "", f); if (f==n) { print $1; exit } }' "$tmp/sums")
-    if [ -n "$want" ]; then
-      got=$(sha256sum "$tmp/$name" | awk '{print $1}')
-      if [ "$got" != "$want" ]; then
-        err "SHA256 校验失败：$name"
-        rm -rf "$tmp"
-        return 1
-      fi
-    else
-      warn "SHA256SUMS 中无 $name，跳过校验"
-    fi
-  else
-    warn "未能下载 SHA256SUMS-$ver，跳过校验"
+  local want got sigout
+  if ! fetch_file "$tmp/sums" "https://github.com/$CORE_REPO/releases/download/v$ver/SHA256SUMS-$ver"; then
+    err "未能下载 SHA256SUMS-$ver"
+    rm -rf "$tmp"
+    return 1
+  fi
+  if ! fetch_file "$tmp/sums.sig" "https://github.com/$CORE_REPO/releases/download/v$ver/SHA256SUMS-$ver.sig"; then
+    err "未能下载 SHA256SUMS-$ver.sig（无法验证发布签名）"
+    rm -rf "$tmp"
+    return 1
+  fi
+  if ! sigout=$(verify_sums_sig "$tmp/sums" "$tmp/sums.sig"); then
+    err "SHA256SUMS 签名校验失败：发布清单不是 tsubasa 作者签发的，已中止"
+    printf '%s\n' "$sigout" | pipe_say
+    rm -rf "$tmp"
+    return 1
+  fi
+  want=$(awk -v n="$name" '{ f=$2; sub(/^\*/, "", f); if (f==n) { print $1; exit } }' "$tmp/sums")
+  if [ -z "$want" ]; then
+    err "已签名的 SHA256SUMS 中没有 $name"
+    rm -rf "$tmp"
+    return 1
+  fi
+  got=$(sha256sum "$tmp/$name" | awk '{print $1}')
+  if [ "$got" != "$want" ]; then
+    err "SHA256 校验失败：$name"
+    rm -rf "$tmp"
+    return 1
   fi
   if ! tar -xzf "$tmp/$name" -C "$tmp" 2>/dev/null; then
     err "解压失败"
@@ -1740,6 +1891,20 @@ peer_del() { # name
   mv -f "$tmp" "$PEERS_CFG"
 }
 
+peer_rename() { # old new
+  local tmp
+  [ -f "$PEERS_CFG" ] || return 1
+  tmp=$(mktemp "$PEERS_CFG.XXXXXX") || return 1
+  awk -v old="$1" -v new="$2" '
+    /^[ \t]*\[[^]]+\][ \t]*$/ {
+      cur=$0; sub(/^[ \t]*\[/, "", cur); sub(/\].*$/, "", cur)
+      if (cur==old) { print "[" new "]"; next }
+      print; next
+    }
+    { print }
+  ' "$PEERS_CFG" >"$tmp" && chmod 600 "$tmp" && mv -f "$tmp" "$PEERS_CFG"
+}
+
 valid_ip_item() {
   local x=$1 ip
   if [[ $x == */* ]]; then
@@ -1886,7 +2051,7 @@ show_peers() {
 }
 
 peer_edit_menu() { # name
-  local name=$1 c pw ips to ref
+  local name=$1 c pw ips to ref new
   while :; do
     screen "编辑客户端 · $name"
     pw=$(peer_get "$name" password || true)
@@ -1909,6 +2074,7 @@ peer_edit_menu() { # name
     item 2 "修改内网地址（ips）"
     item 3 "修改转发目标（to）"
     item 4 "设置 / 清除拒用原因（refuse）"
+    item 5 "重命名客户端（$name）"
     sel c
     case $c in
       1)
@@ -1949,6 +2115,30 @@ peer_edit_menu() { # name
         peers_reload
         pause
         ;;
+      5)
+        while :; do
+          ask new "新的客户端名称（字母数字._-，留空保持）" "$name"
+          if [ "$new" = "$name" ]; then break; fi
+          if ! [[ $new =~ ^[A-Za-z0-9_.-]{1,32}$ ]]; then
+            bad "名称格式无效"
+            continue
+          fi
+          if peer_exists "$new"; then
+            bad "名称 $new 已存在"
+            continue
+          fi
+          break
+        done
+        if [ "$new" != "$name" ]; then
+          peers_snapshot
+          peer_rename "$name" "$new"
+          if peers_reload; then
+            ok "已重命名为 $new"
+            name=$new
+          fi
+        fi
+        pause
+        ;;
       0) return ;;
       *) err "无效选择" ;;
     esac
@@ -1961,7 +2151,7 @@ menu_peers() {
     screen "客户端名单 peers"
     show_peers
     item 1 "添加客户端"
-    item 2 "编辑客户端（密码 / 地址 / to / refuse）"
+    item 2 "编辑客户端（密码 / 地址 / to / refuse / 改名）"
     item 3 "删除客户端"
     item 4 "生成客户端 yamabiko 链接"
     item 5 "热重载名单"
@@ -2862,7 +3052,7 @@ role_menu() {
 
 # ── 服务管理菜单 ──
 svc_menu() {
-  local svc=$1 c a out
+  local svc=$1 c a out was
   while :; do
     screen "服务 · $svc"
     if ! svc_configured "$svc"; then
@@ -2879,6 +3069,15 @@ svc_menu() {
     item 5 "禁用开机自启"
     item 6 "实时日志"
     item 7 "状态详情"
+    if [ "$svc" = tsubasa-tun ]; then
+      say "${D}运行身份：root（TUN / 网关需要）${N}"
+    elif svc_nonroot "$svc"; then
+      say "${D}运行身份：非 root（$([ "$INIT" = systemd ] && echo DynamicUser || echo "$NONROOT_USER")）${N}"
+      item 8 "切换回 root 运行"
+    else
+      say "${D}运行身份：root${N}"
+      item 8 "切换为非 root 运行（降低权限）"
+    fi
     sel c
     case $c in
       1 | 2 | 3)
@@ -2920,6 +3119,37 @@ svc_menu() {
         ;;
       5)
         if svc_disable "$svc"; then ok "已禁用开机自启"; else err "禁用失败"; fi
+        pause
+        ;;
+      8)
+        if [ "$svc" = tsubasa-tun ]; then
+          err "tsubasa-tun 需要 TUN 设备与网关权限，不能以非 root 运行"
+          pause
+          continue
+        fi
+        was=$(svc_nonroot "$svc" && echo 1 || echo 0)
+        if [ "$was" = 1 ]; then svc_nonroot_set "$svc" 0; else svc_nonroot_set "$svc" 1; fi
+        if [ "$svc" = tsubasa-client ] && [ ! -f "$CLI_ENV" ]; then gen_client_env; fi
+        if ! write_units; then
+          svc_nonroot_set "$svc" "$was"
+          write_units || true
+          pause
+          continue
+        fi
+        if [ "$was" = 1 ]; then ok "已切换回 root 运行"; else ok "已切换为非 root 运行"; fi
+        if is_up "$svc"; then
+          init_do restart "$svc"
+          if wait_up "$svc"; then
+            ok "服务已重启并生效"
+          else
+            err "切换后服务无法启动，已恢复原运行身份"
+            svc_log_tail "$svc" | pipe_say
+            svc_nonroot_set "$svc" "$was"
+            write_units || true
+            init_do restart "$svc"
+            if wait_up "$svc"; then warn "已恢复原运行身份"; else err "恢复后服务仍无法启动"; fi
+          fi
+        fi
         pause
         ;;
       6) svc_logs_live "$svc" ;;
