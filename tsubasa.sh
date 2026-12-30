@@ -832,10 +832,14 @@ port_hint() { # listen transport
 # ── 配置校验 / 应用 ──
 tun_check() { # file
   local out
-  out=$("$BIN_DIR/tsubasa-tun" -config "$1" -check 2>&1) || {
+  if ! out=$("$BIN_DIR/tsubasa-tun" -config "$1" -check 2>&1); then
     printf '%s\n' "$out"
     return 1
-  }
+  fi
+  if printf '%s' "$out" | grep -q 'unknown config key'; then
+    printf '%s\n' "$out"
+    return 1
+  fi
 }
 
 smoke_check() { # role 临时检查（服务未运行时）：timeout 1 启动，超时=存活即成功
@@ -860,7 +864,15 @@ smoke_check() { # role 临时检查（服务未运行时）：timeout 1 启动�
       ;;
     *) return 0 ;;
   esac
-  case $rc in 0 | 124 | 137 | 143) return 0 ;; esac
+  case $rc in
+    0 | 124 | 137 | 143)
+      if printf '%s' "$out" | grep -q 'unknown config key'; then
+        printf '%s\n' "$out" | tail -n 5
+        return 1
+      fi
+      return 0
+      ;;
+  esac
   printf '%s\n' "$out" | tail -n 5
   return 1
 }
@@ -913,7 +925,7 @@ ask_int() { # var prompt default min max
 ask_pw() { # var prompt current [allow_empty]
   local _cur=${3:-} _r _allow=${4:-0} hint
   if [ -n "$_cur" ]; then
-    hint="当前 ${_cur:0:6}…，留空保持"
+    if [ "$_allow" = 1 ]; then hint="当前 ${_cur:0:6}…，留空保持，- 清除"; else hint="当前 ${_cur:0:6}…，留空保持"; fi
   elif [ "$_allow" = 1 ]; then
     hint="留空不使用"
   else
@@ -934,6 +946,10 @@ ask_pw() { # var prompt current [allow_empty]
     fi
     if [ "$_r" = r ]; then
       _r=$(gen_secret)
+      break
+    fi
+    if [ "$_r" = "-" ] && [ "$_allow" = 1 ]; then
+      _r=""
       break
     fi
     if [[ $_r == *[\"\\[:space:]]* ]]; then
@@ -1140,6 +1156,7 @@ conf_tun_server() {
   apply_tun || return 1
   port_hint "$listen" "$transport"
   [ $streams = 1 ] || warn "未启用 streams：yamabiko 的 TCP 将以包模式传输，在丢包链路上会慢很多"
+  inf "更多参数可在「修改配置（逐项）」中调整"
   [ $usepeers = 1 ] && inf "可在「客户端名单 peers」中添加客户端并生成链接"
   return 0
 }
@@ -1233,7 +1250,8 @@ conf_tun_client() {
     fi
   fi
   cfg_drop_bak "$TUN_CFG"
-  apply_tun
+  apply_tun || return 1
+  inf "更多参数可在「修改配置（逐项）」中调整"
 }
 
 # ── 配置向导：tsubasa-server（单应用 UDP 转发服务端）──
@@ -1272,6 +1290,7 @@ conf_server() {
   chmod 600 "$SRV_CFG"
   apply_role server || return 1
   port_hint "$listen" "$transport"
+  inf "更多参数可在「修改配置（逐项）」中调整"
 }
 
 # ── 配置向导：tsubasa-client（单应用 UDP 转发客户端）──
@@ -1314,7 +1333,8 @@ conf_client() {
   toml_set "$CLI_CFG" password "$(tq "$pw")"
   chmod 600 "$CLI_CFG"
   gen_client_env
-  apply_role client
+  apply_role client || return 1
+  inf "更多参数可在「修改配置（逐项）」中调整"
 }
 
 # ── 配置向导：tsubasa-middle（中继节点）──
@@ -1354,6 +1374,7 @@ conf_middle() {
   chmod 600 "$MID_CFG"
   apply_role middle || return 1
   port_hint "$listen" "$transport"
+  inf "更多参数可在「修改配置（逐项）」中调整"
 }
 
 # ── tsubasa-client 不支持 -config：从 client.toml 生成 client.env ──
@@ -1412,20 +1433,65 @@ peer_get() {
 
 peer_exists() { peers_names | grep -qxF "$1"; }
 
+ip_array_val() { # ips_raw → TOML 值（"none" 或 [..]）
+  local ips=$1 x parts arr=''
+  if [ "$ips" = none ]; then
+    printf '"none"'
+    return 0
+  fi
+  IFS=, read -ra parts <<<"$ips"
+  for x in "${parts[@]}"; do arr+="${arr:+, }$(tq "$x")"; done
+  printf '[%s]' "$arr"
+}
+
 peer_add() { # name password ips to
-  local name=$1 pw=$2 ips=$3 to=$4 arr='' x parts
+  local name=$1 pw=$2 ips=$3 to=$4
   {
     printf '\n[%s]\npassword = %s\n' "$name" "$(tq "$pw")"
-    if [ "$ips" = none ]; then
-      printf 'ips = "none"\n'
-    else
-      IFS=, read -ra parts <<<"$ips"
-      for x in "${parts[@]}"; do arr+="${arr:+, }$(tq "$x")"; done
-      printf 'ips = [%s]\n' "$arr"
-    fi
+    printf 'ips = %s\n' "$(ip_array_val "$ips")"
     [ -n "$to" ] && printf 'to = %s\n' "$(tq "$to")"
   } >>"$PEERS_CFG"
   chmod 600 "$PEERS_CFG"
+}
+
+peer_set() { # name key rawvalue：修改已有键，没有则在该段末尾插入
+  local tmp
+  [ -f "$PEERS_CFG" ] || return 1
+  tmp=$(mktemp "$PEERS_CFG.XXXXXX") || return 1
+  awk -v name="$1" -v key="$2" -v val="$3" '
+    function flush() { if (in_sec && !done) { print key " = " val; done=1 } }
+    /^[ \t]*\[[^]]+\][ \t]*$/ {
+      flush()
+      cur=$0; sub(/^[ \t]*\[/, "", cur); sub(/\].*$/, "", cur)
+      in_sec=(cur==name)
+      print
+      next
+    }
+    in_sec {
+      l=$0; sub(/^[ \t]+/, "", l)
+      if (!done && index(l, key)==1 && substr(l, length(key)+1) ~ /^[ \t]*=/) { print key " = " val; done=1; next }
+    }
+    { print }
+    END { flush() }
+  ' "$PEERS_CFG" >"$tmp" && chmod 600 "$tmp" && mv -f "$tmp" "$PEERS_CFG"
+}
+
+peer_del_key() { # name key
+  local tmp
+  [ -f "$PEERS_CFG" ] || return 0
+  tmp=$(mktemp "$PEERS_CFG.XXXXXX") || return 1
+  awk -v name="$1" -v key="$2" '
+    /^[ \t]*\[[^]]+\][ \t]*$/ {
+      cur=$0; sub(/^[ \t]*\[/, "", cur); sub(/\].*$/, "", cur)
+      print
+      next
+    }
+    cur==name {
+      l=$0; sub(/^[ \t]+/, "", l)
+      if (index(l, key)==1 && substr(l, length(key)+1) ~ /^[ \t]*=/) next
+    }
+    { print }
+  ' "$PEERS_CFG" >"$tmp" && chmod 600 "$tmp" && mv -f "$tmp" "$PEERS_CFG"
 }
 
 peer_del() { # name
@@ -1519,15 +1585,82 @@ show_peers() {
   done < <(peers_names)
 }
 
+peer_edit_menu() { # name
+  local name=$1 c pw ips to ref
+  while :; do
+    screen "编辑客户端 · $name"
+    pw=$(peer_get "$name" password || true)
+    ips=$(peer_get "$name" ips || true)
+    case $ips in
+      \[*\])
+        ips=${ips#\[}
+        ips=${ips%\]}
+        ips=${ips//\"/}
+        ips=${ips//, /,}
+        ;;
+    esac
+    to=$(peer_get "$name" to || true)
+    ref=$(peer_get "$name" refuse || true)
+    kv "内网地址" "${ips:-—}"
+    kv "转发目标" "${to:-—}"
+    kv "拒用原因" "${ref:-—}"
+    kv "密码" "${pw:0:6}…"
+    item 1 "重置密码"
+    item 2 "修改内网地址（ips）"
+    item 3 "修改转发目标（to）"
+    item 4 "设置 / 清除拒用原因（refuse）"
+    sel c
+    case $c in
+      1)
+        ask_pw pw "该客户端的新密码" "$pw"
+        peer_set "$name" password "$(tq "$pw")"
+        peers_reload
+        pause
+        ;;
+      2)
+        while :; do
+          ask ips "内网地址（逗号分隔；none=仅流代理）" "${ips:-none}"
+          valid_ip_list "$ips" && break
+          bad "地址格式无效，例如 10.9.0.2 或 10.9.0.2,fd09::2"
+        done
+        peer_set "$name" ips "$(ip_array_val "$ips")"
+        peers_reload
+        pause
+        ;;
+      3)
+        while :; do
+          ask to "转发目标（to=节点名，留空保持，- 清除）" "$to"
+          [ "$to" = "-" ] && to=""
+          if [ -z "$to" ] || [[ $to =~ ^[A-Za-z0-9_.-]{1,32}$ ]]; then break; fi
+          bad "节点名格式无效"
+        done
+        if [ -n "$to" ]; then peer_set "$name" to "$(tq "$to")"; else peer_del_key "$name" to; fi
+        peers_reload
+        pause
+        ;;
+      4)
+        ask ref "拒用原因（留空保持，- 清除；设置后拒绝该客户端并在日志说明原因）" "$ref"
+        [ "$ref" = "-" ] && ref=""
+        if [ -n "$ref" ]; then peer_set "$name" refuse "$(tq "$ref")"; else peer_del_key "$name" refuse; fi
+        peers_reload
+        pause
+        ;;
+      0) return ;;
+      *) err "无效选择" ;;
+    esac
+  done
+}
+
 menu_peers() {
   local c n names arr pw ips to
   while :; do
     screen "客户端名单 peers"
     show_peers
     item 1 "添加客户端"
-    item 2 "删除客户端"
-    item 3 "生成客户端 yamabiko 链接"
-    item 4 "热重载名单"
+    item 2 "编辑客户端（密码 / 地址 / to / refuse）"
+    item 3 "删除客户端"
+    item 4 "生成客户端 yamabiko 链接"
+    item 5 "热重载名单"
     sel c
     case $c in
       1)
@@ -1572,6 +1705,18 @@ menu_peers() {
         pause
         ;;
       2)
+        screen "编辑客户端"
+        names=$(peers_names)
+        [ -n "$names" ] || {
+          inf "名单为空"
+          pause
+          continue
+        }
+        mapfile -t arr <<<"$names"
+        choose c "选择要编辑的客户端" "${arr[@]}" || continue
+        peer_edit_menu "${arr[$((c - 1))]}"
+        ;;
+      3)
         screen "删除客户端"
         names=$(peers_names)
         [ -n "$names" ] || {
@@ -1594,11 +1739,11 @@ menu_peers() {
         peers_reload
         pause
         ;;
-      3)
+      4)
         show_tun_links 1
         pause
         ;;
-      4)
+      5)
         peers_reload
         pause
         ;;
@@ -1691,6 +1836,737 @@ edit_role_cfg() { # role
   esac
 }
 
+# ── 逐项配置编辑 ──
+ask_choice() { # var prompt current opt...
+  local _v=$1 _p=$2 _cur=$3 _i _c=0 _opts=()
+  shift 3
+  _opts=("$@")
+  for _i in "${!_opts[@]}"; do
+    if [ "${_opts[$_i]}" = "$_cur" ]; then
+      _c=$((_i + 1))
+      break
+    fi
+  done
+  if choose _c "$_p" "${_opts[@]}"; then
+    printf -v "$_v" '%s' "${_opts[$((_c - 1))]}"
+  else
+    printf -v "$_v" '%s' "$_cur"
+  fi
+}
+
+ask_obfs_prefix() { # var prompt current
+  local _cur=${3:-} _c=1
+  [ "$_cur" = none ] && _c=2
+  [ "$_cur" = tls ] && _c=3
+  if choose _c "$2" "自动（按传输方式决定）" "none" "tls"; then
+    case $_c in
+      1) printf -v "$1" '%s' "" ;;
+      2) printf -v "$1" '%s' none ;;
+      3) printf -v "$1" '%s' tls ;;
+    esac
+  else
+    printf -v "$1" '%s' "$_cur"
+  fi
+}
+
+ask_up_transport() { # var prompt current
+  local _cur=${3:-} _c=1
+  case $_cur in
+    udp) _c=2 ;;
+    faketcp) _c=3 ;;
+    auto) _c=4 ;;
+  esac
+  if choose _c "$2" "跟随 -transport（默认）" "udp" "faketcp" "auto"; then
+    case $_c in
+      1) printf -v "$1" '%s' "" ;;
+      2) printf -v "$1" '%s' udp ;;
+      3) printf -v "$1" '%s' faketcp ;;
+      4) printf -v "$1" '%s' auto ;;
+    esac
+  else
+    printf -v "$1" '%s' "$_cur"
+  fi
+}
+
+field_display() { # role key kind default → 当前值（格式化）
+  local role=$1 key=$2 kind=$3 def=$4 v raw
+  raw=$(toml_get "$(role_cfg "$role")" "$key" 2>/dev/null) || raw=""
+  v=$raw
+  if [ -z "$v" ]; then
+    case $kind in
+      bool) [ "$def" = true ] && v=true || v=false ;;
+      peers | routes) v="" ;;
+      *) v=$def ;;
+    esac
+  fi
+  case $kind in
+    bool) [ "$v" = true ] && printf '开启' || printf '关闭' ;;
+    pw | opt_pw)
+      if [ -n "$v" ]; then printf '%s…' "${v:0:6}"; else printf '—'; fi
+      ;;
+    peers)
+      if [ -n "$(cget "$(role_cfg "$role")" peers '')" ]; then printf '已启用'; else printf '未启用'; fi
+      ;;
+    routes)
+      if [ -n "$raw" ]; then printf '%s' "$raw"; else printf '—'; fi
+      ;;
+    *)
+      if [ -n "$v" ]; then printf '%s' "$v"; else printf '—'; fi
+      ;;
+  esac
+}
+
+role_cats() { # role → 配置分类
+  case $1 in
+    tun-server) printf '%s\n' "基础设置" "传输与伪装" "纠错与性能" "服务端选项" "传输调优" ;;
+    *) printf '%s\n' "基础设置" "传输与伪装" "纠错与性能" "传输调优" ;;
+  esac
+}
+
+role_specs() { # role category → key|label|kind|default
+  case "$1/$2" in
+    "tun-server/基础设置")
+      cat <<'EOF'
+listen|监听地址:端口|listen|:15300
+tun-addr|隧道网段|tunaddr|10.9.0.1/24
+gateway|网关模式（-gateway）|bool|false
+streams|流模式（-streams）|bool|false
+multi|多客户端（-multi）|bool|false
+password|共享密码（-password）|pw|
+EOF
+      ;;
+    "tun-server/传输与伪装")
+      cat <<'EOF'
+transport|传输方式（-transport）|transport|udp
+look-site|伪装站点 host:port（-look-site）|opt_hostport|
+obfs-prefix|混淆前缀（-obfs-prefix）|obfs-prefix|
+firewall|自动管理本机防火墙（-firewall）|bool|true
+EOF
+      ;;
+    "tun-server/纠错与性能")
+      cat <<'EOF'
+fec|前向纠错（-fec）|bool|false
+fec-gen|FEC 每组源包数（-fec-gen）|int:2:256|16
+fec-min|FEC 每组最少修复包（-fec-min）|int:0:64|0
+fec-target|FEC 残余丢包目标（-fec-target）|float:0:1|0.001
+harq|FEC HARQ 重传（-harq）|bool|true
+cc|速率控制（-cc，实验性）|bool|false
+autotune|混淆前缀自动调优（-autotune）|duration|0
+report|路径评分报告间隔（-report）|duration|0
+max-rate|端口限速（-max-rate，如 100M）|rate|
+conn-window|流窗口（-conn-window，如 64M）|opt|
+idle|会话空闲超时（-idle）|duration|2m
+EOF
+      ;;
+    "tun-server/服务端选项")
+      cat <<'EOF'
+client-to-client|客户端互通（-client-to-client）|bool|false
+peers|客户端名单 peers.toml|peers|
+tail-repair|流尾修复（-tail-repair）|bool|true
+control|控制接口（-control，unix:路径 / 127.0.0.1:端口）|opt|
+carry-listen|中继链接收监听（-carry-listen）|opt_listen|
+carry-password|中继链密码（-carry-password，不能与共享密码相同）|opt_pw|
+mesh|自组网目录（-mesh，需已有自组网配置）|opt|
+out|自组网出口节点（-out，需配合 -mesh）|opt|
+EOF
+      ;;
+    "tun-server/传输调优")
+      cat <<'EOF'
+mtu|线上 UDP 负载上限（-mtu）|int:576:65535|1452
+window|丢包尺寸窗口（-window）|window|auto
+policy|窗口规避策略（-policy）|policy|auto
+reorder|接收重排（-reorder）|bool|true
+reorder-hold|重排等待（-reorder-hold）|duration|0
+reorder-depth|重排深度（-reorder-depth）|int:0:4096|0
+v|详细日志（-v）|bool|false
+EOF
+      ;;
+    "tun-client/基础设置")
+      cat <<'EOF'
+server|服务端地址（-server，逗号分隔可故障切换）|opt_hostportlist|
+via|中继链首跳（-via，逗号分隔；与 -server 互斥）|opt_hostportlist|
+via-password|中继链密码（-via-password）|opt_pw|
+tun-addr|本机隧道地址（-tun-addr）|tunaddr|10.9.0.2/24
+routes|经隧道转发的网段（-routes）|routes|0.0.0.0/0
+tun|TUN 网卡名（-tun）|ifname|tsub0
+tun-mtu|TUN MTU（-tun-mtu）|int:576:65000|1380
+password|连接密码（-password）|pw|
+EOF
+      ;;
+    "tun-client/传输与伪装")
+      cat <<'EOF'
+transport|传输方式（-transport）|transport|udp
+obfs|混淆（-obfs）|bool|false
+look|线路外观（-look）|look|
+look-name|QUIC 外观域名（-look-name）|domain_opt|
+obfs-prefix|混淆前缀（-obfs-prefix）|obfs-prefix|
+EOF
+      ;;
+    "tun-client/纠错与性能")
+      cat <<'EOF'
+fec|前向纠错（-fec）|bool|false
+fec-gen|FEC 每组源包数（-fec-gen）|int:2:256|16
+fec-min|FEC 每组最少修复包（-fec-min）|int:0:64|0
+fec-target|FEC 残余丢包目标（-fec-target）|float:0:1|0.001
+harq|FEC HARQ 重传（-harq）|bool|true
+cc|速率控制（-cc，实验性）|bool|false
+autotune|混淆前缀自动调优（-autotune）|duration|0
+report|路径评分报告间隔（-report）|duration|0
+paths|路径数（-paths）|int:1:64|1
+EOF
+      ;;
+    "tun-client/传输调优")
+      cat <<'EOF'
+mtu|线上 UDP 负载上限（-mtu）|int:576:65535|1452
+window|丢包尺寸窗口（-window）|window|auto
+policy|窗口规避策略（-policy）|policy|auto
+reorder|接收重排（-reorder）|bool|true
+reorder-hold|重排等待（-reorder-hold）|duration|0
+reorder-depth|重排深度（-reorder-depth）|int:0:4096|0
+keepalive|保活间隔（-keepalive）|duration|15s
+hop|会话轮换间隔（-hop）|duration|0
+renew-flows|连接被切断后自动续用（-renew-flows）|bool|true
+calibrate|自校准（-calibrate）|bool|true
+pmtu|路径 MTU 发现（-pmtu）|bool|true
+metrics|指标监听地址（-metrics，如 127.0.0.1:9300）|opt_hostport|
+v|详细日志（-v）|bool|false
+EOF
+      ;;
+    "server/基础设置")
+      cat <<'EOF'
+listen|监听地址:端口|listen|:15300
+upstream|上游 UDP 地址（-upstream）|hostport|127.0.0.1:51820
+password|共享密码（-password）|pw|
+EOF
+      ;;
+    "server/传输与伪装")
+      cat <<'EOF'
+transport|传输方式（-transport）|transport|udp
+look-site|伪装站点 host:port（-look-site）|opt_hostport|
+obfs|混淆（-obfs，兼容旧参数）|bool|false
+obfs-prefix|混淆前缀（-obfs-prefix）|obfs-prefix|
+firewall|自动管理本机防火墙（-firewall）|bool|true
+EOF
+      ;;
+    "server/纠错与性能")
+      cat <<'EOF'
+fec|前向纠错（-fec）|bool|false
+fec-gen|FEC 每组源包数（-fec-gen）|int:2:256|16
+fec-min|FEC 每组最少修复包（-fec-min）|int:0:64|0
+fec-target|FEC 残余丢包目标（-fec-target）|float:0:1|0.001
+harq|FEC HARQ 重传（-harq）|bool|true
+cc|速率控制（-cc，实验性）|bool|false
+mtu|线上 UDP 负载上限（-mtu）|int:576:65535|1452
+window|丢包尺寸窗口（-window）|window|auto
+policy|窗口规避策略（-policy）|policy|auto
+workers|接收线程数（-workers）|int:1:64|1
+idle|会话空闲超时（-idle）|duration|2m
+EOF
+      ;;
+    "server/传输调优")
+      cat <<'EOF'
+reorder|接收重排（-reorder）|bool|true
+reorder-hold|重排等待（-reorder-hold）|duration|0
+reorder-depth|重排深度（-reorder-depth）|int:0:4096|0
+v|详细日志（-v）|bool|false
+EOF
+      ;;
+    "client/基础设置")
+      cat <<'EOF'
+listen|本地监听地址|listen|127.0.0.1:15301
+server|服务端地址（-server，逗号分隔）|hostportlist|
+password|共享密码（-password）|pw|
+EOF
+      ;;
+    "client/传输与伪装")
+      cat <<'EOF'
+transport|传输方式（-transport）|transport|udp
+obfs|混淆（-obfs）|bool|false
+look|线路外观（-look）|look|
+look-name|QUIC 外观域名（-look-name）|domain_opt|
+obfs-prefix|混淆前缀（-obfs-prefix）|obfs-prefix|
+EOF
+      ;;
+    "client/纠错与性能")
+      cat <<'EOF'
+fec|前向纠错（-fec）|bool|false
+fec-gen|FEC 每组源包数（-fec-gen）|int:2:256|16
+fec-min|FEC 每组最少修复包（-fec-min）|int:0:64|0
+fec-target|FEC 残余丢包目标（-fec-target）|float:0:1|0.001
+harq|FEC HARQ 重传（-harq）|bool|true
+cc|速率控制（-cc，实验性）|bool|false
+paths|路径数（-paths）|int:1:64|1
+EOF
+      ;;
+    "client/传输调优")
+      cat <<'EOF'
+mtu|线上 UDP 负载上限（-mtu）|int:576:65535|1452
+window|丢包尺寸窗口（-window）|window|auto
+policy|窗口规避策略（-policy）|policy|auto
+autotune|混淆前缀自动调优（-autotune）|duration|0
+report|路径评分报告间隔（-report）|duration|0
+hop|会话轮换间隔（-hop）|duration|0
+keepalive|保活间隔（-keepalive）|duration|15s
+renew-flows|连接被切断后自动续用（-renew-flows）|bool|true
+reorder|接收重排（-reorder）|bool|true
+reorder-hold|重排等待（-reorder-hold）|duration|0
+reorder-depth|重排深度（-reorder-depth）|int:0:4096|0
+calibrate|自校准（-calibrate）|bool|true
+pmtu|路径 MTU 发现（-pmtu）|bool|true
+metrics|指标监听地址（-metrics，如 127.0.0.1:9300）|opt_hostport|
+v|详细日志（-v）|bool|false
+EOF
+      ;;
+    "middle/基础设置")
+      cat <<'EOF'
+listen|下游监听地址:端口|listen|:15300
+next|下一跳地址（-next，逗号分隔）|hostportlist|
+password|下游密码（-password）|pw|
+up-password|上游密码（-up-password，留空同下游）|opt_pw|
+EOF
+      ;;
+    "middle/传输与伪装")
+      cat <<'EOF'
+transport|下游传输方式（-transport）|transport|udp
+up-transport|上游传输方式（-up-transport）|up-transport|
+obfs|到下一跳的混淆（-obfs）|bool|false
+look|到下一跳的线路外观（-look）|look|
+look-name|QUIC 外观域名（-look-name）|domain_opt|
+look-site|伪装站点 host:port（-look-site）|opt_hostport|
+obfs-prefix|混淆前缀（-obfs-prefix）|obfs-prefix|
+firewall|自动管理本机防火墙（-firewall）|bool|true
+EOF
+      ;;
+    "middle/纠错与性能")
+      cat <<'EOF'
+fec|前向纠错（-fec）|bool|false
+fec-gen|FEC 每组源包数（-fec-gen）|int:2:256|16
+fec-min|FEC 每组最少修复包（-fec-min）|int:0:64|0
+fec-target|FEC 残余丢包目标（-fec-target）|float:0:1|0.001
+harq|FEC HARQ 重传（-harq）|bool|true
+cc|速率控制（-cc，实验性）|bool|false
+paths|到下一跳的路径数（-paths）|int:1:64|1
+workers|下游接收线程数（-workers）|int:1:64|1
+idle|会话空闲超时（-idle）|duration|2m
+EOF
+      ;;
+    "middle/传输调优")
+      cat <<'EOF'
+mtu|线上 UDP 负载上限（-mtu）|int:576:65535|1452
+window|丢包尺寸窗口（-window）|window|auto
+policy|窗口规避策略（-policy）|policy|auto
+hop|会话轮换间隔（-hop）|duration|0
+keepalive|保活间隔（-keepalive）|duration|15s
+renew-flows|连接被切断后自动续用（-renew-flows）|bool|true
+reorder|接收重排（-reorder）|bool|true
+reorder-hold|重排等待（-reorder-hold）|duration|0
+reorder-depth|重排深度（-reorder-depth）|int:0:4096|0
+calibrate|自校准（-calibrate）|bool|true
+pmtu|路径 MTU 发现（-pmtu）|bool|true
+v|详细日志（-v）|bool|false
+EOF
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+role_summary() { # role：一行摘要
+  local role=$1 cfg
+  cfg=$(role_cfg "$role")
+  case $role in
+    tun-server)
+      say "${D}监听${N} $(cget "$cfg" listen ':15300') ${D}· 网段${N} $(cget "$cfg" tun-addr '10.9.0.1/24') ${D}· 传输${N} $(cget "$cfg" transport udp) ${D}·${N} $([ "$(cbool "$cfg" streams false)" = 1 ] && echo 'streams' || echo '无 streams') ${D}·${N} $([ -n "$(cget "$cfg" peers '')" ] && echo 'peers 名单' || echo '共享密码')"
+      ;;
+    tun-client)
+      local to
+      if [ -n "$(cget "$cfg" via '')" ]; then
+        to="via $(cget "$cfg" via '')"
+      else
+        to="server $(cget "$cfg" server '')"
+      fi
+      say "${D}${to}${N} ${D}· 网段${N} $(cget "$cfg" tun-addr '') ${D}· 路由${N} $(cget "$cfg" routes '—') ${D}· 传输${N} $(cget "$cfg" transport udp)"
+      ;;
+    server)
+      say "${D}监听${N} $(cget "$cfg" listen ':15300') ${D}→ 上游${N} $(cget "$cfg" upstream '') ${D}· 传输${N} $(cget "$cfg" transport udp) ${D}·${N} $([ "$(cbool "$cfg" fec false)" = 1 ] && echo 'fec' || echo '无 fec')"
+      ;;
+    client)
+      say "${D}监听${N} $(cget "$cfg" listen '') ${D}→ 服务端${N} $(cget "$cfg" server '') ${D}· 传输${N} $(cget "$cfg" transport udp) ${D}·${N} $([ "$(cbool "$cfg" fec false)" = 1 ] && echo 'fec' || echo '无 fec')"
+      ;;
+    middle)
+      say "${D}监听${N} $(cget "$cfg" listen '') ${D}→ 下一跳${N} $(cget "$cfg" next '') ${D}· 传输${N} $(cget "$cfg" transport udp) ${D}·${N} $([ "$(cbool "$cfg" fec false)" = 1 ] && echo 'fec' || echo '无 fec')"
+      ;;
+  esac
+}
+
+role_normalize() { # role：修正互斥字段
+  local role=$1 cfg
+  cfg=$(role_cfg "$role")
+  case $role in
+    tun-server)
+      if [ -n "$(cget "$cfg" peers '')" ] && [ -z "$(peers_names)" ]; then
+        warn "peers 名单为空，已停用 peers"
+        toml_del "$cfg" peers
+      fi
+      ;;
+    tun-client)
+      if [ -n "$(cget "$cfg" via '')" ]; then
+        toml_del "$cfg" server
+      else
+        toml_del "$cfg" via-password
+      fi
+      ;;
+  esac
+  case $role in
+    tun-client | client | middle)
+      if [ "$(cget "$cfg" look '')" = quic ]; then
+        if [ "$(cbool "$cfg" obfs false)" = 1 ]; then toml_set "$cfg" obfs false; fi
+      else
+        if [ -n "$(cget "$cfg" look-name '')" ]; then
+          warn "未启用 look=quic，已清除 look-name"
+          toml_del "$cfg" look-name
+        fi
+      fi
+      ;;
+  esac
+  return 0
+}
+
+apply_edit() { # role：校验并应用单次修改（失败回滚 .bak）
+  local role=$1 svc cfg out was=0
+  svc=$(role_svc "$role")
+  cfg=$(role_cfg "$role")
+  if [ "$role" = client ]; then gen_client_env; fi
+  case $role in
+    tun-server | tun-client)
+      if ! out=$(tun_check "$cfg"); then
+        if [ "$role" = tun-client ] && printf '%s' "$out" | grep -qE 'resolve |no such host'; then
+          warn "服务端/中继地址暂时无法解析（DNS）"
+          if ! yn "跳过校验，仍保存此配置？" y; then
+            cfg_restore "$cfg"
+            return 1
+          fi
+        else
+          err "配置校验失败，已回滚"
+          printf '%s\n' "$out" | pipe_say
+          cfg_restore "$cfg"
+          return 1
+        fi
+      fi
+      is_up tsubasa-tun && was=1
+      if [ $was = 1 ]; then
+        if [ "$role" = tun-server ]; then
+          init_do reload tsubasa-tun
+          sleep 0.8
+          is_up tsubasa-tun || {
+            warn "热重载失败，改为重启"
+            init_do restart tsubasa-tun
+          }
+        else
+          init_do restart tsubasa-tun
+        fi
+        if wait_up tsubasa-tun; then
+          cfg_drop_bak "$cfg"
+          ok "已生效（服务运行中）"
+        else
+          err "服务启动失败"
+          svc_log_tail tsubasa-tun | pipe_say
+          cfg_restore "$cfg"
+          init_do restart tsubasa-tun
+          if wait_up tsubasa-tun; then warn "已回滚到修改前配置"; else err "回滚后服务仍无法启动"; fi
+          return 1
+        fi
+      else
+        cfg_drop_bak "$cfg"
+        ok "配置已保存（服务未启动）"
+      fi
+      ;;
+    *)
+      is_up "$svc" && was=1
+      if [ $was = 0 ]; then
+        if ! out=$(smoke_check "$role"); then
+          err "配置校验失败，已回滚"
+          printf '%s\n' "$out" | pipe_say
+          cfg_restore "$cfg"
+          if [ "$role" = client ]; then gen_client_env; fi
+          return 1
+        fi
+        cfg_drop_bak "$cfg"
+        ok "配置已保存（服务未启动）"
+      else
+        init_do restart "$svc"
+        if wait_up "$svc"; then
+          cfg_drop_bak "$cfg"
+          ok "已生效（服务运行中）"
+        else
+          err "服务启动失败"
+          svc_log_tail "$svc" | pipe_say
+          cfg_restore "$cfg"
+          if [ "$role" = client ]; then gen_client_env; fi
+          init_do restart "$svc"
+          if wait_up "$svc"; then warn "已回滚到修改前配置"; else err "回滚后服务仍无法启动"; fi
+          return 1
+        fi
+      fi
+      ;;
+  esac
+}
+
+field_edit() { # role key label kind default
+  local role=$1 key=$2 label=$3 kind=$4 def=$5 cfg cur new mn mx
+  cfg=$(role_cfg "$role")
+  cur=$(toml_get "$cfg" "$key" 2>/dev/null || true)
+  [ -n "$cur" ] || cur=$def
+  if [ "$kind" = peers ]; then
+    if [ -n "$(cget "$cfg" peers '')" ]; then
+      yn "停用客户端名单 peers（改用共享密码）？" n || return 0
+      cfg_backup "$cfg"
+      toml_del "$cfg" peers
+    else
+      if [ -z "$(peers_names)" ]; then
+        err "peers 名单为空，请先在「客户端名单 peers」中添加客户端"
+        return 0
+      fi
+      yn "启用客户端名单 $PEERS_CFG？" y || return 0
+      cfg_backup "$cfg"
+      toml_set "$cfg" peers "$(tq "$PEERS_CFG")"
+    fi
+  else
+    cfg_backup "$cfg"
+    case $kind in
+      bool)
+        local d=n
+        [ "$cur" = true ] && d=y
+        if yn "启用「$label」？" "$d"; then toml_set "$cfg" "$key" true; else toml_set "$cfg" "$key" false; fi
+        ;;
+      int:*)
+        IFS=: read -r _ mn mx <<<"$kind"
+        ask_int new "$label" "${cur:-$def}" "$mn" "$mx"
+        toml_set "$cfg" "$key" "$new"
+        ;;
+      float:*)
+        IFS=: read -r _ mn mx <<<"$kind"
+        while :; do
+          ask new "$label${D}（$mn ~ $mx）${N}" "${cur:-$def}"
+          if [[ $new =~ ^[0-9]+(\.[0-9]+)?$ ]] && awk -v v="$new" -v a="$mn" -v b="$mx" 'BEGIN{exit !(v+0>=a+0 && v+0<=b+0)}'; then break; fi
+          bad "请输入 $mn ~ $mx 之间的数字"
+        done
+        toml_set "$cfg" "$key" "$new"
+        ;;
+      transport)
+        ask_transport new "$label" "${cur:-udp}"
+        set_str "$cfg" "$key" "$new"
+        ;;
+      look)
+        ask_look new "$label" "$cur"
+        set_str "$cfg" "$key" "$new"
+        ;;
+      pw)
+        ask_pw new "$label" "$cur"
+        set_str "$cfg" "$key" "$new"
+        ;;
+      opt_pw)
+        ask_pw new "$label" "$cur" 1
+        set_str "$cfg" "$key" "$new"
+        ;;
+      listen)
+        ask_listen new "$label" "${cur:-$def}"
+        set_str "$cfg" "$key" "$new"
+        ;;
+      opt_listen)
+        while :; do
+          ask new "$label${D}（留空=不启用，输入 - 清除）${N}" "$cur"
+          [ "$new" = "-" ] && new=""
+          if [ -z "$new" ] || valid_listen "$new"; then break; fi
+          bad "格式无效，例如 :15300 或 :15300-15307"
+        done
+        set_str "$cfg" "$key" "$new"
+        ;;
+      hostport)
+        ask_hostport new "$label" "${cur:-$def}"
+        set_str "$cfg" "$key" "$new"
+        ;;
+      hostportlist)
+        ask_hostport new "$label" "${cur:-$def}" 1
+        set_str "$cfg" "$key" "$new"
+        ;;
+      opt_hostportlist)
+        while :; do
+          ask new "$label${D}（留空=不启用，输入 - 清除）${N}" "$cur"
+          [ "$new" = "-" ] && new=""
+          if [ -z "$new" ] || valid_hostport_list "$new"; then break; fi
+          bad "格式无效：应为 host:port（多个用逗号分隔）"
+        done
+        set_str "$cfg" "$key" "$new"
+        ;;
+      opt_hostport)
+        while :; do
+          ask new "$label${D}（留空=不启用，输入 - 清除）${N}" "$cur"
+          [ "$new" = "-" ] && new=""
+          if [ -z "$new" ] || valid_hostport_one "$new"; then break; fi
+          bad "格式无效，例如 www.example.org:443"
+        done
+        set_str "$cfg" "$key" "$new"
+        ;;
+      tunaddr)
+        while :; do
+          ask new "$label" "${cur:-$def}"
+          valid_tun_addr "$new" && break
+          bad "格式无效，例如 10.9.0.1/24"
+        done
+        set_str "$cfg" "$key" "$new"
+        ;;
+      routes)
+        while :; do
+          ask new "$label" "${cur:-$def}"
+          valid_routes "$new" && break
+          bad "格式无效，例如 0.0.0.0/0 或 10.0.0.0/8,192.168.0.0/16"
+        done
+        set_str "$cfg" "$key" "$new"
+        ;;
+      ifname)
+        while :; do
+          ask new "$label" "${cur:-$def}"
+          [[ $new =~ ^[A-Za-z0-9_.-]{1,15}$ ]] && break
+          bad "网卡名需为 1-15 位字母数字._-"
+        done
+        set_str "$cfg" "$key" "$new"
+        ;;
+      rate)
+        while :; do
+          ask new "$label${D}（留空不限，输入 - 清除）${N}" "$cur"
+          [ "$new" = "-" ] && new=""
+          if [ -z "$new" ] || [[ $new =~ ^[0-9]+[kKmMgG]?$ ]]; then break; fi
+          bad "格式无效，例如 100M"
+        done
+        set_str "$cfg" "$key" "$new"
+        ;;
+      duration)
+        while :; do
+          ask new "$label${D}（如 30s / 2m / 1h，0=关闭）${N}" "${cur:-$def}"
+          if [[ $new =~ ^(0|[0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))$ ]]; then break; fi
+          bad "时长格式无效，例如 30s、2m、1h、0"
+        done
+        set_str "$cfg" "$key" "$new"
+        ;;
+      window)
+        while :; do
+          ask new "$label${D}（auto / none / 如 576-1500）${N}" "${cur:-$def}"
+          if [[ $new =~ ^(auto|none|[0-9]+-[0-9]+)$ ]]; then break; fi
+          bad "格式无效：auto、none 或 LO-HI（如 576-1500）"
+        done
+        set_str "$cfg" "$key" "$new"
+        ;;
+      policy)
+        ask_choice new "$label（-policy）" "${cur:-auto}" auto padup split
+        set_str "$cfg" "$key" "$new"
+        ;;
+      obfs-prefix)
+        ask_obfs_prefix new "$label（-obfs-prefix）" "$cur"
+        set_str "$cfg" "$key" "$new"
+        ;;
+      up-transport)
+        ask_up_transport new "$label（-up-transport）" "$cur"
+        set_str "$cfg" "$key" "$new"
+        ;;
+      opt)
+        while :; do
+          ask new "$label${D}（留空=默认，输入 - 清除）${N}" "$cur"
+          [ "$new" = "-" ] && new=""
+          if [ -z "$new" ] || [[ $new != *[[:space:]]* ]]; then break; fi
+          bad "不能包含空白"
+        done
+        set_str "$cfg" "$key" "$new"
+        ;;
+      domain_opt)
+        while :; do
+          ask new "$label${D}（留空=自动，输入 - 清除）${N}" "$cur"
+          [ "$new" = "-" ] && new=""
+          if [ -z "$new" ] || [[ $new =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]]; then break; fi
+          bad "域名格式无效"
+        done
+        set_str "$cfg" "$key" "$new"
+        ;;
+      *)
+        err "未知字段类型：$kind"
+        cfg_drop_bak "$cfg"
+        return 1
+        ;;
+    esac
+  fi
+  if [ "$role" = tun-client ]; then
+    if [ "$key" = via ]; then
+      if [ -n "$(cget "$cfg" via '')" ]; then
+        toml_del "$cfg" server
+        if [ -z "$(cget "$cfg" via-password '')" ]; then
+          ask_pw new "中继链密码（-via-password）" ""
+          toml_set "$cfg" via-password "$(tq "$new")"
+        fi
+      else
+        toml_del "$cfg" via-password
+      fi
+    elif [ "$key" = server ] && [ -n "$(cget "$cfg" server '')" ]; then
+      toml_del "$cfg" via
+      toml_del "$cfg" via-password
+    elif [ "$key" = via-password ] && [ -z "$(cget "$cfg" via '')" ]; then
+      inf "未设置 -via，该密码暂不生效"
+    fi
+  fi
+  if [ "$key" = look-name ] && [ -n "$(cget "$cfg" look-name '')" ] && [ "$(cget "$cfg" look '')" != quic ]; then
+    toml_set "$cfg" look quic
+    toml_set "$cfg" obfs false
+    inf "设置 look-name 需要 look=quic，已自动启用并关闭 -obfs"
+  fi
+  if [ "$key" = look ] && [ "$(cget "$cfg" look '')" = quic ] && [ "$(cbool "$cfg" obfs false)" = 1 ]; then
+    toml_set "$cfg" obfs false
+    inf "look=quic 取代 obfs，已关闭 -obfs"
+  fi
+  if [ "$key" = obfs ] && [ "$(cbool "$cfg" obfs false)" = 1 ] && [ "$(cget "$cfg" look '')" = quic ]; then
+    toml_del "$cfg" look
+    toml_del "$cfg" look-name
+    inf "已开启 -obfs，清除了 look=quic"
+  fi
+  role_normalize "$role"
+  apply_edit "$role"
+}
+
+edit_cat_menu() { # role category
+  local role=$1 cat=$2 c line key label kind def val specs=() labels=()
+  while :; do
+    screen "修改配置 · $(role_name "$role") · $cat"
+    role_summary "$role"
+    mapfile -t specs < <(role_specs "$role" "$cat")
+    labels=()
+    for line in "${specs[@]}"; do
+      [ -n "$line" ] || continue
+      IFS='|' read -r key label kind def <<<"$line"
+      val=$(field_display "$role" "$key" "$kind" "$def")
+      labels+=("$label：$val")
+    done
+    choose c "选择要修改的项目" "${labels[@]}" || return 0
+    line=${specs[$((c - 1))]}
+    IFS='|' read -r key label kind def <<<"$line"
+    field_edit "$role" "$key" "$label" "$kind" "$def"
+    pause
+  done
+}
+
+edit_cfg_menu() { # role：逐项修改配置
+  local role=$1 c cats=()
+  if ! role_configured "$role"; then
+    err "尚未配置，请先运行配置向导"
+    return 1
+  fi
+  mapfile -t cats < <(role_cats "$role")
+  while :; do
+    screen "修改配置 · $(role_name "$role")"
+    role_summary "$role"
+    choose c "选择配置分类" "${cats[@]}" || return 0
+    edit_cat_menu "$role" "${cats[$((c - 1))]}"
+  done
+}
+
 # ── 角色菜单 ──
 role_menu() {
   local role=$1 svc c cfg
@@ -1700,19 +2576,21 @@ role_menu() {
     screen "$(role_name "$role") · $svc"
     if role_configured "$role"; then
       if is_up "$svc"; then say "${G}● 运行中${N}"; else say "${Y}○ 已停止${N}"; fi
+      role_summary "$role"
       say "${D}配置：$cfg${N}"
     else
       say "${D}尚未配置${N}"
     fi
-    item 1 "配置向导"
-    item 2 "查看配置"
-    item 3 "手动编辑配置"
+    item 1 "配置向导（常用项）"
+    item 2 "修改配置（逐项）"
+    item 3 "查看配置"
+    item 4 "手动编辑配置"
     if [ "$role" = tun-server ]; then
-      item 4 "生成 yamabiko 链接"
-      item 5 "客户端名单 peers"
-      item 6 "服务管理（启动/停止/重启/日志）"
+      item 5 "生成 yamabiko 链接"
+      item 6 "客户端名单 peers"
+      item 7 "服务管理（启动/停止/重启/日志）"
     else
-      item 4 "服务管理（启动/停止/重启/日志）"
+      item 5 "服务管理（启动/停止/重启/日志）"
     fi
     sel c
     case $c in
@@ -1727,15 +2605,20 @@ role_menu() {
         pause
         ;;
       2)
-        screen "查看配置 · $cfg"
-        show_cfg "$cfg"
+        edit_cfg_menu "$role"
         pause
         ;;
       3)
-        edit_role_cfg "$role"
+        screen "查看配置 · $cfg"
+        role_summary "$role"
+        show_cfg "$cfg"
         pause
         ;;
       4)
+        edit_role_cfg "$role"
+        pause
+        ;;
+      5)
         if [ "$role" = tun-server ]; then
           screen "yamabiko 链接"
           show_tun_links 0
@@ -1744,10 +2627,10 @@ role_menu() {
           svc_menu "$svc"
         fi
         ;;
-      5)
+      6)
         if [ "$role" = tun-server ]; then menu_peers; fi
         ;;
-      6) svc_menu "$svc" ;;
+      7) svc_menu "$svc" ;;
       0) return ;;
       *) err "无效选择" ;;
     esac
