@@ -51,6 +51,7 @@ IP4=
 IP6=
 IPDONE=
 XVER=
+WIZ_QUICK=0
 BUF=
 HRS=
 
@@ -1407,6 +1408,16 @@ ask_firewall() { # 询问是否自动管理防火墙，1/0 写入变量（参数
   if yn "自动管理本机防火墙规则（-firewall）？" "$_d"; then printf -v "$1" 1; else printf -v "$1" 0; fi
 }
 
+wiz_quick() { # 选择配置方式：快速（只问关键项）或完整（逐项询问），结果写入 WIZ_QUICK
+  local c
+  choose c "配置方式" "快速配置（只问关键项）" "完整配置（逐项询问）" || return 1
+  [ "$c" = 1 ] && WIZ_QUICK=1 || WIZ_QUICK=0
+}
+
+onoff() { # 1/0 转 开/关
+  [ "$1" = 1 ] && echo 开 || echo 关
+}
+
 tun_cfg_temp_init() { # 模式切换：初始化临时配置（预填旧密码），结果写入 cfg
   cfg="$TUN_CFG.new"
   rm -f "$cfg"
@@ -1610,36 +1621,58 @@ conf_tun_server() { # 配置向导：tsubasa-tun 服务端
     tun_cfg_temp_init
   fi
   [ -e /dev/net/tun ] || warn "未找到 /dev/net/tun（TUN/TAP），tsubasa-tun 可能无法启动"
+  wiz_quick || {
+    cleanup_tmp
+    return 1
+  }
   ask_listen listen "监听地址（:15300 或 :15300-15307）" "$(cget "$cfg" listen ':15300')"
-  ask_valid tunaddr "隧道网段（10.9.0.1/24[,fd09::1/64]）" "$(cget "$cfg" tun-addr '10.9.0.1/24')" valid_tun_addr "格式无效，例如 10.9.0.1/24"
-  [ "$(cbool "$cfg" gateway true)" = 1 ] && gw=y || gw=n
-  yn "网关模式（-gateway，NAT 转发）？" "$gw" && gw=1 || gw=0
+  if [ "$WIZ_QUICK" = 1 ]; then
+    # 快速配置：其余参数沿用现有配置或默认值
+    tunaddr=$(cget "$cfg" tun-addr '10.9.0.1/24')
+    [ "$(cbool "$cfg" gateway true)" = 1 ] && gw=1 || gw=0
+    [ "$(cbool "$cfg" streams true)" = 1 ] && streams=1 || streams=0
+    [ "$(cbool "$cfg" fec true)" = 1 ] && fec=1 || fec=0
+    [ "$(cbool "$cfg" multi true)" = 1 ] && multi=1 || multi=0
+    transport=$(cget "$cfg" transport udp)
+    [ "$(cbool "$cfg" client-to-client false)" = 1 ] && c2c=1 || c2c=0
+    maxrate=$(cget "$cfg" max-rate '')
+    [ -n "$(cget "$cfg" peers '')" ] && usepeers=1 || usepeers=0
+    looksite=$(cget "$cfg" look-site '')
+    control=$(cget "$cfg" control 'unix:/run/tsubasa-control.sock')
+    [ "$(cbool "$cfg" firewall true)" = 1 ] && firewall=1 || firewall=0
+    [ "$usepeers" = 0 ] && ask_pw pw "共享密码（回车随机）" "$(cget "$cfg" password '')"
+    inf "快速配置：网关 $(onoff "$gw")，流模式 $(onoff "$streams")，FEC $(onoff "$fec")，多客户端 $(onoff "$multi")，传输 $transport"
+  else
+    ask_valid tunaddr "隧道网段（10.9.0.1/24[,fd09::1/64]）" "$(cget "$cfg" tun-addr '10.9.0.1/24')" valid_tun_addr "格式无效，例如 10.9.0.1/24"
+    [ "$(cbool "$cfg" gateway true)" = 1 ] && gw=y || gw=n
+    yn "网关模式（-gateway，NAT 转发）？" "$gw" && gw=1 || gw=0
+    [ "$(cbool "$cfg" streams true)" = 1 ] && streams=y || streams=n
+    yn "流模式（-streams，yamabiko 加速）？" "$streams" && streams=1 || streams=0
+    [ "$(cbool "$cfg" fec true)" = 1 ] && fec=y || fec=n
+    yn "前向纠错（-fec）？" "$fec" && fec=1 || fec=0
+    [ "$(cbool "$cfg" multi true)" = 1 ] && multi=y || multi=n
+    yn "多客户端（-multi）？" "$multi" && multi=1 || multi=0
+    ask_transport transport "传输方式（-transport）" "$(cget "$cfg" transport udp)"
+    [ "$(cbool "$cfg" client-to-client false)" = 1 ] && c2c=y || c2c=n
+    yn "客户端互通（-client-to-client）？" "$c2c" && c2c=1 || c2c=0
+    ask_opt maxrate "端口限速（-max-rate，如 100M）" "$(cget "$cfg" max-rate '')" valid_rate "格式无效，例如 100M" "留空不限，输入 - 清除"
+    [ -n "$(cget "$cfg" peers '')" ] && usepeers=y || usepeers=n
+    yn "使用客户端名单（每客户端独立密码/地址）？" "$usepeers" && usepeers=1 || usepeers=0
+    if [ $usepeers = 1 ] && [ -z "$(peers_names)" ]; then
+      warn "名单为空，暂不启用（先添加客户端）"
+      usepeers=0
+    fi
+    ask_opt looksite "伪装站点（-look-site，look=quic 用）" "$(cget "$cfg" look-site '')" valid_hostport_one "格式无效，例如 www.example.org:443" "留空=自动，输入 - 清除"
+    ask_opt control "控制接口（-control，unix:/路径 或 127.0.0.1:端口）" "$(cget "$cfg" control 'unix:/run/tsubasa-control.sock')" valid_control "格式无效：unix:/路径 或 127.0.0.1:端口" "留空=默认，输入 - 清除"
+    ask_firewall firewall "$cfg"
+    if [ $usepeers = 1 ]; then
+      ask_pw pw "共享密码（可留空，仅服务名单内客户端）" "$(cget "$cfg" password '')" 1
+    else
+      ask_pw pw "共享密码（yamabiko 用）" "$(cget "$cfg" password '')"
+    fi
+  fi
   if [ "$gw" = 1 ] && ! command -v nft >/dev/null 2>&1 && ! command -v iptables >/dev/null 2>&1; then
     warn "未找到 nft / iptables，-gateway 的 NAT 规则可能无法配置"
-  fi
-  [ "$(cbool "$cfg" streams true)" = 1 ] && streams=y || streams=n
-  yn "流模式（-streams，yamabiko 加速）？" "$streams" && streams=1 || streams=0
-  [ "$(cbool "$cfg" fec true)" = 1 ] && fec=y || fec=n
-  yn "前向纠错（-fec）？" "$fec" && fec=1 || fec=0
-  [ "$(cbool "$cfg" multi true)" = 1 ] && multi=y || multi=n
-  yn "多客户端（-multi）？" "$multi" && multi=1 || multi=0
-  ask_transport transport "传输方式（-transport）" "$(cget "$cfg" transport udp)"
-  [ "$(cbool "$cfg" client-to-client false)" = 1 ] && c2c=y || c2c=n
-  yn "客户端互通（-client-to-client）？" "$c2c" && c2c=1 || c2c=0
-  ask_opt maxrate "端口限速（-max-rate，如 100M）" "$(cget "$cfg" max-rate '')" valid_rate "格式无效，例如 100M" "留空不限，输入 - 清除"
-  [ -n "$(cget "$cfg" peers '')" ] && usepeers=y || usepeers=n
-  yn "使用客户端名单（每客户端独立密码/地址）？" "$usepeers" && usepeers=1 || usepeers=0
-  if [ $usepeers = 1 ] && [ -z "$(peers_names)" ]; then
-    warn "名单为空，暂不启用（先添加客户端）"
-    usepeers=0
-  fi
-  ask_opt looksite "伪装站点（-look-site，look=quic 用）" "$(cget "$cfg" look-site '')" valid_hostport_one "格式无效，例如 www.example.org:443" "留空=自动，输入 - 清除"
-  ask_opt control "控制接口（-control，unix:/路径 或 127.0.0.1:端口）" "$(cget "$cfg" control 'unix:/run/tsubasa-control.sock')" valid_control "格式无效：unix:/路径 或 127.0.0.1:端口" "留空=默认，输入 - 清除"
-  ask_firewall firewall "$cfg"
-  if [ $usepeers = 1 ]; then
-    ask_pw pw "共享密码（可留空，仅服务名单内客户端）" "$(cget "$cfg" password '')" 1
-  else
-    ask_pw pw "共享密码（yamabiko 用）" "$(cget "$cfg" password '')"
   fi
   cfg_backup_for "$cfg"
   toml_set "$cfg" mode '"server"'
@@ -1682,6 +1715,10 @@ conf_tun_client() { # 配置向导：tsubasa-tun 客户端
     tun_cfg_temp_init
   fi
   [ -e /dev/net/tun ] || warn "未找到 /dev/net/tun（TUN/TAP），tsubasa-tun 可能无法启动"
+  wiz_quick || {
+    cleanup_tmp
+    return 1
+  }
   local conn=1
   [ -n "$(cget "$cfg" via '')" ] && conn=2
   choose conn "连接方式" "直连（-server）" "经中继（-via）" || {
@@ -1697,17 +1734,32 @@ conf_tun_client() { # 配置向导：tsubasa-tun 客户端
     ask_hostport via "中继首跳（-via，host:port，多个逗号分隔）" "$(cget "$cfg" via '')" 1
     ask_pw viapw "中继密码（-via-password）" "$(cget "$cfg" via-password '')"
   fi
-  ask_valid tunaddr "本机隧道地址（10.9.0.2/24）" "$(cget "$cfg" tun-addr '10.9.0.2/24')" valid_tun_addr "格式无效，例如 10.9.0.2/24"
-  ask_valid routes "隧道网段（0.0.0.0/0=全局）" "$(cget "$cfg" routes '0.0.0.0/0')" valid_routes "格式无效，例如 0.0.0.0/0 或 10.0.0.0/8"
-  ask_valid tunname "TUN 网卡名（-tun）" "$(cget "$cfg" tun 'tsub0')" valid_ifname "需为 1-15 位字母数字._-"
-  ask_int tunmtu "TUN MTU（-tun-mtu）" "$(cget "$cfg" tun-mtu 1380)" 576 65000
-  [ "$(cbool "$cfg" fec true)" = 1 ] && fec=y || fec=n
-  yn "前向纠错（-fec，需服务端同样开启）？" "$fec" && fec=1 || fec=0
-  [ "$(cbool "$cfg" obfs true)" = 1 ] && obfs=y || obfs=n
-  yn "混淆（-obfs）？" "$obfs" && obfs=1 || obfs=0
-  ask_look_block "$cfg" look obfs lookname
-  ask_transport transport "传输方式（-transport）" "$(cget "$cfg" transport udp)"
-  ask_int paths "路径数（-paths）" "$(cget "$cfg" paths 1)" 1 16
+  if [ "$WIZ_QUICK" = 1 ]; then
+    # 快速配置：其余参数沿用现有配置或默认值
+    tunaddr=$(cget "$cfg" tun-addr '10.9.0.2/24')
+    routes=$(cget "$cfg" routes '0.0.0.0/0')
+    tunname=$(cget "$cfg" tun 'tsub0')
+    tunmtu=$(cget "$cfg" tun-mtu 1380)
+    [ "$(cbool "$cfg" fec true)" = 1 ] && fec=1 || fec=0
+    [ "$(cbool "$cfg" obfs true)" = 1 ] && obfs=1 || obfs=0
+    look=$(cget "$cfg" look '')
+    lookname=$(cget "$cfg" look-name '')
+    transport=$(cget "$cfg" transport udp)
+    paths=$(cget "$cfg" paths 1)
+    inf "快速配置：隧道 $tunaddr，路由 $routes，FEC $(onoff "$fec")，混淆 $(onoff "$obfs")，传输 $transport"
+  else
+    ask_valid tunaddr "本机隧道地址（10.9.0.2/24）" "$(cget "$cfg" tun-addr '10.9.0.2/24')" valid_tun_addr "格式无效，例如 10.9.0.2/24"
+    ask_valid routes "隧道网段（0.0.0.0/0=全局）" "$(cget "$cfg" routes '0.0.0.0/0')" valid_routes "格式无效，例如 0.0.0.0/0 或 10.0.0.0/8"
+    ask_valid tunname "TUN 网卡名（-tun）" "$(cget "$cfg" tun 'tsub0')" valid_ifname "需为 1-15 位字母数字._-"
+    ask_int tunmtu "TUN MTU（-tun-mtu）" "$(cget "$cfg" tun-mtu 1380)" 576 65000
+    [ "$(cbool "$cfg" fec true)" = 1 ] && fec=y || fec=n
+    yn "前向纠错（-fec，需服务端同样开启）？" "$fec" && fec=1 || fec=0
+    [ "$(cbool "$cfg" obfs true)" = 1 ] && obfs=y || obfs=n
+    yn "混淆（-obfs）？" "$obfs" && obfs=1 || obfs=0
+    ask_look_block "$cfg" look obfs lookname
+    ask_transport transport "传输方式（-transport）" "$(cget "$cfg" transport udp)"
+    ask_int paths "路径数（-paths）" "$(cget "$cfg" paths 1)" 1 16
+  fi
   ask_pw pw "连接密码（同服务端）" "$(cget "$cfg" password '')"
   cfg_backup_for "$cfg"
   toml_set "$cfg" mode '"client"'
@@ -1735,15 +1787,27 @@ conf_tun_client() { # 配置向导：tsubasa-tun 客户端
 conf_server() { # 配置向导：tsubasa-server
   local listen upstream fec transport workers idle looksite firewall pw
   screen "UDP 转发服务端"
+  wiz_quick || return 1
   ask_listen listen "监听地址:端口（:15300 或端口范围）" "$(cget "$SRV_CFG" listen ':15300')"
   ask_hostport upstream "上游 UDP 地址（如 127.0.0.1:51820）" "$(cget "$SRV_CFG" upstream '127.0.0.1:51820')"
-  [ "$(cbool "$SRV_CFG" fec true)" = 1 ] && fec=y || fec=n
-  yn "前向纠错（-fec，需客户端同样开启）？" "$fec" && fec=1 || fec=0
-  ask_transport transport "传输方式（-transport）" "$(cget "$SRV_CFG" transport udp)"
-  ask_int workers "工作线程数（-workers）" "$(cget "$SRV_CFG" workers 1)" 1 64
-  ask_valid idle "空闲超时（-idle，如 2m，0=不限）" "$(cget "$SRV_CFG" idle '2m')" valid_duration "格式无效，例如 2m、90s、0"
-  ask_opt looksite "伪装站点 host:port（-look-site）" "$(cget "$SRV_CFG" look-site '')" valid_hostport_one "格式无效，例如 www.example.org:443" "留空=自动，输入 - 清除"
-  ask_firewall firewall "$SRV_CFG"
+  if [ "$WIZ_QUICK" = 1 ]; then
+    # 快速配置：其余参数沿用现有配置或默认值
+    [ "$(cbool "$SRV_CFG" fec true)" = 1 ] && fec=1 || fec=0
+    transport=$(cget "$SRV_CFG" transport udp)
+    workers=$(cget "$SRV_CFG" workers 1)
+    idle=$(cget "$SRV_CFG" idle '2m')
+    looksite=$(cget "$SRV_CFG" look-site '')
+    [ "$(cbool "$SRV_CFG" firewall true)" = 1 ] && firewall=1 || firewall=0
+    inf "快速配置：FEC $(onoff "$fec")，传输 $transport，线程 $workers，空闲 $idle，防火墙 $(onoff "$firewall")"
+  else
+    [ "$(cbool "$SRV_CFG" fec true)" = 1 ] && fec=y || fec=n
+    yn "前向纠错（-fec，需客户端同样开启）？" "$fec" && fec=1 || fec=0
+    ask_transport transport "传输方式（-transport）" "$(cget "$SRV_CFG" transport udp)"
+    ask_int workers "工作线程数（-workers）" "$(cget "$SRV_CFG" workers 1)" 1 64
+    ask_valid idle "空闲超时（-idle，如 2m，0=不限）" "$(cget "$SRV_CFG" idle '2m')" valid_duration "格式无效，例如 2m、90s、0"
+    ask_opt looksite "伪装站点 host:port（-look-site）" "$(cget "$SRV_CFG" look-site '')" valid_hostport_one "格式无效，例如 www.example.org:443" "留空=自动，输入 - 清除"
+    ask_firewall firewall "$SRV_CFG"
+  fi
   if [ "$firewall" = 1 ] && ! command -v nft >/dev/null 2>&1; then
     warn "未找到 nft（nftables），-firewall 规则将无法生效"
   fi
@@ -1768,15 +1832,27 @@ conf_server() { # 配置向导：tsubasa-server
 conf_client() { # 配置向导：tsubasa-client
   local listen server fec obfs paths transport look lookname pw
   screen "UDP 转发客户端"
+  wiz_quick || return 1
   ask_listen listen "本地监听地址（应用发到这里）" "$(cget "$CLIENT_CFG" listen '127.0.0.1:15301')"
   ask_hostport server "服务端地址（host:port，多个逗号分隔）" "$(cget "$CLIENT_CFG" server '')" 1
-  [ "$(cbool "$CLIENT_CFG" fec true)" = 1 ] && fec=y || fec=n
-  yn "前向纠错（-fec，需服务端同样开启）？" "$fec" && fec=1 || fec=0
-  [ "$(cbool "$CLIENT_CFG" obfs true)" = 1 ] && obfs=y || obfs=n
-  yn "混淆（-obfs）？" "$obfs" && obfs=1 || obfs=0
-  ask_transport transport "传输方式（-transport）" "$(cget "$CLIENT_CFG" transport udp)"
-  ask_int paths "路径数（-paths）" "$(cget "$CLIENT_CFG" paths 1)" 1 16
-  ask_look_block "$CLIENT_CFG" look obfs lookname
+  if [ "$WIZ_QUICK" = 1 ]; then
+    # 快速配置：其余参数沿用现有配置或默认值
+    [ "$(cbool "$CLIENT_CFG" fec true)" = 1 ] && fec=1 || fec=0
+    [ "$(cbool "$CLIENT_CFG" obfs true)" = 1 ] && obfs=1 || obfs=0
+    transport=$(cget "$CLIENT_CFG" transport udp)
+    paths=$(cget "$CLIENT_CFG" paths 1)
+    look=$(cget "$CLIENT_CFG" look '')
+    lookname=$(cget "$CLIENT_CFG" look-name '')
+    inf "快速配置：FEC $(onoff "$fec")，混淆 $(onoff "$obfs")，传输 $transport，路径 $paths"
+  else
+    [ "$(cbool "$CLIENT_CFG" fec true)" = 1 ] && fec=y || fec=n
+    yn "前向纠错（-fec，需服务端同样开启）？" "$fec" && fec=1 || fec=0
+    [ "$(cbool "$CLIENT_CFG" obfs true)" = 1 ] && obfs=y || obfs=n
+    yn "混淆（-obfs）？" "$obfs" && obfs=1 || obfs=0
+    ask_transport transport "传输方式（-transport）" "$(cget "$CLIENT_CFG" transport udp)"
+    ask_int paths "路径数（-paths）" "$(cget "$CLIENT_CFG" paths 1)" 1 16
+    ask_look_block "$CLIENT_CFG" look obfs lookname
+  fi
   ask_pw pw "共享密码（同服务端）" "$(cget "$CLIENT_CFG" password '')"
   cfg_backup "$CLIENT_CFG"
   toml_set "$CLIENT_CFG" listen "$(tq "$listen")"
@@ -1798,19 +1874,33 @@ conf_client() { # 配置向导：tsubasa-client
 conf_middle() { # 配置向导：tsubasa-middle
   local listen next password uppw fec obfs transport paths workers looksite firewall
   screen "中继节点"
+  wiz_quick || return 1
   ask_listen listen "下游监听地址（面向客户端）" "$(cget "$MID_CFG" listen ':15300')"
   ask_hostport next "下一跳（-next，host:port，多个逗号分隔）" "$(cget "$MID_CFG" next '')" 1
   ask_pw password "下游密码（客户端用）" "$(cget "$MID_CFG" password '')"
-  ask_pw uppw "上游密码（-up-password，留空同下游）" "$(cget "$MID_CFG" up-password '')" 1
-  [ "$(cbool "$MID_CFG" fec true)" = 1 ] && fec=y || fec=n
-  yn "前向纠错（-fec）？" "$fec" && fec=1 || fec=0
-  [ "$(cbool "$MID_CFG" obfs true)" = 1 ] && obfs=y || obfs=n
-  yn "到下一跳的混淆（-obfs）？" "$obfs" && obfs=1 || obfs=0
-  ask_transport transport "下游传输（-transport）" "$(cget "$MID_CFG" transport udp)"
-  ask_int paths "下一跳路径数（-paths）" "$(cget "$MID_CFG" paths 1)" 1 16
-  ask_int workers "下游线程数（-workers）" "$(cget "$MID_CFG" workers 1)" 1 64
-  ask_opt looksite "伪装站点 host:port（-look-site）" "$(cget "$MID_CFG" look-site '')" valid_hostport_one "格式无效，例如 www.example.org:443" "留空=自动，输入 - 清除"
-  ask_firewall firewall "$MID_CFG"
+  if [ "$WIZ_QUICK" = 1 ]; then
+    # 快速配置：其余参数沿用现有配置或默认值
+    uppw=$(cget "$MID_CFG" up-password '')
+    [ "$(cbool "$MID_CFG" fec true)" = 1 ] && fec=1 || fec=0
+    [ "$(cbool "$MID_CFG" obfs true)" = 1 ] && obfs=1 || obfs=0
+    transport=$(cget "$MID_CFG" transport udp)
+    paths=$(cget "$MID_CFG" paths 1)
+    workers=$(cget "$MID_CFG" workers 1)
+    looksite=$(cget "$MID_CFG" look-site '')
+    [ "$(cbool "$MID_CFG" firewall true)" = 1 ] && firewall=1 || firewall=0
+    inf "快速配置：FEC $(onoff "$fec")，混淆 $(onoff "$obfs")，传输 $transport，路径 $paths，线程 $workers，防火墙 $(onoff "$firewall")"
+  else
+    ask_pw uppw "上游密码（-up-password，留空同下游）" "$(cget "$MID_CFG" up-password '')" 1
+    [ "$(cbool "$MID_CFG" fec true)" = 1 ] && fec=y || fec=n
+    yn "前向纠错（-fec）？" "$fec" && fec=1 || fec=0
+    [ "$(cbool "$MID_CFG" obfs true)" = 1 ] && obfs=y || obfs=n
+    yn "到下一跳的混淆（-obfs）？" "$obfs" && obfs=1 || obfs=0
+    ask_transport transport "下游传输（-transport）" "$(cget "$MID_CFG" transport udp)"
+    ask_int paths "下一跳路径数（-paths）" "$(cget "$MID_CFG" paths 1)" 1 16
+    ask_int workers "下游线程数（-workers）" "$(cget "$MID_CFG" workers 1)" 1 64
+    ask_opt looksite "伪装站点 host:port（-look-site）" "$(cget "$MID_CFG" look-site '')" valid_hostport_one "格式无效，例如 www.example.org:443" "留空=自动，输入 - 清除"
+    ask_firewall firewall "$MID_CFG"
+  fi
   if [ "$firewall" = 1 ] && ! command -v nft >/dev/null 2>&1; then
     warn "未找到 nft（nftables），-firewall 规则将无法生效"
   fi
@@ -3536,10 +3626,10 @@ tune_write() { # 生成 sysctl 配置（参数：缓冲 MB）
     printf 'net.core.rmem_max = %s\nnet.core.wmem_max = %s\n' "$bytes" "$bytes"
     if [ "$mb" -le 8 ]; then
       printf 'net.core.rmem_default = 262144\nnet.core.wmem_default = 262144\n'
-      printf 'net.core.udp_rmem_min = 8192\nnet.core.udp_wmem_min = 8192\n'
+      printf 'net.ipv4.udp_rmem_min = 8192\nnet.ipv4.udp_wmem_min = 8192\n'
     else
       printf 'net.core.rmem_default = 1048576\nnet.core.wmem_default = 1048576\n'
-      printf 'net.core.udp_rmem_min = 16384\nnet.core.udp_wmem_min = 16384\n'
+      printf 'net.ipv4.udp_rmem_min = 16384\nnet.ipv4.udp_wmem_min = 16384\n'
       printf 'net.core.netdev_max_backlog = 16384\nnet.core.netdev_budget = 600\n'
       printf 'net.core.somaxconn = 8192\n'
       printf 'net.ipv4.tcp_rmem = 4096 131072 33554432\nnet.ipv4.tcp_wmem = 4096 65536 33554432\n'
@@ -3561,6 +3651,19 @@ tune_write() { # 生成 sysctl 配置（参数：缓冲 MB）
       printf 'net.netfilter.nf_conntrack_udp_timeout_stream = 180\n'
     fi
   } >"$tmp"
+  # 过滤本内核不存在的参数（如精简内核缺某些 sysctl），避免 sysctl -p 报错
+  {
+    while IFS= read -r line; do
+      case $line in
+        '#'*) printf '%s\n' "$line" ;;
+        *' = '*)
+          k=${line%% = *}
+          [ -e "/proc/sys/${k//.//}" ] && printf '%s\n' "$line"
+          ;;
+      esac
+    done <"$tmp"
+  } >"$tmp.f"
+  mv -f "$tmp.f" "$tmp"
   mkdir -p /etc/sysctl.d
   install -m 644 "$tmp" "$TUNE_CONF" && rm -f "$tmp"
 }
@@ -3573,9 +3676,9 @@ tune_apply() { # 应用调优（参数：缓冲 MB）
   }
   if command -v sysctl >/dev/null 2>&1; then
     out=$(sysctl -p "$TUNE_CONF" 2>&1)
-    if printf '%s' "$out" | grep -qiE 'cannot stat|invalid|error'; then
-      warn "部分参数未被内核接受（已跳过）："
-      printf '%s\n' "$out" | grep -iE 'cannot stat|invalid|error' | head -n 5 | pipe_say
+    if printf '%s' "$out" | grep -qiE 'cannot stat|invalid|error|permitted'; then
+      warn "部分参数未能立即生效（容器或权限受限时可忽略）："
+      printf '%s\n' "$out" | grep -iE 'cannot stat|invalid|error|permitted' | head -n 5 | pipe_say
     fi
   else
     warn "未找到 sysctl，配置已写入但未立即生效"
@@ -3628,7 +3731,7 @@ tune_summary() { # 调优状态摘要
 tune_show() { # 显示当前调优值
   local k v
   for k in net.core.rmem_max net.core.wmem_max net.core.rmem_default net.core.wmem_default \
-    net.core.udp_rmem_min net.core.udp_wmem_min net.core.netdev_max_backlog net.core.somaxconn \
+    net.ipv4.udp_rmem_min net.ipv4.udp_wmem_min net.core.netdev_max_backlog net.core.somaxconn \
     net.ipv4.tcp_rmem net.ipv4.tcp_wmem net.ipv4.tcp_congestion_control net.core.default_qdisc \
     net.ipv4.ip_forward net.ipv6.conf.all.forwarding net.ipv4.tcp_syncookies \
     net.ipv4.ip_local_port_range fs.file-max net.netfilter.nf_conntrack_max; do
