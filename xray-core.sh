@@ -295,9 +295,18 @@ pub_ip() {
 
 get_ip() {
   [ -n "$IPDONE" ] && return 0
+  local u ip
   IP4=$(pub_ip 4 '^[0-9]+(\.[0-9]+){3}$' https://api.ipify.org https://ifconfig.me https://icanhazip.com)
-  has_v6_global && IP6=$(pub_ip 6 '^[0-9a-fA-F:]*:[0-9a-fA-F:]*$' https://api6.ipify.org https://ifconfig.me https://icanhazip.com)
-  [ -n "$IP4$IP6" ] && IPDONE=1
+  if [ -z "$IP6" ] && has_v6_global; then
+    for u in https://api6.ipify.org https://ifconfig.me https://icanhazip.com; do
+      ip=$(curl -6fsS -m4 "$u" 2>/dev/null | tr -d '[:space:]')
+      valid_ipv6 "$ip" && {
+        IP6=$ip
+        break
+      }
+    done
+  fi
+  [ -n "$IP4" ] && IPDONE=1
   return 0
 }
 
@@ -305,7 +314,7 @@ fetch_file() {
   local f=$1 t=$1.tmp u
   shift
   for u; do
-    if curl -fsSL -m300 "$u" -o "$t" 2>/dev/null && [ -s "$t" ] && mv -f "$t" "$f"; then return 0; fi
+    if curl -fsSL --retry 2 --retry-delay 1 -m300 "$u" -o "$t" 2>/dev/null && [ -s "$t" ] && mv -f "$t" "$f"; then return 0; fi
   done
   rm -f "$t"
   return 1
@@ -497,7 +506,7 @@ reload() {
   fi
   svc_enable
   svc "$mode" || warn "服务重启命令返回异常"
-  for i in 1 2 3 4 5 6 7 8 9 10; do
+  for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
     sleep 0.3
     if is_up; then
       ok "运行中"
@@ -533,6 +542,7 @@ cfg_commit() {
     return 1
   fi
   old=$(cat "$CFG" 2>/dev/null || true)
+  [ -f "$CFG" ] && cp -p "$CFG" "$CFG.bak"
   cfg_install "$t" || {
     err "保存失败"
     return 1
@@ -812,7 +822,7 @@ cert_import() {
 }
 
 cert_acme() {
-  local d=$1 e=$2 a=$ACME_HOME/acme.sh t out
+  local d=$1 e=$2 a=$ACME_HOME/acme.sh t out rl
   warn "域名需解析到本机，且 TCP 80 端口空闲"
   port_used 80 tcp && {
     err "TCP 80 已占用"
@@ -829,7 +839,7 @@ cert_acme() {
   fi
   if [ ! -x "$a" ]; then
     t=$(mktemp -d)
-    curl -fsSL -m60 "https://raw.githubusercontent.com/acmesh-official/acme.sh/$ACME_TAG/acme.sh" -o "$t/acme.sh" \
+    curl -fsSL --retry 2 --retry-delay 1 -m60 "https://raw.githubusercontent.com/acmesh-official/acme.sh/$ACME_TAG/acme.sh" -o "$t/acme.sh" \
       || {
         err "下载 acme.sh 失败"
         rm -rf "$t"
@@ -858,10 +868,18 @@ cert_acme() {
     printf '%s\n' "$out" | tail -n 6 | pipe_say
     return 1
   fi
-  # 续期回调：恢复证书/私钥权限（内核自动重载或热加载，无需重启服务）
+  # 续期回调：恢复证书/私钥权限；Xray 不自动重载证书，需重启服务（ACME_RESTART=1）
+  rl="chgrp $USR '$CERTS/$d.key'; chmod 640 '$CERTS/$d.key'; chmod 644 '$CERTS/$d.crt'"
+  if [ "${ACME_RESTART:-0}" = 1 ]; then
+    if [ "$INIT" = systemd ]; then
+      rl+="; systemctl try-restart $SVC >/dev/null 2>&1"
+    else
+      rl+="; rc-service $SVC status >/dev/null 2>&1 && rc-service $SVC restart >/dev/null 2>&1"
+    fi
+  fi
   "$a" --home "$ACME_HOME" --install-cert -d "$d" --ecc \
     --fullchain-file "$CERTS/$d.crt" --key-file "$CERTS/$d.key" \
-    --reloadcmd "chgrp $USR '$CERTS/$d.key'; chmod 640 '$CERTS/$d.key'; chmod 644 '$CERTS/$d.crt'" >/dev/null 2>&1 \
+    --reloadcmd "$rl" >/dev/null 2>&1 \
     || {
       err "证书安装失败"
       return 1
@@ -897,6 +915,10 @@ pick_cert() {
         ask_domain d || return 1
         ask e "邮箱${D}（到期提醒，0=返回）${N}" "admin@$d"
         [ "$e" = 0 ] && return 1
+        [[ $e =~ ^[^[:space:]@]+@[^[:space:]@]+\.[^[:space:]@]+$ ]] || {
+          err "邮箱无效"
+          return 1
+        }
         cert_acme "$d" "$e" || return 1
         CERT_DOMAIN=$d
         ;;
@@ -1027,6 +1049,7 @@ edit_cert() {
 # 入站字段：重置 UUID
 edit_uuid() {
   local tag=$1 id
+  yn "确认重置 UUID？旧 UUID 将立即失效" n || return 1
   id=$(cat /proc/sys/kernel/random/uuid)
   jq_commit --arg t "$tag" --arg v "$id" "$JQ_IB"'cfg_list |= map(if it==$t then ib_set_uuid($v) else . end)' || return 1
   ok "UUID 已重置"
@@ -1035,6 +1058,7 @@ edit_uuid() {
 # 入站字段：重置密码 / PSK（Shadowsocks 按加密方式决定长度）
 edit_pw() {
   local tag=$1 method kind n pw
+  yn "确认重置密码？旧密码将立即失效" n || return 1
   kind=$(jq -r --arg t "$tag" "$JQ_IB"'cfg_list[]|select(it==$t)|ib_pw_kind' "$CFG" 2>/dev/null)
   if [ "$kind" = uuid ]; then
     pw=$(cat /proc/sys/kernel/random/uuid)
@@ -1168,7 +1192,7 @@ menu_add() {
 inb_rows() { # 打印带序号的入站列表（不含返回项）
   jq -r "$JQ_IB"'cfg_list|to_entries[]|(.key+1) as $i|.value as $v|[ $i, ($v|it), ($v|ib_desc), ($v|"\(ib_port)/\(ib_port_disp)") ]|@tsv' "$CFG" \
     | while IFS=$'\t' read -r i t desc prt; do
-      printf '%s%2s%s %-24s %s%s%s %s\n' "$C" "$i" "$N" "$t" "$D" "$desc" "$N" "$prt"
+      printf '%s%2s%s %-30s %s%s%s %s\n' "$C" "$i" "$N" "$t" "$D" "$desc" "$N" "$prt"
     done
 }
 
@@ -1234,8 +1258,12 @@ cert_in_use() { # $1=证书路径：被任何入站引用则返回 0
   [ -n "$(jq -r --arg c "$1" "$CERT_REFS_JQ"'|index($c)//empty' "$CFG" 2>/dev/null)" ]
 }
 
+cert_refs() { # $1=证书路径：返回引用该证书的入站数
+  jq -r --arg c "$1" "$CERT_REFS_JQ"'|map(select(.==$c))|length' "$CFG" 2>/dev/null || echo 0
+}
+
 menu_cert() {
-  local c f d t any
+  local c f d t any r
   while :; do
     screen "证书管理"
     any=0
@@ -1245,7 +1273,8 @@ menu_cert() {
       d=${f##*/}
       d=${d%.crt}
       if is_self "$f"; then t=自签; else t=正式; fi
-      cert_in_use "$f" && t="$t · 使用中"
+      r=$(cert_refs "$f")
+      [[ $r =~ ^[0-9]+$ ]] && [ "$r" -gt 0 ] && t="$t · 使用中 ×$r"
       printf '%-26s %s到期 %s · %s%s\n' "$d" "$D" "$(cert_end "$f")" "$t" "$N"
     done
     [ $any = 1 ] || dim "暂无证书"
@@ -1334,6 +1363,14 @@ menu_update() {
   is_up && was_up=1
   if ! $CORE_INSTALL "$tag"; then
     rm -f "$oldbin"
+    return
+  fi
+  if ! cfg_check_tmp "$CFG" >/dev/null 2>&1; then
+    [ -s "$oldbin" ] && {
+      mv -f "$oldbin" "$BIN"
+      fix_perms || true
+    }
+    err "新内核无法加载现有配置，已恢复原内核"
     return
   fi
   if svc_write && reload keep; then
@@ -1709,12 +1746,12 @@ relay_apply_rules() {
     printf 'table %s %s {\n  chain prerouting {\n    type nat hook prerouting priority -100; policy accept;\n' "$tbl" "$NFT_TABLE"
     for line in "${cur[@]}"; do
       read -r p lp dip dp <<<"$line"
-      [ "$p" = udp ] || printf '    tcp dport %s dnat to %s%s%s:%s\n' "$lp" "$br1" "$dip" "$br2" "$dp"
-      [ "$p" = tcp ] || printf '    udp dport %s dnat to %s%s%s:%s\n' "$lp" "$br1" "$dip" "$br2" "$dp"
+      [ "$p" = udp ] || printf '    tcp dport %s counter dnat to %s%s%s:%s\n' "$lp" "$br1" "$dip" "$br2" "$dp"
+      [ "$p" = tcp ] || printf '    udp dport %s counter dnat to %s%s%s:%s\n' "$lp" "$br1" "$dip" "$br2" "$dp"
     done
     for line in "${hops[@]}"; do
       read -r lp dp p <<<"$line"
-      printf '    udp dport %s redirect to :%s\n' "$lp" "$dp"
+      printf '    udp dport %s counter redirect to :%s\n' "$lp" "$dp"
     done
     printf '  }\n'
     if [ ${#hops[@]} -gt 0 ]; then
@@ -1722,16 +1759,16 @@ relay_apply_rules() {
       for line in "${hops[@]}"; do
         read -r lp dp p la <<<"$line"
         if [ -z "$la" ] || [ "$la" = 0.0.0.0 ] || [ "$la" = :: ]; then
-          printf '    fib daddr type local udp dport %s dnat to %s:%s\n' "$lp" "$lo" "$dp"
+          printf '    fib daddr type local udp dport %s counter dnat to %s:%s\n' "$lp" "$lo" "$dp"
         elif [[ $la == *:* ]]; then
-          [ "$fam" = ip6 ] && printf '    fib daddr type local udp dport %s dnat to [%s]:%s\n' "$lp" "$la" "$dp"
+          [ "$fam" = ip6 ] && printf '    fib daddr type local udp dport %s counter dnat to [%s]:%s\n' "$lp" "$la" "$dp"
         else
-          [ "$fam" = ip ] && printf '    fib daddr type local udp dport %s dnat to %s:%s\n' "$lp" "$la" "$dp"
+          [ "$fam" = ip ] && printf '    fib daddr type local udp dport %s counter dnat to %s:%s\n' "$lp" "$la" "$dp"
         fi
       done
       printf '  }\n'
     fi
-    [ ${#cur[@]} -gt 0 ] && printf '  chain postrouting {\n    type nat hook postrouting priority 100; policy accept;\n    ct status dnat masquerade\n  }\n'
+    [ ${#cur[@]} -gt 0 ] && printf '  chain postrouting {\n    type nat hook postrouting priority 100; policy accept;\n    ct status dnat counter masquerade\n  }\n'
     printf '}\n'
   }
   {
@@ -2032,7 +2069,10 @@ main() {
     }
   fi
   if [ $fresh = 1 ]; then $CORE_INSTALL || exit 1; else refresh_ver; fi
-  cfg_init
+  cfg_init || exit 1
+  if [ "$(hop_count)" -gt 0 ] || [ "$(relay_count)" -gt 0 ]; then
+    relay_apply_rules >/dev/null 2>&1 || warn "转发/端口跳跃规则恢复失败（请检查 nftables）"
+  fi
   svc_write
   [ $fresh = 1 ] && ok "安装完成"
   [ "$(n_inb 2>/dev/null || echo 0)" -gt 0 ] || svc_disable
@@ -2072,6 +2112,8 @@ CORE_INSTALL=xray_install
 CORE_PKGS=(curl jq unzip openssl ca-certificates iproute2)
 CORE_CMDS=(curl jq unzip openssl)
 CORE_PUBKEY_RE='/^Password/'
+# Xray 不自动重载证书文件，ACME 续期后需要重启服务
+ACME_RESTART=1
 PROTOS=(VLESS:add_vless VMess:add_vmess Trojan:add_trojan Shadowsocks:add_ss Hysteria2:add_hy2)
 
 # ── jq 访问器：把 xray 配置结构收敛到 ib_*，通用部分只认 ib_* ──
@@ -2145,7 +2187,7 @@ CN_UA_IPHONE='Mozilla/5.0 (iPhone; CPU iPhone OS 27_0 like Mac OS X) AppleWebKit
 # ── 内核安装与初始化 ──
 xray_fetch() {
   local url=https://github.com/XTLS/Xray-core/releases/download/$1/Xray-linux-$ARCH.zip want got
-  curl -fsSL -m300 -o "$2/x.zip" "$url" || {
+  curl -fsSL --retry 2 --retry-delay 1 -m300 -o "$2/x.zip" "$url" || {
     err "下载失败"
     return 1
   }
@@ -2535,7 +2577,7 @@ add_hy2() {
 
 # ── 分享链接 ──
 link_of() {
-  local tag=$1 host=$2 sfx=${3:-} proto port cred flow sec net path sni sid pbk enc ssm ssp q pin name hop wspath gsvc upass vj hupath alpn sn
+  local tag=$1 host=$2 sfx=${3:-} proto port cred flow sec net path sni sid pbk enc ssm ssp q pin name hop wspath gsvc upass vj hupath alpn sn su
   {
     read -r proto
     read -r port
@@ -2622,8 +2664,8 @@ link_of() {
           --arg xp "$path" --arg hp "$hupath" '
           {v:"2", ps:$ps, add:$add, port:$port, id:$id, aid:"0", scy:"aes-128-gcm",
            net:(if $net=="raw" or $net=="" then "tcp" else $net end),
-           type:(if $net=="grpc" then "gun" else "none" end),
-           host:(if $net=="ws" or $net=="httpupgrade" then $sni else "" end),
+           type:(if $net=="grpc" then "gun" elif $net=="xhttp" then "auto" else "none" end),
+           host:(if $net=="ws" or $net=="httpupgrade" or $net=="xhttp" then $sni else "" end),
            path:(if $net=="ws" then $pth elif $net=="grpc" then $svc elif $net=="xhttp" then $xp elif $net=="httpupgrade" then $hp else "" end),
            tls:(if $sec=="tls" then "tls" else "" end),
            sni:(if $sec=="tls" then $sni else "" end)}
@@ -2659,7 +2701,8 @@ link_of() {
       fi
       ;;
     shadowsocks)
-      echo "ss://$(urlenc "$ssm"):$(urlenc "$ssp")@$host:$port#$name"
+      su=$(printf '%s:%s' "$ssm" "$ssp" | base64 | tr -d '\n=' | tr '+/' '-_')
+      echo "ss://$su@$host:$port#$name"
       ;;
     hysteria)
       q="sni=$(urlenc "$sni")"
@@ -3069,6 +3112,7 @@ edit_sni() {
 
 edit_enc() {
   local tag=$1 t
+  yn "确认重置加密密钥？旧密钥将立即失效" n || return 1
   choose t "认证方式" "X25519" "ML-KEM-768" || return 1
   gen_enc "$t" || {
     err "vlessenc 失败"
