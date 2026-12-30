@@ -1922,6 +1922,368 @@ conf_middle() { # 配置向导：tsubasa-middle
   inf "更多参数可在「逐项修改」中调整"
 }
 
+# ── 一键最佳配置（借鉴 yamabiko-slugger / tsubasa_wiki 的一键最佳状态） ────
+
+best_need_core() { # 一键配置前确认内核已安装
+  local b
+  for b in tsubasa-tun tsubasa-server tsubasa-client tsubasa-middle; do
+    [ -x "$BIN_DIR/$b" ] && continue
+    warn "尚未安装内核"
+    yn "立即安装最新版内核？" y || return 1
+    core_install || return 1
+    break
+  done
+}
+
+best_tune_ask() { # 询问并应用系统调优（BBR/fq + 大缓冲 + 网卡加速）
+  yn "同时应用系统调优（BBR/fq、UDP 大缓冲、网卡加速）？" y || return 0
+  tune_apply "$(tune_buf_mb)"
+  tune_nic
+  tune_overrides
+}
+
+best_start() { # 启动角色服务（参数：角色）
+  local svc
+  svc=$(role_svc "$1")
+  is_up "$svc" && return 0
+  svc_enable "$svc" || warn "开机自启设置失败（服务仍会启动）"
+  init_do start "$svc"
+  if wait_up "$svc"; then
+    ok "服务已启动"
+    verify_listen "$1"
+    return 0
+  fi
+  err "服务启动失败"
+  svc_log_tail "$svc" | pipe_say
+  return 1
+}
+
+urldecode() { # URL 解码（%XX 与 +）
+  local s=${1//+/ }
+  printf '%b' "${s//%/\\x}"
+}
+
+link_ip_to_addr() { # 由链接 ip= 推导本机隧道地址（网段地址取 +2，主机地址保留；支持双栈逗号列表）
+  local x out='' IFS=,
+  for x in $1; do
+    case $x in
+      *.*.*.0/*) x="${x%.0/*}.2/${x#*/}" ;;
+      *::/*) x="${x%::/*}::2/${x#*/}" ;;
+    esac
+    out+="${out:+,}$x"
+  done
+  printf '%s' "$out"
+}
+
+link_parse() { # 解析 tsubasa:// 链接 → LK_SERVER LK_PW LK_TRANSPORT LK_OBFS LK_PREFIX LK_LOOK LK_SNI LK_IP LK_VIA
+  local u=$1 q='' kv k v
+  LK_SERVER='' LK_PW='' LK_TRANSPORT=udp LK_OBFS=0 LK_PREFIX='' LK_LOOK='' LK_SNI='' LK_IP='' LK_VIA=''
+  case $u in tsubasa://*) u=${u#tsubasa://} ;; *) return 1 ;; esac
+  u=${u%%#*}
+  case $u in *\?*)
+    q=${u#*\?}
+    u=${u%%\?*}
+    ;;
+  esac
+  case $u in *@*)
+    LK_PW=$(urldecode "${u%@*}")
+    u=${u#*@}
+    ;;
+  esac
+  valid_hostport_list "$u" || return 1
+  LK_SERVER=$u
+  local IFS='&'
+  for kv in $q; do
+    k=${kv%%=*}
+    v=${kv#*=}
+    case $k in
+      transport) LK_TRANSPORT=$v ;;
+      obfs)
+        if [ "$v" != none ] && [ -n "$v" ]; then
+          LK_OBFS=1
+          LK_PREFIX=$v
+        fi
+        ;;
+      look) LK_LOOK=$v ;;
+      sni) LK_SNI=$(urldecode "$v") ;;
+      ip) LK_IP=$(urldecode "$v") ;;
+      via) LK_VIA=$(urldecode "$v") ;;
+    esac
+  done
+  unset IFS
+  case $LK_TRANSPORT in faketcp-auto | tcp) LK_TRANSPORT=auto ;; esac
+  case $LK_TRANSPORT in udp | auto | faketcp) ;; *) LK_TRANSPORT=udp ;; esac
+  [ "$LK_LOOK" = quic ] || LK_LOOK=''
+  [ -n "$LK_LOOK" ] && LK_OBFS=0
+  return 0
+}
+
+best_tun_server() { # 一键最佳配置：tsubasa-tun 出口服务端（QUIC 伪装 / 多端口跳跃 / 标准）
+  local cfg=$TUN_CFG listen tunaddr pw look='' looksite control transport=auto host out
+  local oldmode preset port443=0
+  screen "一键最佳配置 · 出口服务端"
+  best_need_core || return 1
+  [ -e /dev/net/tun ] || warn "未找到 /dev/net/tun（TUN/TAP），tsubasa-tun 可能无法启动"
+  oldmode=$(tun_mode)
+  if [ -f "$TUN_CFG" ] && [ "$oldmode" != server ]; then
+    warn "tun.toml 当前为客户端模式，将切换为服务端（失败自动恢复）"
+    yn "继续？" n || return 1
+    tun_cfg_temp_init
+  fi
+  port_busy_by_other 443 udp && port443=1
+  [ "$port443" = 1 ] && warn "443 端口已被占用，推荐「多端口跳跃」"
+  choose preset "部署预设（均开启 流模式 + FEC + 多客户端 + UDP/Fake-TCP 自动 + 防火墙）" \
+    "QUIC 伪装（推荐：:443，look=quic，陌生探测回落真实站点）" \
+    "多端口跳跃（:15300-15307 端口段，抗单端口限速）" \
+    "标准（UDP :15300）" || {
+    cleanup_tmp
+    return 1
+  }
+  case $preset in
+    1)
+      look=quic
+      if [ "$port443" = 1 ]; then
+        ask_listen listen "443 被占用，监听地址（推荐 :8443）" ":8443"
+      else
+        listen=":443"
+      fi
+      ;;
+    2) listen=":15300-15307" ;;
+    *) listen=":15300" ;;
+  esac
+  get_ip
+  if [ -n "$IP6" ]; then
+    tunaddr="10.9.0.1/24,fd09::1/64"
+  else
+    tunaddr="10.9.0.1/24"
+  fi
+  pw=$(cget "$cfg" password '')
+  [ -n "$pw" ] || pw=$(gen_secret)
+  looksite=$(cget "$cfg" look-site '')
+  control=$(cget "$cfg" control 'unix:/run/tsubasa-control.sock')
+  [ -n "$control" ] || control="unix:/run/tsubasa-control.sock"
+  cfg_backup_for "$cfg"
+  toml_set "$cfg" mode '"server"'
+  toml_set "$cfg" listen "$(tq "$listen")"
+  toml_set "$cfg" tun-addr "$(tq "$tunaddr")"
+  set_bool "$cfg" gateway 1
+  set_bool "$cfg" streams 1
+  set_bool "$cfg" fec 1
+  set_bool "$cfg" multi 1
+  toml_set "$cfg" transport "$(tq "$transport")"
+  set_bool "$cfg" firewall 1
+  set_str "$cfg" control "$control"
+  set_str "$cfg" look "$look"
+  set_str "$cfg" look-site "$looksite"
+  set_str "$cfg" password "$pw"
+  chmod 600 "$cfg"
+  if [ "$cfg" != "$TUN_CFG" ]; then mv -f "$cfg" "$TUN_CFG"; fi
+  best_tune_ask
+  apply_cfg tun-server 0 "$oldmode" || return 1
+  best_start tun-server
+  kv "监听" "$listen"
+  kv "隧道网段" "$tunaddr"
+  kv "传输" "$transport（UDP + Fake-TCP 自动）"
+  kv "密码" "$pw"
+  [ -n "$look" ] && kv "伪装" "look=$look${looksite:+（回落 $looksite）}"
+  get_ip
+  host=${IP4:-${IP6:-example.com}}
+  if out=$("$BIN_DIR/tsubasa-tun" -config "$TUN_CFG" -link "$host" 2>&1); then
+    say ""
+    say "${D}── 客户端链接（tsubasa://，粘贴到「VPN 客户端 · 一键最佳配置」即可）──${N}"
+    printf '%s\n' "$out" | pipe_say
+  fi
+  tun_show_yamabiko "$host"
+  port_hint "$listen" "$transport"
+  inf "以上参数均可在「逐项修改」中调整"
+}
+
+best_tun_client() { # 一键最佳配置：tsubasa-tun 客户端（可粘贴服务端链接自动填充）
+  local cfg=$TUN_CFG oldmode link server pw tunaddr routes=0.0.0.0/0 look='' lookname='' obfs=0 prefix='' transport=udp paths=4 via='' mode
+  screen "一键最佳配置 · VPN 客户端"
+  best_need_core || return 1
+  [ -e /dev/net/tun ] || warn "未找到 /dev/net/tun（TUN/TAP），tsubasa-tun 可能无法启动"
+  oldmode=$(tun_mode)
+  if [ -f "$TUN_CFG" ] && [ "$oldmode" != client ]; then
+    warn "tun.toml 当前为服务端模式，将切换为客户端（失败自动恢复）"
+    yn "继续？" n || return 1
+    tun_cfg_temp_init
+  fi
+  link=''
+  ask link "服务端链接（tsubasa://…，留空手动填写）" ""
+  if [ -n "$link" ]; then
+    if ! link_parse "$link"; then
+      err "链接格式无效（应为 tsubasa://密码@主机:端口?…）"
+      cleanup_tmp
+      return 1
+    fi
+    server=$LK_SERVER
+    pw=$LK_PW
+    transport=$LK_TRANSPORT
+    obfs=$LK_OBFS
+    prefix=$LK_PREFIX
+    look=$LK_LOOK
+    lookname=$LK_SNI
+    via=$LK_VIA
+    if [ -n "$LK_IP" ]; then
+      tunaddr=$(link_ip_to_addr "$LK_IP")
+    else
+      tunaddr="10.9.0.2/24"
+    fi
+    [ -n "$pw" ] || ask_pw pw "连接密码（链接中未包含）" ""
+  else
+    ask_hostport server "服务端地址（host:port，多个逗号分隔）" "$(cget "$cfg" server '')" 1
+    ask_pw pw "连接密码（同服务端）" "$(cget "$cfg" password '')"
+    choose mode "伪装方式" "QUIC 伪装（推荐，需服务端为 QUIC 预设）" "标准混淆（-obfs）" || {
+      cleanup_tmp
+      return 1
+    }
+    if [ "$mode" = 1 ]; then
+      look=quic
+      obfs=0
+    else
+      look=''
+      obfs=1
+      prefix=tls
+    fi
+    lookname=''
+    transport=auto
+    tunaddr=$(cget "$cfg" tun-addr '10.9.0.2/24')
+    [ -n "$tunaddr" ] || tunaddr="10.9.0.2/24"
+  fi
+  cfg_backup_for "$cfg"
+  toml_set "$cfg" mode '"client"'
+  if [ -n "$via" ]; then
+    set_str "$cfg" server ''
+    set_str "$cfg" via "$server"
+    set_str "$cfg" via-password "$via"
+  else
+    set_str "$cfg" server "$server"
+    set_str "$cfg" via ''
+    set_str "$cfg" via-password ''
+  fi
+  toml_set "$cfg" tun-addr "$(tq "$tunaddr")"
+  toml_set "$cfg" routes "$(tq "$routes")"
+  toml_set "$cfg" tun "$(tq "$(cget "$cfg" tun 'tsub0')")"
+  toml_set "$cfg" tun-mtu "$(cget "$cfg" tun-mtu 1380)"
+  set_bool "$cfg" fec 1
+  set_bool "$cfg" obfs "$obfs"
+  if [ "$obfs" = 1 ] && [ -n "$prefix" ]; then
+    set_str "$cfg" obfs-prefix "$prefix"
+  else
+    set_str "$cfg" obfs-prefix ''
+  fi
+  set_str "$cfg" look "$look"
+  set_str "$cfg" look-name "$lookname"
+  toml_set "$cfg" transport "$(tq "$transport")"
+  toml_set "$cfg" paths "$paths"
+  set_str "$cfg" password "$pw"
+  chmod 600 "$cfg"
+  if [ "$cfg" != "$TUN_CFG" ]; then mv -f "$cfg" "$TUN_CFG"; fi
+  apply_cfg tun-client 0 "$oldmode" || return 1
+  best_start tun-client
+  kv "服务端" "$server"
+  kv "隧道地址" "$tunaddr"
+  kv "传输" "$transport"
+  if [ -n "$look" ]; then
+    kv "外观" "look=$look${lookname:+（$lookname）}"
+  else
+    kv "混淆" "$(onoff "$obfs")"
+  fi
+  kv "路径数" "$paths"
+  inf "更多参数可在「逐项修改」中调整"
+}
+
+best_server() { # 一键最佳配置：tsubasa-server（单应用 UDP 转发服务端）
+  local listen upstream pw
+  screen "一键最佳配置 · UDP 转发服务端"
+  best_need_core || return 1
+  ask_listen listen "监听地址:端口（:15300 或端口范围）" "$(cget "$SRV_CFG" listen ':15300')"
+  ask_hostport upstream "上游 UDP 地址（如 127.0.0.1:51820）" "$(cget "$SRV_CFG" upstream '127.0.0.1:51820')"
+  pw=$(cget "$SRV_CFG" password '')
+  [ -n "$pw" ] || pw=$(gen_secret)
+  cfg_backup "$SRV_CFG"
+  toml_set "$SRV_CFG" listen "$(tq "$listen")"
+  toml_set "$SRV_CFG" upstream "$(tq "$upstream")"
+  set_bool "$SRV_CFG" fec 1
+  toml_set "$SRV_CFG" transport udp
+  toml_set "$SRV_CFG" workers 1
+  toml_set "$SRV_CFG" idle "$(tq "$(cget "$SRV_CFG" idle '2m')")"
+  set_bool "$SRV_CFG" firewall 1
+  toml_set "$SRV_CFG" password "$(tq "$pw")"
+  chmod 600 "$SRV_CFG"
+  apply_cfg server 0 || return 1
+  best_start server
+  kv "共享密码" "$pw"
+  port_hint "$listen" udp
+  inf "更多参数可在「逐项修改」中调整"
+}
+
+best_client() { # 一键最佳配置：tsubasa-client（单应用 UDP 转发客户端）
+  local listen server pw
+  screen "一键最佳配置 · UDP 转发客户端"
+  best_need_core || return 1
+  ask_listen listen "本地监听地址（应用发到这里）" "$(cget "$CLIENT_CFG" listen '127.0.0.1:15301')"
+  ask_hostport server "服务端地址（host:port，多个逗号分隔）" "$(cget "$CLIENT_CFG" server '')" 1
+  pw=$(cget "$CLIENT_CFG" password '')
+  [ -n "$pw" ] || pw=$(gen_secret)
+  cfg_backup "$CLIENT_CFG"
+  toml_set "$CLIENT_CFG" listen "$(tq "$listen")"
+  toml_set "$CLIENT_CFG" server "$(tq "$server")"
+  set_bool "$CLIENT_CFG" fec 1
+  set_bool "$CLIENT_CFG" obfs 1
+  toml_set "$CLIENT_CFG" transport udp
+  toml_set "$CLIENT_CFG" paths 1
+  set_str "$CLIENT_CFG" look ''
+  set_str "$CLIENT_CFG" look-name ''
+  toml_set "$CLIENT_CFG" password "$(tq "$pw")"
+  chmod 600 "$CLIENT_CFG"
+  apply_cfg client 0 || return 1
+  best_start client
+  kv "共享密码" "$pw"
+  inf "更多参数可在「逐项修改」中调整"
+}
+
+best_middle() { # 一键最佳配置：tsubasa-middle（中继节点）
+  local listen next pw
+  screen "一键最佳配置 · 中继节点"
+  best_need_core || return 1
+  ask_listen listen "下游监听地址（面向客户端）" "$(cget "$MID_CFG" listen ':15300')"
+  ask_hostport next "下一跳（-next，host:port，多个逗号分隔）" "$(cget "$MID_CFG" next '')" 1
+  pw=$(cget "$MID_CFG" password '')
+  [ -n "$pw" ] || pw=$(gen_secret)
+  cfg_backup "$MID_CFG"
+  toml_set "$MID_CFG" listen "$(tq "$listen")"
+  toml_set "$MID_CFG" next "$(tq "$next")"
+  toml_set "$MID_CFG" password "$(tq "$pw")"
+  set_bool "$MID_CFG" fec 1
+  set_bool "$MID_CFG" obfs 1
+  toml_set "$MID_CFG" transport udp
+  toml_set "$MID_CFG" paths 1
+  toml_set "$MID_CFG" workers 1
+  set_bool "$MID_CFG" firewall 1
+  chmod 600 "$MID_CFG"
+  apply_cfg middle 0 || return 1
+  best_start middle
+  kv "下游密码" "$pw"
+  port_hint "$listen" udp
+  inf "更多参数可在「逐项修改」中调整"
+}
+
+best_cfg_role() { # 一键最佳配置入口（参数：角色）
+  case $1 in
+    tun-server) best_tun_server ;;
+    tun-client) best_tun_client ;;
+    server) best_server ;;
+    client) best_client ;;
+    middle) best_middle ;;
+    *)
+      err "未知角色：$1"
+      return 1
+      ;;
+  esac
+}
+
 # ── tsubasa-client 不支持 -config：从 client.toml 生成 client.env ─────────
 gen_client_env() { # 由 client.toml 生成 client.env
   local f=$CLIENT_CFG flags='' pw v key
@@ -2731,6 +3093,7 @@ EOF
     "tun-server/传输与伪装")
       sp_transport
       cat <<'EOF'
+look|线路外观（-look，-link 展示给客户端）|look|
 look-site|伪装站点 host:port（-look-site）|opt_hostport|
 obfs-prefix|混淆前缀（-obfs-prefix）|obfs-prefix|
 firewall|自动管理本机防火墙（-firewall）|bool|true
@@ -3279,8 +3642,8 @@ role_menu() { # 角色菜单
   local role=$1 svc cfg c i labels acts
   svc=$(role_svc "$role")
   cfg=$(role_cfg "$role")
-  labels=("配置向导" "逐项修改" "查看配置" "手动编辑")
-  acts=(wizard edit_cfg view edit_file)
+  labels=("一键最佳配置" "配置向导" "逐项修改" "查看配置" "手动编辑")
+  acts=(best wizard edit_cfg view edit_file)
   if [ "$role" = tun-server ]; then
     labels+=("yamabiko 链接" "客户端名单" "在线客户端" "IP 协议模式" "服务管理")
     acts+=(links peers online ipmode svc)
@@ -3301,6 +3664,10 @@ role_menu() { # 角色菜单
     sel c
     [ "$c" = 0 ] && return
     case ${acts[$((c - 1))]:-} in
+      best)
+        best_cfg_role "$role"
+        pause
+        ;;
       wizard)
         case $role in
           tun-server) conf_tun_server ;;
