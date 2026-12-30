@@ -51,7 +51,6 @@ IP4=
 IP6=
 IPDONE=
 XVER=
-WIZ_QUICK=0
 BUF=
 HRS=
 
@@ -981,13 +980,13 @@ write_units() { # 生成 systemd unit 或 OpenRC init 脚本
         fi
         if [ "$svc" = tsubasa-tun ]; then
           printf "ExecReload=/bin/kill -HUP \$MAINPID\n"
-          printf 'Restart=on-failure\nRestartSec=5s\nKillSignal=SIGTERM\nTimeoutStopSec=20s\nLimitNOFILE=1048576\n'
+          printf 'Restart=on-failure\nRestartSec=5s\nKillSignal=SIGTERM\nTimeoutStopSec=20s\nLimitNOFILE=1048576\nNice=-10\n'
           printf 'AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE\n'
           printf 'CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_CHOWN\n'
           printf 'DeviceAllow=/dev/net/tun rw\nNoNewPrivileges=yes\nProtectHome=yes\nProtectControlGroups=yes\n'
           printf 'RestrictNamespaces=yes\nLockPersonality=yes\n'
         else
-          printf 'Restart=on-failure\nRestartSec=5s\nKillSignal=SIGTERM\nTimeoutStopSec=15s\nLimitNOFILE=1048576\n'
+          printf 'Restart=on-failure\nRestartSec=5s\nKillSignal=SIGTERM\nTimeoutStopSec=15s\nLimitNOFILE=1048576\nNice=-10\n'
           printf 'NoNewPrivileges=yes\nProtectSystem=strict\nProtectHome=yes\nPrivateTmp=yes\nPrivateDevices=yes\n'
           printf 'ProtectControlGroups=yes\nRestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK AF_PACKET\n'
           printf 'RestrictNamespaces=yes\nRestrictSUIDSGID=yes\nLockPersonality=yes\nMemoryDenyWriteExecute=yes\n'
@@ -1408,12 +1407,6 @@ ask_firewall() { # 询问是否自动管理防火墙，1/0 写入变量（参数
   if yn "自动管理本机防火墙规则（-firewall）？" "$_d"; then printf -v "$1" 1; else printf -v "$1" 0; fi
 }
 
-wiz_quick() { # 选择配置方式：快速（只问关键项）或完整（逐项询问），结果写入 WIZ_QUICK
-  local c
-  choose c "配置方式" "快速配置（只问关键项）" "完整配置（逐项询问）" || return 1
-  [ "$c" = 1 ] && WIZ_QUICK=1 || WIZ_QUICK=0
-}
-
 onoff() { # 1/0 转 开/关
   [ "$1" = 1 ] && echo 开 || echo 关
 }
@@ -1621,58 +1614,36 @@ conf_tun_server() { # 配置向导：tsubasa-tun 服务端
     tun_cfg_temp_init
   fi
   [ -e /dev/net/tun ] || warn "未找到 /dev/net/tun（TUN/TAP），tsubasa-tun 可能无法启动"
-  wiz_quick || {
-    cleanup_tmp
-    return 1
-  }
   ask_listen listen "监听地址（:15300 或 :15300-15307）" "$(cget "$cfg" listen ':15300')"
-  if [ "$WIZ_QUICK" = 1 ]; then
-    # 快速配置：其余参数沿用现有配置或默认值
-    tunaddr=$(cget "$cfg" tun-addr '10.9.0.1/24')
-    [ "$(cbool "$cfg" gateway true)" = 1 ] && gw=1 || gw=0
-    [ "$(cbool "$cfg" streams true)" = 1 ] && streams=1 || streams=0
-    [ "$(cbool "$cfg" fec true)" = 1 ] && fec=1 || fec=0
-    [ "$(cbool "$cfg" multi true)" = 1 ] && multi=1 || multi=0
-    transport=$(cget "$cfg" transport udp)
-    [ "$(cbool "$cfg" client-to-client false)" = 1 ] && c2c=1 || c2c=0
-    maxrate=$(cget "$cfg" max-rate '')
-    [ -n "$(cget "$cfg" peers '')" ] && usepeers=1 || usepeers=0
-    looksite=$(cget "$cfg" look-site '')
-    control=$(cget "$cfg" control 'unix:/run/tsubasa-control.sock')
-    [ "$(cbool "$cfg" firewall true)" = 1 ] && firewall=1 || firewall=0
-    [ "$usepeers" = 0 ] && ask_pw pw "共享密码（回车随机）" "$(cget "$cfg" password '')"
-    inf "快速配置：网关 $(onoff "$gw")，流模式 $(onoff "$streams")，FEC $(onoff "$fec")，多客户端 $(onoff "$multi")，传输 $transport"
-  else
-    ask_valid tunaddr "隧道网段（10.9.0.1/24[,fd09::1/64]）" "$(cget "$cfg" tun-addr '10.9.0.1/24')" valid_tun_addr "格式无效，例如 10.9.0.1/24"
-    [ "$(cbool "$cfg" gateway true)" = 1 ] && gw=y || gw=n
-    yn "网关模式（-gateway，NAT 转发）？" "$gw" && gw=1 || gw=0
-    [ "$(cbool "$cfg" streams true)" = 1 ] && streams=y || streams=n
-    yn "流模式（-streams，yamabiko 加速）？" "$streams" && streams=1 || streams=0
-    [ "$(cbool "$cfg" fec true)" = 1 ] && fec=y || fec=n
-    yn "前向纠错（-fec）？" "$fec" && fec=1 || fec=0
-    [ "$(cbool "$cfg" multi true)" = 1 ] && multi=y || multi=n
-    yn "多客户端（-multi）？" "$multi" && multi=1 || multi=0
-    ask_transport transport "传输方式（-transport）" "$(cget "$cfg" transport udp)"
-    [ "$(cbool "$cfg" client-to-client false)" = 1 ] && c2c=y || c2c=n
-    yn "客户端互通（-client-to-client）？" "$c2c" && c2c=1 || c2c=0
-    ask_opt maxrate "端口限速（-max-rate，如 100M）" "$(cget "$cfg" max-rate '')" valid_rate "格式无效，例如 100M" "留空不限，输入 - 清除"
-    [ -n "$(cget "$cfg" peers '')" ] && usepeers=y || usepeers=n
-    yn "使用客户端名单（每客户端独立密码/地址）？" "$usepeers" && usepeers=1 || usepeers=0
-    if [ $usepeers = 1 ] && [ -z "$(peers_names)" ]; then
-      warn "名单为空，暂不启用（先添加客户端）"
-      usepeers=0
-    fi
-    ask_opt looksite "伪装站点（-look-site，look=quic 用）" "$(cget "$cfg" look-site '')" valid_hostport_one "格式无效，例如 www.example.org:443" "留空=自动，输入 - 清除"
-    ask_opt control "控制接口（-control，unix:/路径 或 127.0.0.1:端口）" "$(cget "$cfg" control 'unix:/run/tsubasa-control.sock')" valid_control "格式无效：unix:/路径 或 127.0.0.1:端口" "留空=默认，输入 - 清除"
-    ask_firewall firewall "$cfg"
-    if [ $usepeers = 1 ]; then
-      ask_pw pw "共享密码（可留空，仅服务名单内客户端）" "$(cget "$cfg" password '')" 1
-    else
-      ask_pw pw "共享密码（yamabiko 用）" "$(cget "$cfg" password '')"
-    fi
-  fi
+  ask_valid tunaddr "隧道网段（10.9.0.1/24[,fd09::1/64]）" "$(cget "$cfg" tun-addr '10.9.0.1/24')" valid_tun_addr "格式无效，例如 10.9.0.1/24"
+  [ "$(cbool "$cfg" gateway true)" = 1 ] && gw=y || gw=n
+  yn "网关模式（-gateway，NAT 转发）？" "$gw" && gw=1 || gw=0
   if [ "$gw" = 1 ] && ! command -v nft >/dev/null 2>&1 && ! command -v iptables >/dev/null 2>&1; then
     warn "未找到 nft / iptables，-gateway 的 NAT 规则可能无法配置"
+  fi
+  [ "$(cbool "$cfg" streams true)" = 1 ] && streams=y || streams=n
+  yn "流模式（-streams，yamabiko 加速）？" "$streams" && streams=1 || streams=0
+  [ "$(cbool "$cfg" fec true)" = 1 ] && fec=y || fec=n
+  yn "前向纠错（-fec）？" "$fec" && fec=1 || fec=0
+  [ "$(cbool "$cfg" multi true)" = 1 ] && multi=y || multi=n
+  yn "多客户端（-multi）？" "$multi" && multi=1 || multi=0
+  ask_transport transport "传输方式（-transport）" "$(cget "$cfg" transport udp)"
+  [ "$(cbool "$cfg" client-to-client false)" = 1 ] && c2c=y || c2c=n
+  yn "客户端互通（-client-to-client）？" "$c2c" && c2c=1 || c2c=0
+  ask_opt maxrate "端口限速（-max-rate，如 100M）" "$(cget "$cfg" max-rate '')" valid_rate "格式无效，例如 100M" "留空不限，输入 - 清除"
+  [ -n "$(cget "$cfg" peers '')" ] && usepeers=y || usepeers=n
+  yn "使用客户端名单（每客户端独立密码/地址）？" "$usepeers" && usepeers=1 || usepeers=0
+  if [ $usepeers = 1 ] && [ -z "$(peers_names)" ]; then
+    warn "名单为空，暂不启用（先添加客户端）"
+    usepeers=0
+  fi
+  ask_opt looksite "伪装站点（-look-site，look=quic 用）" "$(cget "$cfg" look-site '')" valid_hostport_one "格式无效，例如 www.example.org:443" "留空=自动，输入 - 清除"
+  ask_opt control "控制接口（-control，unix:/路径 或 127.0.0.1:端口）" "$(cget "$cfg" control 'unix:/run/tsubasa-control.sock')" valid_control "格式无效：unix:/路径 或 127.0.0.1:端口" "留空=默认，输入 - 清除"
+  ask_firewall firewall "$cfg"
+  if [ $usepeers = 1 ]; then
+    ask_pw pw "共享密码（可留空，仅服务名单内客户端）" "$(cget "$cfg" password '')" 1
+  else
+    ask_pw pw "共享密码（yamabiko 用）" "$(cget "$cfg" password '')"
   fi
   cfg_backup_for "$cfg"
   toml_set "$cfg" mode '"server"'
@@ -1715,10 +1686,6 @@ conf_tun_client() { # 配置向导：tsubasa-tun 客户端
     tun_cfg_temp_init
   fi
   [ -e /dev/net/tun ] || warn "未找到 /dev/net/tun（TUN/TAP），tsubasa-tun 可能无法启动"
-  wiz_quick || {
-    cleanup_tmp
-    return 1
-  }
   local conn=1
   [ -n "$(cget "$cfg" via '')" ] && conn=2
   choose conn "连接方式" "直连（-server）" "经中继（-via）" || {
@@ -1734,32 +1701,17 @@ conf_tun_client() { # 配置向导：tsubasa-tun 客户端
     ask_hostport via "中继首跳（-via，host:port，多个逗号分隔）" "$(cget "$cfg" via '')" 1
     ask_pw viapw "中继密码（-via-password）" "$(cget "$cfg" via-password '')"
   fi
-  if [ "$WIZ_QUICK" = 1 ]; then
-    # 快速配置：其余参数沿用现有配置或默认值
-    tunaddr=$(cget "$cfg" tun-addr '10.9.0.2/24')
-    routes=$(cget "$cfg" routes '0.0.0.0/0')
-    tunname=$(cget "$cfg" tun 'tsub0')
-    tunmtu=$(cget "$cfg" tun-mtu 1380)
-    [ "$(cbool "$cfg" fec true)" = 1 ] && fec=1 || fec=0
-    [ "$(cbool "$cfg" obfs true)" = 1 ] && obfs=1 || obfs=0
-    look=$(cget "$cfg" look '')
-    lookname=$(cget "$cfg" look-name '')
-    transport=$(cget "$cfg" transport udp)
-    paths=$(cget "$cfg" paths 1)
-    inf "快速配置：隧道 $tunaddr，路由 $routes，FEC $(onoff "$fec")，混淆 $(onoff "$obfs")，传输 $transport"
-  else
-    ask_valid tunaddr "本机隧道地址（10.9.0.2/24）" "$(cget "$cfg" tun-addr '10.9.0.2/24')" valid_tun_addr "格式无效，例如 10.9.0.2/24"
-    ask_valid routes "隧道网段（0.0.0.0/0=全局）" "$(cget "$cfg" routes '0.0.0.0/0')" valid_routes "格式无效，例如 0.0.0.0/0 或 10.0.0.0/8"
-    ask_valid tunname "TUN 网卡名（-tun）" "$(cget "$cfg" tun 'tsub0')" valid_ifname "需为 1-15 位字母数字._-"
-    ask_int tunmtu "TUN MTU（-tun-mtu）" "$(cget "$cfg" tun-mtu 1380)" 576 65000
-    [ "$(cbool "$cfg" fec true)" = 1 ] && fec=y || fec=n
-    yn "前向纠错（-fec，需服务端同样开启）？" "$fec" && fec=1 || fec=0
-    [ "$(cbool "$cfg" obfs true)" = 1 ] && obfs=y || obfs=n
-    yn "混淆（-obfs）？" "$obfs" && obfs=1 || obfs=0
-    ask_look_block "$cfg" look obfs lookname
-    ask_transport transport "传输方式（-transport）" "$(cget "$cfg" transport udp)"
-    ask_int paths "路径数（-paths）" "$(cget "$cfg" paths 1)" 1 16
-  fi
+  ask_valid tunaddr "本机隧道地址（10.9.0.2/24）" "$(cget "$cfg" tun-addr '10.9.0.2/24')" valid_tun_addr "格式无效，例如 10.9.0.2/24"
+  ask_valid routes "隧道网段（0.0.0.0/0=全局）" "$(cget "$cfg" routes '0.0.0.0/0')" valid_routes "格式无效，例如 0.0.0.0/0 或 10.0.0.0/8"
+  ask_valid tunname "TUN 网卡名（-tun）" "$(cget "$cfg" tun 'tsub0')" valid_ifname "需为 1-15 位字母数字._-"
+  ask_int tunmtu "TUN MTU（-tun-mtu）" "$(cget "$cfg" tun-mtu 1380)" 576 65000
+  [ "$(cbool "$cfg" fec true)" = 1 ] && fec=y || fec=n
+  yn "前向纠错（-fec，需服务端同样开启）？" "$fec" && fec=1 || fec=0
+  [ "$(cbool "$cfg" obfs true)" = 1 ] && obfs=y || obfs=n
+  yn "混淆（-obfs）？" "$obfs" && obfs=1 || obfs=0
+  ask_look_block "$cfg" look obfs lookname
+  ask_transport transport "传输方式（-transport）" "$(cget "$cfg" transport udp)"
+  ask_int paths "路径数（-paths）" "$(cget "$cfg" paths 1)" 1 16
   ask_pw pw "连接密码（同服务端）" "$(cget "$cfg" password '')"
   cfg_backup_for "$cfg"
   toml_set "$cfg" mode '"client"'
@@ -1787,27 +1739,15 @@ conf_tun_client() { # 配置向导：tsubasa-tun 客户端
 conf_server() { # 配置向导：tsubasa-server
   local listen upstream fec transport workers idle looksite firewall pw
   screen "UDP 转发服务端"
-  wiz_quick || return 1
   ask_listen listen "监听地址:端口（:15300 或端口范围）" "$(cget "$SRV_CFG" listen ':15300')"
   ask_hostport upstream "上游 UDP 地址（如 127.0.0.1:51820）" "$(cget "$SRV_CFG" upstream '127.0.0.1:51820')"
-  if [ "$WIZ_QUICK" = 1 ]; then
-    # 快速配置：其余参数沿用现有配置或默认值
-    [ "$(cbool "$SRV_CFG" fec true)" = 1 ] && fec=1 || fec=0
-    transport=$(cget "$SRV_CFG" transport udp)
-    workers=$(cget "$SRV_CFG" workers 1)
-    idle=$(cget "$SRV_CFG" idle '2m')
-    looksite=$(cget "$SRV_CFG" look-site '')
-    [ "$(cbool "$SRV_CFG" firewall true)" = 1 ] && firewall=1 || firewall=0
-    inf "快速配置：FEC $(onoff "$fec")，传输 $transport，线程 $workers，空闲 $idle，防火墙 $(onoff "$firewall")"
-  else
-    [ "$(cbool "$SRV_CFG" fec true)" = 1 ] && fec=y || fec=n
-    yn "前向纠错（-fec，需客户端同样开启）？" "$fec" && fec=1 || fec=0
-    ask_transport transport "传输方式（-transport）" "$(cget "$SRV_CFG" transport udp)"
-    ask_int workers "工作线程数（-workers）" "$(cget "$SRV_CFG" workers 1)" 1 64
-    ask_valid idle "空闲超时（-idle，如 2m，0=不限）" "$(cget "$SRV_CFG" idle '2m')" valid_duration "格式无效，例如 2m、90s、0"
-    ask_opt looksite "伪装站点 host:port（-look-site）" "$(cget "$SRV_CFG" look-site '')" valid_hostport_one "格式无效，例如 www.example.org:443" "留空=自动，输入 - 清除"
-    ask_firewall firewall "$SRV_CFG"
-  fi
+  [ "$(cbool "$SRV_CFG" fec true)" = 1 ] && fec=y || fec=n
+  yn "前向纠错（-fec，需客户端同样开启）？" "$fec" && fec=1 || fec=0
+  ask_transport transport "传输方式（-transport）" "$(cget "$SRV_CFG" transport udp)"
+  ask_int workers "工作线程数（-workers）" "$(cget "$SRV_CFG" workers 1)" 1 64
+  ask_valid idle "空闲超时（-idle，如 2m，0=不限）" "$(cget "$SRV_CFG" idle '2m')" valid_duration "格式无效，例如 2m、90s、0"
+  ask_opt looksite "伪装站点 host:port（-look-site）" "$(cget "$SRV_CFG" look-site '')" valid_hostport_one "格式无效，例如 www.example.org:443" "留空=自动，输入 - 清除"
+  ask_firewall firewall "$SRV_CFG"
   if [ "$firewall" = 1 ] && ! command -v nft >/dev/null 2>&1; then
     warn "未找到 nft（nftables），-firewall 规则将无法生效"
   fi
@@ -1832,27 +1772,15 @@ conf_server() { # 配置向导：tsubasa-server
 conf_client() { # 配置向导：tsubasa-client
   local listen server fec obfs paths transport look lookname pw
   screen "UDP 转发客户端"
-  wiz_quick || return 1
   ask_listen listen "本地监听地址（应用发到这里）" "$(cget "$CLIENT_CFG" listen '127.0.0.1:15301')"
   ask_hostport server "服务端地址（host:port，多个逗号分隔）" "$(cget "$CLIENT_CFG" server '')" 1
-  if [ "$WIZ_QUICK" = 1 ]; then
-    # 快速配置：其余参数沿用现有配置或默认值
-    [ "$(cbool "$CLIENT_CFG" fec true)" = 1 ] && fec=1 || fec=0
-    [ "$(cbool "$CLIENT_CFG" obfs true)" = 1 ] && obfs=1 || obfs=0
-    transport=$(cget "$CLIENT_CFG" transport udp)
-    paths=$(cget "$CLIENT_CFG" paths 1)
-    look=$(cget "$CLIENT_CFG" look '')
-    lookname=$(cget "$CLIENT_CFG" look-name '')
-    inf "快速配置：FEC $(onoff "$fec")，混淆 $(onoff "$obfs")，传输 $transport，路径 $paths"
-  else
-    [ "$(cbool "$CLIENT_CFG" fec true)" = 1 ] && fec=y || fec=n
-    yn "前向纠错（-fec，需服务端同样开启）？" "$fec" && fec=1 || fec=0
-    [ "$(cbool "$CLIENT_CFG" obfs true)" = 1 ] && obfs=y || obfs=n
-    yn "混淆（-obfs）？" "$obfs" && obfs=1 || obfs=0
-    ask_transport transport "传输方式（-transport）" "$(cget "$CLIENT_CFG" transport udp)"
-    ask_int paths "路径数（-paths）" "$(cget "$CLIENT_CFG" paths 1)" 1 16
-    ask_look_block "$CLIENT_CFG" look obfs lookname
-  fi
+  [ "$(cbool "$CLIENT_CFG" fec true)" = 1 ] && fec=y || fec=n
+  yn "前向纠错（-fec，需服务端同样开启）？" "$fec" && fec=1 || fec=0
+  [ "$(cbool "$CLIENT_CFG" obfs true)" = 1 ] && obfs=y || obfs=n
+  yn "混淆（-obfs）？" "$obfs" && obfs=1 || obfs=0
+  ask_transport transport "传输方式（-transport）" "$(cget "$CLIENT_CFG" transport udp)"
+  ask_int paths "路径数（-paths）" "$(cget "$CLIENT_CFG" paths 1)" 1 16
+  ask_look_block "$CLIENT_CFG" look obfs lookname
   ask_pw pw "共享密码（同服务端）" "$(cget "$CLIENT_CFG" password '')"
   cfg_backup "$CLIENT_CFG"
   toml_set "$CLIENT_CFG" listen "$(tq "$listen")"
@@ -1874,33 +1802,19 @@ conf_client() { # 配置向导：tsubasa-client
 conf_middle() { # 配置向导：tsubasa-middle
   local listen next password uppw fec obfs transport paths workers looksite firewall
   screen "中继节点"
-  wiz_quick || return 1
   ask_listen listen "下游监听地址（面向客户端）" "$(cget "$MID_CFG" listen ':15300')"
   ask_hostport next "下一跳（-next，host:port，多个逗号分隔）" "$(cget "$MID_CFG" next '')" 1
   ask_pw password "下游密码（客户端用）" "$(cget "$MID_CFG" password '')"
-  if [ "$WIZ_QUICK" = 1 ]; then
-    # 快速配置：其余参数沿用现有配置或默认值
-    uppw=$(cget "$MID_CFG" up-password '')
-    [ "$(cbool "$MID_CFG" fec true)" = 1 ] && fec=1 || fec=0
-    [ "$(cbool "$MID_CFG" obfs true)" = 1 ] && obfs=1 || obfs=0
-    transport=$(cget "$MID_CFG" transport udp)
-    paths=$(cget "$MID_CFG" paths 1)
-    workers=$(cget "$MID_CFG" workers 1)
-    looksite=$(cget "$MID_CFG" look-site '')
-    [ "$(cbool "$MID_CFG" firewall true)" = 1 ] && firewall=1 || firewall=0
-    inf "快速配置：FEC $(onoff "$fec")，混淆 $(onoff "$obfs")，传输 $transport，路径 $paths，线程 $workers，防火墙 $(onoff "$firewall")"
-  else
-    ask_pw uppw "上游密码（-up-password，留空同下游）" "$(cget "$MID_CFG" up-password '')" 1
-    [ "$(cbool "$MID_CFG" fec true)" = 1 ] && fec=y || fec=n
-    yn "前向纠错（-fec）？" "$fec" && fec=1 || fec=0
-    [ "$(cbool "$MID_CFG" obfs true)" = 1 ] && obfs=y || obfs=n
-    yn "到下一跳的混淆（-obfs）？" "$obfs" && obfs=1 || obfs=0
-    ask_transport transport "下游传输（-transport）" "$(cget "$MID_CFG" transport udp)"
-    ask_int paths "下一跳路径数（-paths）" "$(cget "$MID_CFG" paths 1)" 1 16
-    ask_int workers "下游线程数（-workers）" "$(cget "$MID_CFG" workers 1)" 1 64
-    ask_opt looksite "伪装站点 host:port（-look-site）" "$(cget "$MID_CFG" look-site '')" valid_hostport_one "格式无效，例如 www.example.org:443" "留空=自动，输入 - 清除"
-    ask_firewall firewall "$MID_CFG"
-  fi
+  ask_pw uppw "上游密码（-up-password，留空同下游）" "$(cget "$MID_CFG" up-password '')" 1
+  [ "$(cbool "$MID_CFG" fec true)" = 1 ] && fec=y || fec=n
+  yn "前向纠错（-fec）？" "$fec" && fec=1 || fec=0
+  [ "$(cbool "$MID_CFG" obfs true)" = 1 ] && obfs=y || obfs=n
+  yn "到下一跳的混淆（-obfs）？" "$obfs" && obfs=1 || obfs=0
+  ask_transport transport "下游传输（-transport）" "$(cget "$MID_CFG" transport udp)"
+  ask_int paths "下一跳路径数（-paths）" "$(cget "$MID_CFG" paths 1)" 1 16
+  ask_int workers "下游线程数（-workers）" "$(cget "$MID_CFG" workers 1)" 1 64
+  ask_opt looksite "伪装站点 host:port（-look-site）" "$(cget "$MID_CFG" look-site '')" valid_hostport_one "格式无效，例如 www.example.org:443" "留空=自动，输入 - 清除"
+  ask_firewall firewall "$MID_CFG"
   if [ "$firewall" = 1 ] && ! command -v nft >/dev/null 2>&1; then
     warn "未找到 nft（nftables），-firewall 规则将无法生效"
   fi
@@ -2646,30 +2560,26 @@ peer_edit_menu() { # 编辑客户端菜单（参数：名称）
         ask_pw pw "新密码" "$pw"
         peers_snapshot
         peer_set "$name" password "$(tq "$pw")"
-        peers_reload
-        pause
+        peers_reload || pause
         ;;
       2)
         ask_peer_ips ips "内网地址（none=仅流代理）" "${ips:-none}"
         peers_snapshot
         peer_set "$name" ips "$(ip_array_val "$ips")"
-        peers_reload
-        pause
+        peers_reload || pause
         ;;
       3)
         ask_peer_to to "转发目标（节点名，留空保持，- 清除）" "$to"
         peers_snapshot
         if [ -n "$to" ]; then peer_set "$name" to "$(tq "$to")"; else peer_del_key "$name" to; fi
-        peers_reload
-        pause
+        peers_reload || pause
         ;;
       4)
         ask ref "拒用原因（留空保持，- 清除）" "$ref"
         [ "$ref" = "-" ] && ref=""
         peers_snapshot
         if [ -n "$ref" ]; then peer_set "$name" refuse "$(tq "$ref")"; else peer_del_key "$name" refuse; fi
-        peers_reload
-        pause
+        peers_reload || pause
         ;;
       5)
         ask_peer_name new "新名称（字母数字._-，留空保持）" "$name" "$name"
@@ -2681,7 +2591,6 @@ peer_edit_menu() { # 编辑客户端菜单（参数：名称）
             name=$new
           fi
         fi
-        pause
         ;;
       0) return ;;
       *) err "无效选择" ;;
@@ -2724,16 +2633,14 @@ menu_peers() { # 客户端名单菜单
             cfg_drop_bak "$PEERS_CFG"
           fi
         else
-          peers_reload
+          peers_reload || pause
         fi
-        pause
         ;;
       2)
         screen "编辑客户端"
         names=$(peers_names)
         [ -n "$names" ] || {
           inf "名单为空"
-          pause
           continue
         }
         mapfile -t arr <<<"$names"
@@ -2745,7 +2652,6 @@ menu_peers() { # 客户端名单菜单
         names=$(peers_names)
         [ -n "$names" ] || {
           inf "名单为空"
-          pause
           continue
         }
         mapfile -t arr <<<"$names"
@@ -2770,18 +2676,14 @@ menu_peers() { # 客户端名单菜单
             warn "已取消（名单不能为空；可先添加客户端或改用共享密码）"
           fi
         else
-          peers_reload
+          peers_reload || pause
         fi
-        pause
         ;;
       4)
         show_tun_links 1
         pause
         ;;
-      5)
-        peers_reload
-        pause
-        ;;
+      5) peers_reload || pause ;;
       0) return ;;
       *) err "无效选择" ;;
     esac
@@ -3506,8 +3408,7 @@ edit_cat_menu() { # 分类内参数菜单（参数：角色 分类）
     line=${specs[$((c - 1))]}
     IFS='|' read -r key label kind def <<<"$line"
     BUF=
-    field_edit "$role" "$key" "$label" "$kind" "$def"
-    [ -n "$BUF" ] && pause
+    field_edit "$role" "$key" "$label" "$kind" "$def" || pause
   done
 }
 
@@ -3675,23 +3576,16 @@ role_menu() { # 角色菜单
           server) conf_server ;;
           client) conf_client ;;
           middle) conf_middle ;;
-        esac
-        pause
+        esac || pause
         ;;
-      edit_cfg)
-        edit_cfg_menu "$role"
-        pause
-        ;;
+      edit_cfg) edit_cfg_menu "$role" ;;
       view)
         screen "查看配置"
         role_summary "$role"
         show_cfg "$cfg"
         pause
         ;;
-      edit_file)
-        edit_role_cfg "$role"
-        pause
-        ;;
+      edit_file) edit_role_cfg "$role" || pause ;;
       links)
         screen "yamabiko 链接"
         show_tun_links 0
@@ -3702,10 +3596,7 @@ role_menu() { # 角色菜单
         menu_online
         pause
         ;;
-      ipmode)
-        menu_ipmode
-        pause
-        ;;
+      ipmode) menu_ipmode ;;
       svc) svc_menu "$svc" ;;
       *) err "无效选择" ;;
     esac
@@ -3723,11 +3614,19 @@ svc_state_text() { # svc → 带颜色的状态文字
   fi
 }
 
+svc_autostart_text() { # svc → 开机自启状态文字
+  if init_do enabled "$1"; then
+    printf '%s' "${G}已开启${N}"
+  else
+    printf '%s' "${D}未开启${N}"
+  fi
+}
+
 svc_menu() { # 服务管理菜单
   local svc=$1 c a out was
   while :; do
     screen "服务 · $svc"
-    say "$(svc_state_text "$svc")"
+    say "$(svc_state_text "$svc") · 开机自启 $(svc_autostart_text "$svc")"
     item 1 "启动"
     item 2 "停止"
     item 3 "重启"
@@ -3770,22 +3669,31 @@ svc_menu() { # 服务管理菜单
         init_do "$a" "$svc"
         if [ "$a" = stop ]; then
           sleep 0.5
-          if is_up "$svc"; then warn "停止命令已执行，但服务仍在运行"; else ok "已停止"; fi
+          if is_up "$svc"; then
+            warn "停止命令已执行，但服务仍在运行"
+            pause
+          else
+            ok "已停止"
+          fi
         elif wait_up "$svc"; then
           ok "服务已启动"
         else
           err "启动失败"
           svc_log_tail "$svc" | pipe_say
+          pause
         fi
-        pause
         ;;
       4)
-        if svc_enable "$svc"; then ok "已启用开机自启"; else err "启用失败"; fi
-        pause
+        if svc_enable "$svc"; then ok "已启用开机自启"; else
+          err "启用失败"
+          pause
+        fi
         ;;
       5)
-        if svc_disable "$svc"; then ok "已禁用开机自启"; else err "禁用失败"; fi
-        pause
+        if svc_disable "$svc"; then ok "已禁用开机自启"; else
+          err "禁用失败"
+          pause
+        fi
         ;;
       8)
         if [ "$svc" = tsubasa-tun ]; then
@@ -3814,9 +3722,9 @@ svc_menu() { # 服务管理菜单
             write_units || true
             init_do restart "$svc"
             if wait_up "$svc"; then warn "已恢复原运行身份"; else err "恢复后服务仍无法启动"; fi
+            pause
           fi
         fi
-        pause
         ;;
       6) svc_logs_live "$svc" ;;
       7)
@@ -3964,6 +3872,24 @@ TUNE_CONF=/etc/sysctl.d/99-tsubasa.conf
 
 human_bytes() { awk -v b="${1:-0}" 'BEGIN{ if (b>=1048576) printf "%d MB", b/1048576; else if (b>=1024) printf "%d KB", b/1024; else print b+0 }'; } # 字节数转可读大小
 
+tune_val() { # 读取 sysctl 当前值（参数：键），不存在输出 N/A
+  local p=/proc/sys/${1//.//}
+  if [ -r "$p" ]; then
+    tr -s '[:space:]' ' ' <"$p" 2>/dev/null | sed 's/ *$//'
+  else
+    printf 'N/A'
+  fi
+}
+
+tune_bbr_ok() { # 内核是否支持 BBR
+  modprobe tcp_bbr >/dev/null 2>&1 || true
+  grep -qw bbr /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null
+}
+
+tune_ra_iface() { # 通过 RA 获取 IPv6 默认路由的网卡（开启转发后需 accept_ra=2 才不丢路由）
+  ip -6 route show default 2>/dev/null | awk '/proto ra/ {for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}'
+}
+
 detect_wan_iface() { # 探测默认出口网卡
   local dev
   dev=$(ip -4 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
@@ -3985,37 +3911,54 @@ tune_buf_mb() { # 按内存推荐 UDP 缓冲档位（MB）
 }
 
 tune_write() { # 生成 sysctl 配置（参数：缓冲 MB）
-  local mb=$1 bytes tmp
+  local mb=$1 bytes tmp k ra
   bytes=$((mb * 1024 * 1024))
   tmp=$(mktemp) || return 1
   {
     printf '# tsubasa 网络调优（由 tsubasa.sh 生成；删除本文件并重启即可恢复系统默认）\n'
+    printf '# profile: %sMB\n' "$mb"
+    printf 'fs.file-max = 6815744\n'
+    printf 'net.ipv4.ip_local_port_range = 32768 65535\n'
     printf 'net.core.rmem_max = %s\nnet.core.wmem_max = %s\n' "$bytes" "$bytes"
-    if [ "$mb" -le 8 ]; then
-      printf 'net.core.rmem_default = 262144\nnet.core.wmem_default = 262144\n'
+    printf 'net.core.rmem_default = 1048576\nnet.core.wmem_default = 1048576\n'
+    printf 'net.core.netdev_max_backlog = 16384\n'
+    printf 'net.ipv4.tcp_slow_start_after_idle = 0\n'
+    if [ "$mb" -gt 8 ]; then
+      printf 'net.core.netdev_budget = 600\nnet.core.netdev_budget_usecs = 8000\n'
+      printf 'net.core.somaxconn = 32768\nnet.ipv4.tcp_max_syn_backlog = 16384\n'
+      printf 'net.ipv4.tcp_rmem = 8192 174760 %s\nnet.ipv4.tcp_wmem = 8192 174760 %s\n' "$bytes" "$bytes"
       printf 'net.ipv4.udp_rmem_min = 8192\nnet.ipv4.udp_wmem_min = 8192\n'
-    else
-      printf 'net.core.rmem_default = 1048576\nnet.core.wmem_default = 1048576\n'
-      printf 'net.ipv4.udp_rmem_min = 16384\nnet.ipv4.udp_wmem_min = 16384\n'
-      printf 'net.core.netdev_max_backlog = 16384\nnet.core.netdev_budget = 600\n'
-      printf 'net.core.somaxconn = 8192\n'
-      printf 'net.ipv4.tcp_rmem = 4096 131072 33554432\nnet.ipv4.tcp_wmem = 4096 65536 33554432\n'
-      printf 'net.ipv4.tcp_mtu_probing = 1\nnet.ipv4.tcp_slow_start_after_idle = 0\n'
-      printf 'net.ipv4.tcp_fastopen = 3\nnet.ipv4.tcp_notsent_lowat = 131072\n'
+      printf 'net.ipv4.tcp_mtu_probing = 1\nnet.ipv4.tcp_fastopen = 3\n'
+      printf 'net.ipv4.tcp_notsent_lowat = 131072\nnet.ipv4.tcp_no_metrics_save = 1\n'
+      printf 'net.ipv4.tcp_sack = 1\nnet.ipv4.tcp_window_scaling = 1\n'
+      printf 'net.ipv4.tcp_adv_win_scale = 1\nnet.ipv4.tcp_moderate_rcvbuf = 1\n'
+      printf 'net.ipv4.tcp_ecn = 2\nnet.ipv4.tcp_fin_timeout = 15\n'
     fi
-    printf 'net.core.default_qdisc = fq\nnet.ipv4.tcp_congestion_control = bbr\n'
-    printf 'net.ipv4.ip_forward = 1\nnet.ipv6.conf.all.forwarding = 1\n'
-    printf 'net.ipv6.conf.all.accept_ra = 2\nnet.ipv6.conf.default.accept_ra = 2\n'
     printf 'net.ipv4.tcp_syncookies = 1\nnet.ipv4.tcp_rfc1337 = 1\n'
     printf 'net.ipv4.conf.all.accept_redirects = 0\nnet.ipv4.conf.default.accept_redirects = 0\n'
+    printf 'net.ipv4.conf.all.send_redirects = 0\nnet.ipv4.conf.default.send_redirects = 0\n'
     printf 'net.ipv4.conf.all.accept_source_route = 0\nnet.ipv4.conf.default.accept_source_route = 0\n'
-    printf 'net.ipv4.tcp_fin_timeout = 15\nfs.file-max = 1048576\n'
-    printf 'net.ipv4.ip_local_port_range = 32768 65535\n'
-    if [ -f /proc/sys/net/netfilter/nf_conntrack_max ]; then
-      printf 'net.netfilter.nf_conntrack_max = 262144\n'
-      printf 'net.netfilter.nf_conntrack_tcp_timeout_established = 3600\n'
-      printf 'net.netfilter.nf_conntrack_udp_timeout = 60\n'
-      printf 'net.netfilter.nf_conntrack_udp_timeout_stream = 180\n'
+    printf 'net.ipv4.ip_forward = 1\nnet.ipv4.conf.all.forwarding = 1\nnet.ipv4.conf.default.forwarding = 1\n'
+    if tune_bbr_ok; then
+      printf 'net.core.default_qdisc = fq\nnet.ipv4.tcp_congestion_control = bbr\n'
+    fi
+    if [ -e /proc/sys/net/ipv6/conf/all/forwarding ]; then
+      printf 'net.ipv6.conf.all.accept_redirects = 0\nnet.ipv6.conf.default.accept_redirects = 0\n'
+      printf 'net.ipv6.conf.all.accept_source_route = 0\nnet.ipv6.conf.default.accept_source_route = 0\n'
+      printf 'net.ipv6.conf.all.accept_ra = 2\nnet.ipv6.conf.default.accept_ra = 2\n'
+      ra=$(tune_ra_iface)
+      [ -n "$ra" ] && printf 'net.ipv6.conf.%s.accept_ra = 2\n' "$ra"
+      printf 'net.ipv6.conf.all.forwarding = 1\nnet.ipv6.conf.default.forwarding = 1\n'
+    fi
+    if [ -e /proc/sys/net/netfilter/nf_conntrack_max ]; then
+      if [ "$mb" -le 8 ]; then
+        printf 'net.netfilter.nf_conntrack_max = 131072\n'
+      else
+        printf 'net.netfilter.nf_conntrack_max = 262144\n'
+      fi
+      printf 'net.netfilter.nf_conntrack_udp_timeout = 30\nnet.netfilter.nf_conntrack_udp_timeout_stream = 120\n'
+      printf 'net.netfilter.nf_conntrack_tcp_timeout_time_wait = 30\nnet.netfilter.nf_conntrack_tcp_timeout_fin_wait = 30\n'
+      printf 'net.netfilter.nf_conntrack_tcp_timeout_close_wait = 30\n'
     fi
   } >"$tmp"
   # 过滤本内核不存在的参数（如精简内核缺某些 sysctl），避免 sysctl -p 报错
@@ -4050,11 +3993,16 @@ tune_apply() { # 应用调优（参数：缓冲 MB）
   else
     warn "未找到 sysctl，配置已写入但未立即生效"
   fi
-  ok "已应用网络调优（UDP 缓冲上限 ${1} MB，含 BBR/fq、转发、安全加固）"
+  if tune_bbr_ok; then
+    ok "已应用网络调优（UDP 缓冲上限 ${1} MB，BBR + fq、转发、安全加固）"
+  else
+    warn "当前内核不支持 BBR，已跳过拥塞控制配置（其余项已应用）"
+  fi
+  kv "已生效" "rmem_max $(tune_val net.core.rmem_max) · $(tune_val net.ipv4.tcp_congestion_control)/$(tune_val net.core.default_qdisc) · ip_forward $(tune_val net.ipv4.ip_forward)"
 }
 
-tune_nic() { # 网卡加速：fq 队列 + offload
-  local iface
+tune_nic() { # 网卡加速：fq 队列 + GSO/GRO/UDP offload（不改 ring 大小，避免网卡闪断）
+  local iface feats='' f
   iface=$(detect_wan_iface)
   if [ -z "$iface" ]; then
     warn "未找到默认路由网卡，跳过网卡调优"
@@ -4071,17 +4019,13 @@ tune_nic() { # 网卡加速：fq 队列 + offload
     inf "未安装 tc（iproute2），跳过 fq 队列"
   fi
   if command -v ethtool >/dev/null 2>&1; then
-    local eo=0 eb=0
-    ethtool -K "$iface" tx-udp-segmentation on rx-udp-gro-forwarding on tso on gso on gro on tx-checksumming on >/dev/null 2>&1 && eo=1
-    ethtool -G "$iface" rx 4096 tx 4096 >/dev/null 2>&1 && eb=1
-    if [ "$eo" = 1 ] && [ "$eb" = 1 ]; then
-      ok "已开启 $iface 的 GSO/GRO/UDP GSO/GRO 与较大环形缓冲"
-    elif [ "$eo" = 1 ]; then
-      ok "已开启 $iface 的 GSO/GRO/UDP GSO/GRO offload（环形缓冲调整失败，已忽略）"
-    elif [ "$eb" = 1 ]; then
-      warn "网卡 offload 未生效（驱动可能不支持），仅调整了环形缓冲"
+    for f in tx-udp-segmentation rx-udp-gro-forwarding tso gso gro tx-checksumming; do
+      ethtool -K "$iface" "$f" on >/dev/null 2>&1 && feats+="${feats:+ }$f"
+    done
+    if [ -n "$feats" ]; then
+      ok "已开启 $iface offload：$feats"
     else
-      warn "网卡 offload 与环形缓冲均未生效（驱动可能不支持）"
+      warn "网卡 offload 未生效（驱动或容器环境不支持）"
     fi
   else
     inf "未安装 ethtool，跳过网卡 offload（可安装 ethtool 后重试）"
@@ -4089,51 +4033,79 @@ tune_nic() { # 网卡加速：fq 队列 + offload
 }
 
 tune_summary() { # 调优状态摘要
+  local prof='' mem
+  mem=$(awk '/MemTotal/{printf "%d MB", int($2/1024)}' /proc/meminfo 2>/dev/null)
+  if [ -f "$TUNE_CONF" ]; then
+    prof=$(sed -n 's/^# profile:[[:space:]]*//p' "$TUNE_CONF" | head -n 1)
+    kv "配置文件" "$TUNE_CONF${prof:+（$prof）}"
+  else
+    kv "配置文件" "未写入（当前为系统默认）"
+  fi
+  kv "系统内存" "${mem:-?}"
   kv "UDP 缓冲上限" "$(human_bytes "$(cat /proc/sys/net/core/rmem_max 2>/dev/null || echo 0)") / $(human_bytes "$(cat /proc/sys/net/core/wmem_max 2>/dev/null || echo 0)")"
   kv "拥塞控制 / 默认队列" "$(cat /proc/sys/net/ipv4/tcp_congestion_control 2>/dev/null || echo '?') / $(cat /proc/sys/net/core/default_qdisc 2>/dev/null || echo '?')"
-  kv "IPv4 转发" "$(cat /proc/sys/net/ipv4/ip_forward 2>/dev/null || echo '?')"
-  if [ -f "$TUNE_CONF" ]; then kv "配置文件" "$TUNE_CONF"; else kv "配置文件" "未写入（当前为系统默认）"; fi
+  kv "转发" "IPv4 $(cat /proc/sys/net/ipv4/ip_forward 2>/dev/null || echo '?') · IPv6 $(cat /proc/sys/net/ipv6/conf/all/forwarding 2>/dev/null || echo '?')"
 }
 
 tune_show() { # 显示当前调优值
-  local k v
-  for k in net.core.rmem_max net.core.wmem_max net.core.rmem_default net.core.wmem_default \
-    net.ipv4.udp_rmem_min net.ipv4.udp_wmem_min net.core.netdev_max_backlog net.core.somaxconn \
-    net.ipv4.tcp_rmem net.ipv4.tcp_wmem net.ipv4.tcp_congestion_control net.core.default_qdisc \
-    net.ipv4.ip_forward net.ipv6.conf.all.forwarding net.ipv4.tcp_syncookies \
-    net.ipv4.ip_local_port_range fs.file-max net.netfilter.nf_conntrack_max; do
-    [ -f "/proc/sys/${k//.//}" ] || continue
-    v=$(cat "/proc/sys/${k//.//}" 2>/dev/null)
-    kv "$k" "$v"
-  done
-  if command -v tc >/dev/null 2>&1; then
-    local iface
-    iface=$(detect_wan_iface)
-    [ -n "$iface" ] && kv "网卡队列（$iface）" "$(tc qdisc show dev "$iface" 2>/dev/null | head -n 1)"
+  local iface qdisc rd gso gro
+  kv "rmem_max / wmem_max" "$(tune_val net.core.rmem_max) / $(tune_val net.core.wmem_max)"
+  kv "rmem_default / wmem_default" "$(tune_val net.core.rmem_default) / $(tune_val net.core.wmem_default)"
+  kv "tcp_rmem" "$(tune_val net.ipv4.tcp_rmem)"
+  kv "tcp_wmem" "$(tune_val net.ipv4.tcp_wmem)"
+  kv "udp_rmem_min / wmem_min" "$(tune_val net.ipv4.udp_rmem_min) / $(tune_val net.ipv4.udp_wmem_min)"
+  kv "netdev_max_backlog / somaxconn" "$(tune_val net.core.netdev_max_backlog) / $(tune_val net.core.somaxconn)"
+  kv "拥塞控制 / 默认队列" "$(tune_val net.ipv4.tcp_congestion_control) / $(tune_val net.core.default_qdisc)"
+  kv "TCP 性能" "slow_start_after_idle $(tune_val net.ipv4.tcp_slow_start_after_idle) · fastopen $(tune_val net.ipv4.tcp_fastopen) · mtu_probing $(tune_val net.ipv4.tcp_mtu_probing) · ecn $(tune_val net.ipv4.tcp_ecn)"
+  kv "安全加固" "syncookies $(tune_val net.ipv4.tcp_syncookies) · rfc1337 $(tune_val net.ipv4.tcp_rfc1337) · accept_redirects $(tune_val net.ipv4.conf.all.accept_redirects) · source_route $(tune_val net.ipv4.conf.all.accept_source_route)"
+  kv "转发" "IPv4 $(tune_val net.ipv4.ip_forward) · IPv6 $(tune_val net.ipv6.conf.all.forwarding) · IPv6 accept_ra $(tune_val net.ipv6.conf.all.accept_ra)"
+  kv "文件句柄 / 端口段" "$(tune_val fs.file-max) / $(tune_val net.ipv4.ip_local_port_range)"
+  if [ -r /proc/sys/net/netfilter/nf_conntrack_max ]; then
+    kv "连接追踪" "count $(tune_val net.netfilter.nf_conntrack_count) / max $(tune_val net.netfilter.nf_conntrack_max) · udp_timeout $(tune_val net.netfilter.nf_conntrack_udp_timeout)s"
+  fi
+  iface=$(detect_wan_iface)
+  if [ -n "$iface" ]; then
+    qdisc=$(tc qdisc show dev "$iface" 2>/dev/null | awk 'NR==1{print $2}')
+    rd=$(cat "/sys/class/net/$iface/statistics/rx_dropped" 2>/dev/null || echo 0)
+    kv "网卡（$iface）" "队列 ${qdisc:-?} · rx_dropped $rd"
+    if command -v ethtool >/dev/null 2>&1; then
+      gso=$(ethtool -k "$iface" 2>/dev/null | awk '/tx-udp-segmentation:/{print $2; exit}')
+      gro=$(ethtool -k "$iface" 2>/dev/null | awk '/rx-udp-gro-forwarding:/{print $2; exit}')
+      kv "网卡 UDP 加速" "tx-udp-segmentation ${gso:-?} · rx-udp-gro-forwarding ${gro:-?}"
+    fi
   fi
 }
 
-tune_overrides() { # 检查被更高优先级配置覆盖的项
-  local f out=''
-  for f in /etc/sysctl.conf /etc/sysctl.d/*.conf; do
+tune_overrides() { # 检查加载顺序晚于本配置的 sysctl 文件（可能覆盖网络参数）
+  local f base me out=''
+  me=$(basename "$TUNE_CONF")
+  for f in /etc/sysctl.d/*.conf; do
     [ -f "$f" ] || continue
-    [ "$f" = "$TUNE_CONF" ] && continue
-    if grep -qE '^[[:space:]]*(net\.core\.(rmem_max|wmem_max|default_qdisc)|net\.ipv4\.tcp_congestion_control)[[:space:]]*=' "$f" 2>/dev/null; then
+    base=$(basename "$f")
+    [ "$base" = "$me" ] && continue
+    [[ $base > $me ]] || continue
+    if grep -qE '^[[:space:]]*(net\.core\.(rmem_max|wmem_max|default_qdisc)|net\.ipv4\.(tcp_congestion_control|tcp_rmem|tcp_wmem)|net\.ipv4\.udp_(r|w)mem_min)[[:space:]]*=' "$f" 2>/dev/null; then
       out+="$f "
     fi
   done
   if [ -n "$out" ]; then
-    warn "以下文件也设置了相同参数，按加载顺序可能覆盖本配置：$out"
+    warn "以下 sysctl 文件加载顺序晚于本配置，可能覆盖网络参数：$out"
   fi
   return 0
 }
 
-tune_restore_defaults() { # 重新载入 /etc/sysctl.conf，尽量立即恢复默认
-  if [ -f /etc/sysctl.conf ] && command -v sysctl >/dev/null 2>&1 && sysctl -p /etc/sysctl.conf >/dev/null 2>&1; then
-    inf "已重新载入 /etc/sysctl.conf（未写入其中的项将在重启后恢复默认）"
-  else
-    inf "重启后恢复默认（或手动执行 sysctl --system）"
+tune_restore_defaults() { # 重新载入系统 sysctl，尽量立即恢复默认
+  if command -v sysctl >/dev/null 2>&1; then
+    if sysctl --system >/dev/null 2>&1; then
+      inf "已重新载入系统 sysctl 配置（部分动态项需重启后完全还原）"
+      return 0
+    fi
+    if [ -f /etc/sysctl.conf ] && sysctl -p /etc/sysctl.conf >/dev/null 2>&1; then
+      inf "已重新载入 /etc/sysctl.conf（部分动态项需重启后完全还原）"
+      return 0
+    fi
   fi
+  inf "重启后恢复默认（或手动执行 sysctl --system）"
 }
 menu_tune() { # 系统调优菜单
   local c mb
@@ -4183,7 +4155,6 @@ menu_tune() { # 系统调优菜单
         else
           inf "未找到 $TUNE_CONF"
         fi
-        pause
         ;;
       0) return ;;
       *) err "无效选择" ;;
