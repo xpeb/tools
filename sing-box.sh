@@ -2646,7 +2646,7 @@ add_snell() {
 
 # ── 分享链接 ──
 link_of() {
-  local tag=$1 host=$2 sfx=${3:-} proto port cred flow net path gsvc sec sni sid pbk ssm ssp psk q pin name uh vj obfs_type obfs_pw snell_mode hop uname upass netw sn su
+  local tag=$1 host=$2 sfx=${3:-} proto port cred flow net path gsvc sec sni sid pbk ssm ssp psk q pin name uh vj obfs_type obfs_pw hop uname upass netw sn su
   {
     read -r proto
     read -r port
@@ -2664,7 +2664,6 @@ link_of() {
     read -r psk
     read -r obfs_type
     read -r obfs_pw
-    read -r snell_mode
     read -r hop
     read -r uname
     read -r upass
@@ -2680,7 +2679,7 @@ link_of() {
           else (($s.certificate_path // "") | split("/") | last // "" | sub("\\.crt$"; "")) end),
         ($s.reality.short_id[0] // ""), ($x.pbk // ""),
         ($i.method // ""), ($i.password // ""), ($i.psk // ""),
-        ($i.obfs.type // ""), ($i.obfs.password // ""), ($i.mode // ""), ($x.hop // ""),
+        ($i.obfs.type // ""), ($i.obfs.password // ""), ($x.hop // ""),
         ($u.username // ""), ($u.password // ""), ($i.network // "") ] | .[]' "$CFG" "$META")
   [ -n "$proto" ] || return 1
   name=$(urlenc "$tag$sfx")
@@ -2784,12 +2783,8 @@ link_of() {
       echo "$proto://$(urlenc "$cred")@$uh:$port/?$q#$name"
       ;;
     snell)
-      # Surge 的 host 字段以逗号分隔，IPv6 直接写地址（不加方括号）
-      if [ -n "$snell_mode" ] && [ "$snell_mode" != default ]; then
-        echo "$tag$sfx = snell, $host, $port, psk=$psk, version=6, mode=$snell_mode"
-      else
-        echo "$tag$sfx = snell, $host, $port, psk=$psk, version=6"
-      fi
+      # Surge 的 host 字段以逗号分隔，IPv6 直接写地址（不加方括号）；mode 为服务端字段，不写入 Surge 行
+      echo "$tag$sfx = snell, $host, $port, psk=$psk, version=6"
       ;;
   esac
 }

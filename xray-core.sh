@@ -2841,7 +2841,7 @@ bt_set() {
       block_ensure
       | .routing.rules = ([{"protocol":["bittorrent"],"outboundTag":"block"}]
           + ((.routing.rules // []) | map(select((((.protocol // []) | index("bittorrent")) and .outboundTag=="block") | not))))
-      | .inbounds |= map(.sniffing = {enabled:true})' || return 1
+      | .inbounds |= map(.sniffing = {enabled:true,destOverride:["http","tls","quic"],routeOnly:true})' || return 1
   else
     jq_commit "$BLOCK_DEF"'
       if .routing then
@@ -2875,7 +2875,7 @@ core_version() { "$BIN" version 2>/dev/null | head -1 | awk '{print $2}'; }
 core_gen_keypair() { "$BIN" x25519; }
 
 inb_after_add() { # 开启 BT 拦截时新入站也补 sniffing
-  if bt_enabled; then jq '.inbounds |= map(.sniffing = {enabled:true})' <<<"$1"; else printf '%s\n' "$1"; fi
+  if bt_enabled; then jq '.inbounds |= map(.sniffing = {enabled:true,destOverride:["http","tls","quic"],routeOnly:true})' <<<"$1"; else printf '%s\n' "$1"; fi
 }
 
 listen_v6_note() { :; }

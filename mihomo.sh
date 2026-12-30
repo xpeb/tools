@@ -2757,7 +2757,7 @@ add_hy2() {
 # ── 分享链接 ──
 link_of() {
   local tag=$1 host=$2 sfx=${3:-}
-  local ty port cred flow net sec sni sid pbk obfs obfs_pw key cipher user tr mh mode wsp gsvc aead hop xpath enc q pin name uh vj su
+  local ty port cred flow net sec sni sid pbk obfs obfs_pw key cipher user tr mh wsp gsvc aead hop xpath enc q pin name uh vj su
   {
     read -r ty
     read -r port
@@ -2775,7 +2775,6 @@ link_of() {
     read -r user
     read -r tr
     read -r mh
-    read -r mode
     read -r wsp
     read -r gsvc
     read -r aead
@@ -2796,7 +2795,7 @@ link_of() {
         (if ($i.users|type)=="object" then (($i.users // {})|to_entries[0].key // "") elif ($i.users|type)=="array" then (($i.users // [])[0].username // "") else "" end),
         ($i.transport // ""),
         ((($i.certificate // "")|split("/")|last // "")|sub("\\.crt$";"")),
-        ($i.mode // ""), ($i["ws-path"] // ""), ($i["grpc-service-name"] // ""), ($i["aead-method"] // ""), ($x.hop // ""), ($i["xhttp-config"].path // ""), ($x.enc // "none") ] | .[]' "$CFG" "$META")
+        ($i["ws-path"] // ""), ($i["grpc-service-name"] // ""), ($i["aead-method"] // ""), ($x.hop // ""), ($i["xhttp-config"].path // ""), ($x.enc // "none") ] | .[]' "$CFG" "$META")
   [ -n "$ty" ] || return 1
   name=$(urlenc "$tag$sfx")
   uh=$host
@@ -2878,11 +2877,7 @@ link_of() {
       echo "anytls://$(urlenc "$cred")@$uh:$port/?$q#$name"
       ;;
     snell)
-      if [ -n "$mode" ] && [ "$mode" != default ]; then
-        echo "$tag$sfx = snell, $host, $port, psk=$cred, version=6, mode=$mode"
-      else
-        echo "$tag$sfx = snell, $host, $port, psk=$cred, version=6"
-      fi
+      echo "$tag$sfx = snell, $host, $port, psk=$cred, version=6"
       ;;
     mieru)
       printf '  - name: %s\n    type: mieru\n    server: %s\n    port: %s\n    transport: %s\n    username: %s\n    password: %s\n' \
