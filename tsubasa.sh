@@ -4034,6 +4034,8 @@ tsubasa.sh — tsubasa 隧道管理脚本
   self-update                            更新脚本自身
   uninstall --yes                        完全卸载（服务 + 内核 + 配置 + 调优）
   help                                   显示本帮助
+
+别名：link=links · sysctl=tune · upgrade=update · remove=uninstall
 EOF
 }
 
@@ -4214,11 +4216,17 @@ main() {
       show_help
       return 0
       ;;
-    menu | status | links | online | tune | ip | update | rollback | self-update | uninstall) shift || true ;;
+    menu | status | link | links | online | tune | sysctl | ip | update | upgrade | rollback | self-update | uninstall | remove) shift || true ;;
     *)
       err "未知命令：$cmd（tsubasa.sh help 查看用法）"
       return 1
       ;;
+  esac
+  case $cmd in
+    link) cmd=links ;;
+    sysctl) cmd=tune ;;
+    upgrade) cmd=update ;;
+    remove) cmd=uninstall ;;
   esac
   if [ "$cmd" != menu ]; then
     CLI=1
