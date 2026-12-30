@@ -669,6 +669,20 @@ role_name() {
 }
 
 # ── 服务管理（systemd / OpenRC）──
+openrc_up() { # OpenRC：状态 started 且进程确实在运行（supervise-daemon 下检查子进程）
+  local u=$1 p c
+  rc-service "$u" status 2>&1 | grep -q started || return 1
+  p=$(cat "/run/$u.pid" 2>/dev/null) || return 1
+  if grep -q '^supervisor=' "/etc/init.d/$u" 2>/dev/null; then
+    c=$(cat "/proc/$p/task/$p/children" 2>/dev/null)
+    c=${c%% *}
+    [ -n "$c" ] || return 1
+  else
+    [ -d "/proc/$p" ] || return 1
+  fi
+  return 0
+}
+
 init_do() {
   local a=$1 u=$2
   case $INIT in
@@ -683,10 +697,19 @@ init_do() {
       ;;
     openrc)
       case $a in
-        start | stop | restart | reload) rc-service "$u" "$a" >/dev/null 2>&1 ;;
+        start | restart)
+          # OpenRC 崩溃后会残留 pidfile，需先 zap 才能再次启动
+          rc-service "$u" status 2>&1 | grep -q crashed && rc-service "$u" zap >/dev/null 2>&1
+          rc-service "$u" "$a" >/dev/null 2>&1
+          ;;
+        stop)
+          rc-service "$u" stop >/dev/null 2>&1
+          rc-service "$u" status 2>&1 | grep -q crashed && rc-service "$u" zap >/dev/null 2>&1
+          ;;
+        reload) rc-service "$u" reload >/dev/null 2>&1 ;;
         enable) rc-update add "$u" default >/dev/null 2>&1 ;;
         disable) rc-update del "$u" default >/dev/null 2>&1 ;;
-        up) rc-service "$u" status 2>/dev/null | grep -q started ;;
+        up) openrc_up "$u" ;;
         enabled) rc-update show default 2>/dev/null | awk -v s="$u" '$1==s{f=1} END{exit !f}' ;;
       esac
       ;;
@@ -697,11 +720,14 @@ is_up() { init_do up "$1"; }
 svc_enable() { init_do enable "$1"; }
 svc_disable() { init_do disable "$1"; }
 
-wait_up() {
+wait_up() { # 等待服务启动并稳定 1 秒（避免进程刚起就崩溃被误判为成功）
   local u=$1 i
   for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
     sleep 0.3
-    is_up "$u" && return 0
+    if is_up "$u"; then
+      sleep 1
+      is_up "$u" && return 0
+    fi
   done
   return 1
 }
@@ -813,7 +839,7 @@ write_units() {
       chmod 644 "$u"
     done
     systemctl daemon-reload >/dev/null 2>&1 || true
-  else
+  elif [ "$INIT" = openrc ]; then
     for svc in tsubasa-tun tsubasa-server tsubasa-client tsubasa-middle; do
       exec=$(svc_exec "$svc")
       desc=$(svc_desc "$svc")
@@ -828,15 +854,28 @@ write_units() {
             *\ *) printf 'command_args="%s"\n' "${exec#* }" ;;
           esac
         fi
-        printf 'command_background=true\npidfile="/run/%s.pid"\n' "$svc"
+        printf 'supervisor=supervise-daemon\nrespawn_delay=5\nrespawn_max=0\npidfile="/run/%s.pid"\n' "$svc"
         printf 'output_log="/var/log/%s.log"\nerror_log="/var/log/%s.log"\n' "$svc" "$svc"
         printf 'rc_ulimit="-n 1048576"\n\ndepend() {\n\tneed net\n\tafter firewall\n}\n'
         if [ "$svc" = tsubasa-tun ]; then
-          printf "\nreload() {\n\tstart-stop-daemon --signal HUP --pidfile \"\$pidfile\"\n}\n"
+          cat <<'EOF'
+
+reload() {
+	local s c
+	s=$(cat "$pidfile" 2>/dev/null)
+	[ -n "$s" ] || return 1
+	c=$(cat "/proc/$s/task/$s/children" 2>/dev/null)
+	c=${c%% *}
+	[ -n "$c" ] && kill -HUP "$c"
+}
+EOF
         fi
       } >"$u"
       chmod 755 "$u"
     done
+  else
+    err "未知 init 系统（INIT=$INIT）"
+    return 1
   fi
 }
 
@@ -1194,27 +1233,25 @@ apply_cfg() { # role [prompt_start=0] [old_tun_mode]：校验 → 应用（失�
   write_units
   if [ $was = 1 ]; then
     if [ "$role" = tun-server ] && [ "$oldmode" = server ] && [ "$(tun_mode)" = server ]; then
-      tun_reload
-      case $? in
-        0)
-          cfg_drop_bak "$cfg"
-          ok "已生效（服务运行中，热重载）"
-          return 0
-          ;;
-        1)
-          err "新配置未能启动，服务继续使用旧配置（已恢复修改前配置）"
-          svc_log_tail tsubasa-tun | pipe_say
-          cfg_restore "$cfg"
-          return 1
-          ;;
-        *)
-          warn "服务在重载时退出，恢复修改前配置并重启"
-          cfg_restore "$cfg"
-          init_do restart tsubasa-tun
-          if wait_up tsubasa-tun; then warn "已回滚到修改前配置"; else err "回滚后服务仍无法启动"; fi
-          return 1
-          ;;
-      esac
+      if tun_reload; then
+        cfg_drop_bak "$cfg"
+        ok "已生效（服务运行中，热重载）"
+        return 0
+      fi
+      # 热重载失败（常见于 listen 等套接字参数变化）：改为重启新配置，仍失败才回滚
+      warn "热重载未生效，改为重启服务"
+      init_do restart tsubasa-tun
+      if wait_up tsubasa-tun; then
+        cfg_drop_bak "$cfg"
+        ok "已生效（已重启服务）"
+        return 0
+      fi
+      err "服务启动失败"
+      svc_log_tail tsubasa-tun | pipe_say
+      cfg_restore "$cfg"
+      init_do restart tsubasa-tun
+      if wait_up tsubasa-tun; then warn "已回滚到修改前配置"; else err "回滚后服务仍无法启动"; fi
+      return 1
     fi
     init_do restart "$svc"
     if wait_up "$svc"; then
@@ -1232,7 +1269,7 @@ apply_cfg() { # role [prompt_start=0] [old_tun_mode]：校验 → 应用（失�
   fi
   if [ "$prompt" = 1 ]; then
     if yn "立即启动服务？" y; then
-      svc_enable "$svc"
+      if ! svc_enable "$svc"; then warn "开机自启设置失败（服务仍会启动）"; fi
       init_do start "$svc"
       if wait_up "$svc"; then
         cfg_drop_bak "$cfg"
