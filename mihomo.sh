@@ -622,6 +622,38 @@ port_busy() {
   return 1
 }
 
+port_switch_free() { # $1=tag $2=port $3=kind：切换端口占用类型前的冲突检查
+  local tag=$1 port=$2 kind=$3 e h
+  while read -r e; do
+    [ -n "$e" ] || continue
+    if [ "$e" = both ] || [ "$e" = "$kind" ]; then
+      err "端口 $port 已被其他入站使用"
+      return 1
+    fi
+  done < <(jq -r --arg t "$tag" --argjson p "$port" "$JQ_IB"'cfg_list[]|select(it!=$t and ib_port==$p)|ib_port_kind' "$CFG")
+  if [ -f "$RELAY_CONF" ] && awk -v p="$port" -v k="$kind" 'NF==4 && $2+0==p && ($1==k || $1=="both"){f=1} END{exit !f}' "$RELAY_CONF"; then
+    err "端口 $port 已被转发规则使用"
+    return 1
+  fi
+  if [ "$kind" != tcp ] && port_used "$port" udp; then
+    err "UDP $port 已占用"
+    return 1
+  fi
+  if [ "$kind" != udp ] && port_used "$port" tcp; then
+    err "TCP $port 已占用"
+    return 1
+  fi
+  if [ "$kind" = udp ]; then
+    while read -r h; do
+      [ -n "$h" ] && hop_has_port "$h" "$port" && {
+        err "端口 $port 在端口跳跃范围内"
+        return 1
+      }
+    done < <(jq -r 'to_entries[] | select(.value|type=="object") | .value.hop // empty' "$META" 2>/dev/null)
+  fi
+  return 0
+}
+
 ask_port() {
   local p d=$3 cur=${4:-} kl hint
   case $2 in tcp) kl=TCP ;; udp) kl=UDP ;; *) kl=TCP+UDP ;; esac
@@ -943,7 +975,7 @@ edit_menu() { # $1=tag
       err "入站不存在"
       return 1
     }
-    screen "修改入站"
+    screen "修改入站 · $tag"
     edit_summary "$tag"
     choose f "修改项目" "${EDIT_OPTS[@]}" || break
     "edit_${EDIT_ACTS[$((f - 1))]}" "$tag" || continue
@@ -1017,6 +1049,34 @@ edit_pw() {
   fi
   jq_commit --arg t "$tag" --arg p "$pw" "$JQ_IB"'cfg_list |= map(if it==$t then ib_set_pw($p) else . end)' || return 1
   ok "认证信息已重置"
+}
+
+# 入站字段：修改 Shadowsocks 加密方式（密码按新密钥长度重置）
+edit_method() {
+  local tag=$1 cur m n pw
+  cur=$(jq -r --arg t "$tag" "$JQ_IB"'cfg_list[]|select(it==$t)|ib_method // ""' "$CFG" 2>/dev/null)
+  choose m "加密方式" "2022-blake3-aes-128-gcm" "2022-blake3-aes-256-gcm" "2022-blake3-chacha20-poly1305" || return 1
+  case $m in
+    1)
+      m=2022-blake3-aes-128-gcm
+      n=16
+      ;;
+    2)
+      m=2022-blake3-aes-256-gcm
+      n=32
+      ;;
+    3)
+      m=2022-blake3-chacha20-poly1305
+      n=32
+      ;;
+  esac
+  [ "$m" = "$cur" ] && {
+    inf "未更改"
+    return 1
+  }
+  pw=$(openssl rand -base64 "$n")
+  jq_commit --arg t "$tag" --arg m "$m" --arg p "$pw" "$JQ_IB"'cfg_list |= map(if it==$t then ib_set_method($m) | ib_set_pw($p) else . end)' || return 1
+  ok "加密方式已更新，密码已重置"
 }
 
 # 入站字段：端口跳跃（Hysteria2）
@@ -1120,7 +1180,6 @@ menu_inbounds() { # 入站管理：列表 + 新增 + 单入站操作
     screen "入站管理"
     if [ "$n" -eq 0 ]; then dim "暂无入站"; else inb_rows; fi
     item $((n + 1)) "新增入站"
-    item 0 "返回"
     sel c
     if [ "$c" = 0 ]; then
       return 0
@@ -1145,7 +1204,6 @@ menu_inbound() { # $1=tag：单入站操作
     item 1 "查看链接"
     item 2 "修改配置"
     item 3 "删除入站"
-    item 0 "返回"
     sel c
     case $c in
       1)
@@ -1388,7 +1446,6 @@ menu_uninstall() {
     rule
     item 1 "完全卸载（含配置与证书）" "$R"
     item 2 "仅移除内核（保留配置）"
-    item 0 "返回"
     sel c
     case $c in
       1) uninstall_full ;;
@@ -2053,6 +2110,7 @@ JQ_IB='
     elif (.type=="anytls" or .type=="hysteria2" or .type=="mieru" or .type=="tuic") then .users |= with_entries(.value = $v)
     else .users[0].uuid = $v end);
   def ib_method: .cipher;
+  def ib_set_method($m): .cipher=$m;
   def ib_pw_kind: (if .type=="sudoku" then "uuid" else "" end);
   def ib_hop_kind: (.type=="hysteria2");
 '
@@ -2924,15 +2982,33 @@ bt_set() {
 
 # ── 修改入站字段 ──
 edit_summary() { # $1=tag：打印当前摘要（screen 之后调用）
-  local tag=$1 ty desc port portk hop
+  local tag=$1 ty desc port portk l v
   IFS='|' read -r ty desc port portk < <(jq -r --arg t "$tag" "$JQ_IB"'.listeners[]|select(.name==$t)|"\(ib_kind)|\(ib_desc)|\(ib_port)|\(ib_port_disp)"' "$CFG")
   [ -n "$ty" ] || return 1
   row 类型 "$desc"
   row 端口 "$port/$portk"
-  if [ "$ty" = hysteria2 ]; then
-    hop=$(jq -r --arg t "$tag" '.[$t].hop // "" | if . == "" then "关闭" else . end' "$META" 2>/dev/null)
-    row 端口跳跃 "$hop"
-  fi
+  while IFS=$'\t' read -r l v; do
+    [ -n "$l" ] && row "$l" "$v"
+  done < <(jq -rs --arg t "$tag" '
+    (.[1][$t] // {}) as $m
+    | .[0].listeners[] | select(.name==$t)
+    | (if (.["xhttp-config"]|type)=="object" then ["XHTTP 路径", (.["xhttp-config"].path // "")]
+       elif ((.["ws-path"] // "") != "") then ["WebSocket 路径", .["ws-path"]] else empty end),
+      (if ((.["grpc-service-name"] // "") != "") then ["gRPC 服务名", .["grpc-service-name"]] else empty end),
+      (if ((.["reality-config"]["server-names"][0] // "") != "") then ["伪装域名", .["reality-config"]["server-names"][0]]
+       elif ((.certificate // "") != "") then ["证书", ((.certificate | split("/") | last) | sub("\\.crt$"; ""))] else empty end),
+      (if .type=="shadowsocks" then ["加密方式", .cipher] else empty end),
+      (if .type=="sudoku" then ["AEAD 加密", (.["aead-method"] // "")] else empty end),
+      (if .type=="snell" then ["加密模式", (.mode // "default")] else empty end),
+      (if .type=="mieru" then ["传输协议", (.transport // "TCP")] else empty end),
+      (if ((.decryption // "none") != "none") then ["加密", "已启用"] else empty end),
+      (if .type=="hysteria2" then
+         (if .obfs then ["混淆", .obfs] else ["混淆", "关闭"] end),
+         (if .up then ["带宽", "\(.up)/\(.down)"] else ["带宽", "不限速"] end),
+         ["端口跳跃", ($m.hop // "" | if . == "" then "关闭" else . end)]
+       else empty end),
+      (if (((.users|type)=="array") and ((.users[0].flow // "") != "")) then ["流控", .users[0].flow] else empty end)
+    | @tsv' "$CFG" "$META")
   return 0
 }
 
@@ -3011,6 +3087,8 @@ edit_options() { # $1=tag：填充 EDIT_OPTS / EDIT_ACTS
       EDIT_ACTS+=(pw)
       ;;
     shadowsocks)
+      EDIT_OPTS+=("修改加密方式")
+      EDIT_ACTS+=(method)
       EDIT_OPTS+=("重置密码")
       EDIT_ACTS+=(pw)
       ;;
@@ -3033,6 +3111,8 @@ edit_options() { # $1=tag：填充 EDIT_OPTS / EDIT_ACTS
       EDIT_ACTS+=(pw)
       ;;
     sudoku)
+      EDIT_OPTS+=("修改 AEAD 加密")
+      EDIT_ACTS+=(aead)
       EDIT_OPTS+=("重置密钥")
       EDIT_ACTS+=(pw)
       ;;
@@ -3099,6 +3179,19 @@ edit_enc() {
   ok "加密密钥已重置"
 }
 
+edit_aead() {
+  local tag=$1 cur m
+  cur=$(jq -r --arg t "$tag" "$JQ_IB"'.listeners[]|select(.name==$t)|.["aead-method"] // ""' "$CFG")
+  choose m "AEAD 加密" "chacha20-poly1305" "aes-128-gcm" || return 1
+  case $m in 1) m=chacha20-poly1305 ;; 2) m=aes-128-gcm ;; esac
+  [ "$m" = "$cur" ] && {
+    inf "未更改"
+    return 1
+  }
+  jq_commit --arg t "$tag" --arg m "$m" '.listeners |= map(if .name==$t then .["aead-method"]=$m else . end)' || return 1
+  ok "AEAD 加密已更新"
+}
+
 edit_mode() {
   local tag=$1 cur m
   cur=$(jq -r --arg t "$tag" "$JQ_IB"'.listeners[]|select(.name==$t)|.mode // "default"' "$CFG")
@@ -3148,7 +3241,7 @@ edit_gsvc() {
 }
 
 edit_transport() { # Mieru：切换 TCP / UDP（端口随之改变占用类型）
-  local tag=$1 cur t port
+  local tag=$1 cur t port newtag
   cur=$(jq -r --arg t "$tag" "$JQ_IB"'.listeners[]|select(.name==$t)|.transport // "TCP"' "$CFG")
   choose t "传输协议" "TCP" "UDP" || return 1
   case $t in 1) t=TCP ;; 2) t=UDP ;; esac
@@ -3157,27 +3250,17 @@ edit_transport() { # Mieru：切换 TCP / UDP（端口随之改变占用类型�
     return 1
   }
   port=$(jq -r --arg t "$tag" "$JQ_IB"'.listeners[]|select(.name==$t)|ib_port' "$CFG")
-  if [ "$t" = UDP ]; then
-    if jq -e --arg t "$tag" --argjson p "$port" "$JQ_IB"'[.listeners[]|select(.name!=$t and ib_port==$p and (ib_port_kind=="both" or ib_port_kind=="udp"))]|length>0' "$CFG" >/dev/null 2>&1; then
-      err "UDP $port 已被其他入站使用"
-      return 1
-    fi
-    if [ -f "$RELAY_CONF" ] && awk -v p="$port" 'NF==4 && ($1=="udp"||$1=="both") && $2+0==p {f=1} END{exit !f}' "$RELAY_CONF"; then
-      err "UDP $port 已被转发规则使用"
-      return 1
-    fi
-    port_used "$port" udp && {
-      err "UDP $port 已占用"
-      return 1
-    }
-    while read -r h; do
-      [ -n "$h" ] && hop_has_port "$h" "$port" && {
-        err "端口 $port 在端口跳跃范围内"
-        return 1
-      }
-    done < <(jq -r 'to_entries[] | select(.value|type=="object") | .value.hop // empty' "$META" 2>/dev/null)
+  port_switch_free "$tag" "$port" "${t,,}" || return 1
+  newtag=$tag
+  case $tag in mieru-*) newtag="mieru-${t,,}-$port" ;; esac
+  if [ "$newtag" != "$tag" ] && jq -e --arg n "$newtag" "$JQ_IB"'cfg_list|any(it==$n)' "$CFG" >/dev/null 2>&1; then
+    err "标签 $newtag 已存在"
+    return 1
   fi
-  jq_commit --arg t "$tag" --arg v "$t" '.listeners |= map(if .name==$t then .transport=$v else . end)' || return 1
+  jq_commit --arg old "$tag" --arg new "$newtag" --arg v "$t" "$JQ_IB"'
+    cfg_list |= map(if it==$old then it=$new | .transport=$v else . end)' || return 1
+  [ "$newtag" != "$tag" ] && meta_move "$tag" "$newtag"
+  PICKED=$newtag
   ok "传输协议已更新"
 }
 
