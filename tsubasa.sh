@@ -317,7 +317,7 @@ pub_ip() {
   local f=$1 re=$2 u ip
   shift 2
   for u; do
-    ip=$(curl -"$f"fsS -m4 "$u" 2>/dev/null | tr -d '[:space:]')
+    ip=$(curl -"$f"fsS -m3 "$u" 2>/dev/null | tr -d '[:space:]')
     [[ $ip =~ $re ]] && {
       echo "$ip"
       return 0
@@ -326,20 +326,34 @@ pub_ip() {
   return 1
 }
 
-get_ip() {
+get_ip() { # 公网 IPv4/IPv6（结果缓存 IP_CACHE_TTL 秒，默认 600）
   [ -n "$IPDONE" ] && return 0
-  local u ip
+  local u ip now f ts c4 c6
+  now=$(date +%s)
+  f="$DIR/ip.cache"
+  if [ -f "$f" ]; then
+    IFS='|' read -r ts c4 c6 <"$f" || true
+    if [[ $ts =~ ^[0-9]+$ ]] && [ "$now" -ge "$ts" ] && [ $((now - ts)) -lt "${IP_CACHE_TTL:-600}" ]; then
+      [ -z "$IP4" ] && IP4=$c4
+      [ -z "$IP6" ] && IP6=$c6
+      IPDONE=1
+      return 0
+    fi
+  fi
   IP4=$(pub_ip 4 '^[0-9]+(\.[0-9]+){3}$' https://api.ipify.org https://ifconfig.me https://icanhazip.com)
   if [ -z "$IP6" ] && has_v6_global; then
     for u in https://api6.ipify.org https://ifconfig.me https://icanhazip.com; do
-      ip=$(curl -6fsS -m4 "$u" 2>/dev/null | tr -d '[:space:]')
+      ip=$(curl -6fsS -m3 "$u" 2>/dev/null | tr -d '[:space:]')
       valid_ipv6 "$ip" && {
         IP6=$ip
         break
       }
     done
   fi
-  [ -n "$IP4" ] && IPDONE=1
+  IPDONE=1
+  if [ -n "$IP4" ] || [ -n "$IP6" ]; then
+    printf '%s|%s|%s\n' "$now" "$IP4" "$IP6" >"$f" 2>/dev/null || true
+  fi
   return 0
 }
 
@@ -526,10 +540,6 @@ set_str() { # file key value：非空写入，空则删除
 
 set_bool() { # file key 1/0
   if [ "$3" = 1 ]; then toml_set "$1" "$2" true; else toml_set "$1" "$2" false; fi
-}
-
-set_num() { # file key value：非空写入数字，空则删除
-  if [ -n "$3" ]; then toml_set "$1" "$2" "$3"; else toml_del "$1" "$2"; fi
 }
 
 # ── 输入校验 ──
@@ -1233,10 +1243,6 @@ smoke_check() { # role 临时检查（服务未运行时）：timeout 1 启动�
   local role=$1 rc out
   command -v timeout >/dev/null 2>&1 || return 0
   case $role in
-    tun-server | tun-client)
-      out=$(timeout 1 "$BIN_DIR/tsubasa-tun" -config "$TUN_CFG" 2>&1)
-      rc=$?
-      ;;
     server)
       out=$(timeout 1 "$BIN_DIR/tsubasa-server" -config "$SRV_CFG" -firewall=false 2>&1)
       rc=$?
@@ -1642,7 +1648,10 @@ conf_tun_client() {
   [ -e /dev/net/tun ] || warn "未找到 /dev/net/tun（TUN/TAP），tsubasa-tun 可能无法启动"
   local conn=1
   [ -n "$(cget "$cfg" via '')" ] && conn=2
-  choose conn "连接方式" "直连服务端（-server）" "经由中继链（-via，tsubasa-middle / -carry-listen）" || conn=1
+  choose conn "连接方式" "直连服务端（-server）" "经由中继链（-via，tsubasa-middle / -carry-listen）" || {
+    cleanup_tmp
+    return 1
+  }
   if [ "$conn" = 1 ]; then
     ask_hostport server "服务端地址（host:port，多个用逗号分隔做故障切换）" "$(cget "$cfg" server '')" 1
     via=""
@@ -2282,6 +2291,7 @@ menu_peers() {
             cp -p "$TUN_CFG" "$TUN_CFG.bak"
             toml_set "$TUN_CFG" peers "$(tq "$PEERS_CFG")"
             if ! peers_reload; then mv -f "$TUN_CFG.bak" "$TUN_CFG"; fi
+            cfg_drop_bak "$TUN_CFG"
           else
             rm -f "$PEERS_CFG.bak"
           fi
@@ -2365,7 +2375,11 @@ show_tun_links() { # [$1=1 用 -peers 逐客户端生成]
   srv=${IP4:-${IP6:-example.com}}
   ask host "客户端访问服务端的地址（域名或 IP，用 -link 生成）" "$srv"
   [ -n "$host" ] || return 1
-  if [ "${1:-0}" = 1 ]; then extra=(-peers); fi
+  if [ "${1:-0}" = 1 ]; then
+    local pf
+    pf=$(cget "$TUN_CFG" peers "$PEERS_CFG")
+    [ -f "$pf" ] && extra=(-peers "$pf")
+  fi
   if ! out=$("$BIN_DIR/tsubasa-tun" -config "$TUN_CFG" "${extra[@]}" -link "$host" 2>&1); then
     err "生成链接失败"
     printf '%s\n' "$out" | pipe_say
@@ -2388,25 +2402,53 @@ show_tun_links() { # [$1=1 用 -peers 逐客户端生成]
   tun_show_yamabiko "$host"
 }
 
+client_addr_of() { # 由服务端 tun-addr 推导客户端地址（IPv4 末位 +1，IPv6 末组 +1）
+  local a=$1 out='' item ip pre last
+  local IFS=,
+  for item in $a; do
+    case $item in
+      *.*)
+        ip=${item%/*}
+        pre=${item#*/}
+        last=${ip##*.}
+        if [[ $last =~ ^[0-9]+$ ]] && [ "$last" -lt 254 ]; then
+          out+="${out:+,}${ip%.*}.$((last + 1))/$pre"
+        fi
+        ;;
+      *:*)
+        ip=${item%/*}
+        pre=${item#*/}
+        last=${ip##*:}
+        if [[ $last =~ ^[0-9a-fA-F]+$ ]] && [ $((16#$last)) -lt 65535 ]; then
+          out+="${out:+,}${ip%:*}:$(printf '%x' $((16#$last + 1)))/$pre"
+        fi
+        ;;
+    esac
+  done
+  printf '%s' "$out"
+}
+
 tun_show_yamabiko() { # host：输出 yamabiko.toml 参考配置
-  local host=$1 pw transport paths look lookname obfs fec v6=0 listen portpart
+  local host=$1 pw transport paths look lookname obfs fec v6=0 listen portpart ctun
   pw=$(cget "$TUN_CFG" password '')
   [ -n "$pw" ] || return 0
   listen=$(cget "$TUN_CFG" listen ':15300')
   portpart=${listen##*:}
   transport=$(cget "$TUN_CFG" transport udp)
   [ "$transport" = auto ] && transport=faketcp-auto
-  paths=$(cget "$TUN_CFG" paths 4)
+  paths=4 # 服务端 tun.toml 无该键，这里给 yamabiko 客户端的建议值
   look=$(cget "$TUN_CFG" look '')
   lookname=$(cget "$TUN_CFG" look-name '')
   obfs=$(cbool "$TUN_CFG" obfs false)
   fec=$(cbool "$TUN_CFG" fec false)
   case $(cget "$TUN_CFG" tun-addr '') in *:*) v6=1 ;; esac
+  ctun=$(client_addr_of "$(cget "$TUN_CFG" tun-addr '10.9.0.1/24')")
+  [ -n "$ctun" ] || ctun="10.9.0.2/24"
   say ""
   say "${D}── yamabiko.toml 参考（手动配置 yamabiko 客户端时用）──${N}"
   printf 'password = "%s"\n' "$pw" | pipe_say
   printf 'exits = ["vps=%s:%s"]\n' "$host" "$portpart" | pipe_say
-  printf 'tun-addr = "10.9.0.2/24"\n' | pipe_say
+  printf 'tun-addr = "%s"\n' "$ctun" | pipe_say
   printf 'transport = "%s"\n' "$transport" | pipe_say
   printf 'paths = %s\n' "$paths" | pipe_say
   if [ -n "$look" ]; then
@@ -2417,7 +2459,7 @@ tun_show_yamabiko() { # host：输出 yamabiko.toml 参考配置
   fi
   [ "$fec" = 1 ] && printf '[fec]\nenabled = true\n' | pipe_say
   [ "$v6" = 1 ] && printf '[route]\nipv6 = "tunnel"\n' | pipe_say
-  say "${D}提示：tun-addr 按服务端网段改成自己的地址（如 10.9.0.2/24）${N}"
+  say "${D}提示：tun-addr 已按服务端网段推导为客户端地址（$ctun）${N}"
 }
 
 # ── 查看 / 编辑配置 ──
@@ -2450,8 +2492,18 @@ edit_role_cfg() { # role
   }
   oldmode=$(tun_mode)
   cp -p "$f" "$f.bak"
-  "$ed" "$f"
+  if ! "$ed" "$f"; then
+    warn "已取消编辑，未应用修改"
+    mv -f "$f.bak" "$f"
+    chmod 600 "$f"
+    return 1
+  fi
   chmod 600 "$f"
+  if cmp -s "$f" "$f.bak"; then
+    cfg_drop_bak "$f"
+    inf "未修改配置"
+    return 0
+  fi
   apply_cfg "$role" 0 "$oldmode"
 }
 
@@ -3071,7 +3123,7 @@ field_edit() { # role key label kind default
 }
 
 edit_cat_menu() { # role category
-  local role=$1 cat=$2 c line key label kind def val specs=() labels=()
+  local role=$1 cat=$2 c line key label kind def val cur mark specs=() labels=()
   while :; do
     screen "修改配置 · $(role_name "$role") · $cat"
     role_summary "$role"
@@ -3081,8 +3133,11 @@ edit_cat_menu() { # role category
       [ -n "$line" ] || continue
       IFS='|' read -r key label kind def <<<"$line"
       val=$(field_display "$role" "$key" "$kind" "$def")
-      labels+=("$label：$val")
+      cur=$(toml_get "$(role_cfg "$role")" "$key" 2>/dev/null || true)
+      if [ -n "$cur" ] && [ "$cur" != "$def" ]; then mark=' *'; else mark=''; fi
+      labels+=("$label：$val$mark")
     done
+    say "${D}* 表示已改为非默认值${N}"
     choose c "选择要修改的项目" "${labels[@]}" || return 0
     line=${specs[$((c - 1))]}
     IFS='|' read -r key label kind def <<<"$line"
@@ -3108,6 +3163,22 @@ edit_cfg_menu() { # role：逐项修改配置
 }
 
 # ── 角色菜单 ──
+online_users() { # 通过 -control 的 /v1/users 取在线客户端数（失败输出空）
+  local ctl out
+  ctl=$(cget "$TUN_CFG" control '')
+  [ -n "$ctl" ] || return 0
+  command -v curl >/dev/null 2>&1 || return 0
+  case $ctl in
+    unix:*) out=$(curl -s -m 2 --unix-socket "${ctl#unix:}" http://localhost/v1/users 2>/dev/null) ;;
+    *) out=$(curl -s -m 2 "http://$ctl/v1/users" 2>/dev/null) ;;
+  esac
+  [ -n "$out" ] || return 0
+  if command -v jq >/dev/null 2>&1; then
+    printf '%s' "$out" | jq -r 'if type=="array" then length else empty end' 2>/dev/null
+  else
+    printf '%s' "$out" | grep -o '"name"' | wc -l | tr -d ' '
+  fi
+}
 menu_online() { # tun-server：通过 -control 查看在线客户端
   local ctl out
   if [ ! -f "$TUN_CFG" ] || [ "$(tun_mode)" != server ]; then
@@ -3137,27 +3208,32 @@ menu_online() { # tun-server：通过 -control 查看在线客户端
   say "${D}接口 $ctl：GET /v1/users、/v1/flows；POST /v1/reload 让服务重新读取 peers${N}"
 }
 
-ipmode_apply() { # ipv4|dual：修改 tun-server 的 listen / tun-addr 并应用
-  local want=$1 l a portpart v4list v6list newl newa x
-  l=$(cget "$TUN_CFG" listen ':15300')
-  a=$(cget "$TUN_CFG" tun-addr '10.9.0.1/24')
-  portpart=${l##*:}
-  v4list=''
-  v6list=''
+ipmode_parse() { # 解析 tun-server 的 listen / tun-addr → IMP_LISTEN IMP_ADDR IMP_PORT IMP_V4 IMP_V6
+  local x
+  IMP_LISTEN=$(cget "$TUN_CFG" listen ':15300')
+  IMP_ADDR=$(cget "$TUN_CFG" tun-addr '10.9.0.1/24')
+  IMP_PORT=${IMP_LISTEN##*:}
+  IMP_V4=''
+  IMP_V6=''
   local IFS=,
-  for x in $a; do
-    case $x in *:*) v6list+="${v6list:+,}$x" ;; *) v4list+="${v4list:+,}$x" ;; esac
+  for x in $IMP_ADDR; do
+    case $x in *:*) IMP_V6+="${IMP_V6:+,}$x" ;; *) IMP_V4+="${IMP_V4:+,}$x" ;; esac
   done
   unset IFS
+}
+ipmode_apply() { # ipv4|dual：修改 tun-server 的 listen / tun-addr 并应用
+  local want=$1 l a newl newa
+  ipmode_parse
+  l=$IMP_LISTEN a=$IMP_ADDR
   case $want in
     ipv4)
-      newl="0.0.0.0:$portpart"
-      newa=${v4list:-10.9.0.1/24}
+      newl="0.0.0.0:$IMP_PORT"
+      newa=${IMP_V4:-10.9.0.1/24}
       ;;
     dual)
-      newl=":$portpart"
-      newa=${v4list:-10.9.0.1/24}
-      [ -n "$v6list" ] && newa="$newa,$v6list" || newa="$newa,fd09::1/64"
+      newl=":$IMP_PORT"
+      newa=${IMP_V4:-10.9.0.1/24}
+      [ -n "$IMP_V6" ] && newa="$newa,$IMP_V6" || newa="$newa,fd09::1/64"
       ;;
     *)
       err "未知模式：$want（可用 ipv4 | dual）"
@@ -3178,27 +3254,18 @@ ipmode_apply() { # ipv4|dual：修改 tun-server 的 listen / tun-addr 并应用
 }
 
 menu_ipmode() { # tun-server：切换 IPv4 / 双栈
-  local l a portpart v4list v6list x c
+  local c
   if [ ! -f "$TUN_CFG" ] || [ "$(tun_mode)" != server ]; then
     err "请先配置出口服务端"
     return 1
   fi
-  l=$(cget "$TUN_CFG" listen ':15300')
-  a=$(cget "$TUN_CFG" tun-addr '10.9.0.1/24')
-  portpart=${l##*:}
-  v4list=''
-  v6list=''
-  local IFS=,
-  for x in $a; do
-    case $x in *:*) v6list+="${v6list:+,}$x" ;; *) v4list+="${v4list:+,}$x" ;; esac
-  done
-  unset IFS
+  ipmode_parse
   screen "IP 协议模式"
-  kv "当前监听" "$l"
-  kv "当前网段" "$a"
+  kv "当前监听" "$IMP_LISTEN"
+  kv "当前网段" "$IMP_ADDR"
   kv "当前模式" "$(ip_mode_text)"
-  item 1 "仅 IPv4（监听 0.0.0.0:${portpart}，网段 ${v4list:-10.9.0.1/24}）"
-  item 2 "双栈 IPv4 + IPv6（监听 :${portpart}，网段 ${v4list:-10.9.0.1/24}${v6list:+,$v6list}）"
+  item 1 "仅 IPv4（监听 0.0.0.0:${IMP_PORT}，网段 ${IMP_V4:-10.9.0.1/24}）"
+  item 2 "双栈 IPv4 + IPv6（监听 :${IMP_PORT}，网段 ${IMP_V4:-10.9.0.1/24}${IMP_V6:+,$IMP_V6}）"
   sel c
   case $c in
     1) ipmode_apply ipv4 ;;
@@ -3639,9 +3706,18 @@ tune_nic() { # 网卡加速：fq 队列 + offload
     inf "未安装 tc（iproute2），跳过 fq 队列"
   fi
   if command -v ethtool >/dev/null 2>&1; then
-    ethtool -K "$iface" tx-udp-segmentation on rx-udp-gro-forwarding on tso on gso on gro on tx-checksumming on >/dev/null 2>&1 || true
-    ethtool -G "$iface" rx 4096 tx 4096 >/dev/null 2>&1 || true
-    ok "已开启 $iface 的 GSO/GRO/UDP GSO/GRO 与较大环形缓冲"
+    local eo=0 eb=0
+    ethtool -K "$iface" tx-udp-segmentation on rx-udp-gro-forwarding on tso on gso on gro on tx-checksumming on >/dev/null 2>&1 && eo=1
+    ethtool -G "$iface" rx 4096 tx 4096 >/dev/null 2>&1 && eb=1
+    if [ "$eo" = 1 ] && [ "$eb" = 1 ]; then
+      ok "已开启 $iface 的 GSO/GRO/UDP GSO/GRO 与较大环形缓冲"
+    elif [ "$eo" = 1 ]; then
+      ok "已开启 $iface 的 GSO/GRO/UDP GSO/GRO offload（环形缓冲调整失败，已忽略）"
+    elif [ "$eb" = 1 ]; then
+      warn "网卡 offload 未生效（驱动可能不支持），仅调整了环形缓冲"
+    else
+      warn "网卡 offload 与环形缓冲均未生效（驱动可能不支持）"
+    fi
   else
     inf "未安装 ethtool，跳过网卡 offload（可安装 ethtool 后重试）"
   fi
@@ -3687,6 +3763,13 @@ tune_overrides() {
   return 0
 }
 
+tune_restore_defaults() { # 重新载入 /etc/sysctl.conf，尽量立即恢复默认
+  if [ -f /etc/sysctl.conf ] && command -v sysctl >/dev/null 2>&1 && sysctl -p /etc/sysctl.conf >/dev/null 2>&1; then
+    inf "已重新载入 /etc/sysctl.conf（未写入其中的项将在重启后恢复默认）"
+  else
+    inf "重启后恢复系统默认（也可手动执行 sysctl --system 或 sysctl -p /etc/sysctl.conf）"
+  fi
+}
 menu_tune() {
   local c mb
   while :; do
@@ -3730,7 +3813,8 @@ menu_tune() {
       5)
         if [ -f "$TUNE_CONF" ]; then
           rm -f "$TUNE_CONF"
-          ok "已删除 $TUNE_CONF（重启后恢复系统默认；如需立即恢复可执行 sysctl --system）"
+          ok "已删除 $TUNE_CONF"
+          tune_restore_defaults
         else
           inf "未找到 $TUNE_CONF"
         fi
@@ -3801,6 +3885,14 @@ uninstall_all() { # 完全卸载（服务 + 内核 + 配置 + 调优 + 日志）
   remove_bins
   rm -rf "$DIR"
   rm -f /etc/sysctl.d/99-tsubasa.conf /var/log/tsubasa-*.log /run/tsubasa-*.pid /run/tsubasa-control.sock 2>/dev/null || true
+  rm -f /usr/local/bin/tsubasa.sh 2>/dev/null || true
+  if [ -f /etc/sysctl.conf ] && command -v sysctl >/dev/null 2>&1; then
+    sysctl -p /etc/sysctl.conf >/dev/null 2>&1 || true
+  fi
+  if [ "$INIT" = openrc ] && id tsubasa >/dev/null 2>&1; then
+    deluser tsubasa >/dev/null 2>&1 || true
+    delgroup tsubasa >/dev/null 2>&1 || true
+  fi
 }
 
 # ── 主菜单 ──
@@ -3881,7 +3973,12 @@ menu_status() {
     if role_configured "$role"; then
       if is_up "$svc"; then st="${G}运行中${N}"; else st="${Y}已停止${N}"; fi
       case $role in
-        tun-server) line="$(cget "$TUN_CFG" listen '') · $(cget "$TUN_CFG" transport udp)" ;;
+        tun-server)
+          line="$(cget "$TUN_CFG" listen '') · $(cget "$TUN_CFG" transport udp)"
+          if [ -n "$(cget "$TUN_CFG" control '')" ] && is_up tsubasa-tun; then
+            line="$line · 在线 $(online_users | sed 's/^$/—/')"
+          fi
+          ;;
         tun-client) line="$(cget "$TUN_CFG" server '')$(cget "$TUN_CFG" via '')" ;;
         server) line="$(cget "$SRV_CFG" listen '') → $(cget "$SRV_CFG" upstream '')" ;;
         client) line="$(cget "$CLI_CFG" listen '') → $(cget "$CLI_CFG" server '')" ;;
