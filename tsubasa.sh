@@ -1515,6 +1515,59 @@ fw_allow_role() { # ufw / firewalld 自动放行监听端口，幂等（参数�
   return 0
 }
 
+fw_remove_role() { # 撤销 fw_allow_role 添加的放行规则（参数：角色）
+  local role=$1 cfg listen portpart protos p spec msg='' fw_reload=0
+  case $role in
+    tun-server) cfg=$TUN_CFG ;;
+    server) cfg=$SRV_CFG ;;
+    middle) cfg=$MID_CFG ;;
+    *) return 0 ;;
+  esac
+  [ -f "$cfg" ] || return 0
+  listen=$(cget "$cfg" listen '')
+  [ -n "$listen" ] || return 0
+  portpart=${listen##*:}
+  case $portpart in
+    *-*) ;;
+    *) [[ $portpart =~ ^[0-9]+$ ]] || return 0 ;;
+  esac
+  protos=udp
+  case $(cget "$cfg" transport udp) in
+    auto | faketcp) protos="udp tcp" ;;
+  esac
+  if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q '^Status: active'; then
+    for p in $protos; do
+      spec=$portpart
+      case $portpart in *-*) spec=${portpart/-/:} ;; esac
+      ufw status 2>/dev/null | grep -qF "$spec/$p" || continue
+      ufw --force delete allow "$spec/$p" >/dev/null 2>&1 && msg+="ufw $spec/$p；"
+    done
+  elif command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
+    for p in $protos; do
+      if firewall-cmd --quiet --permanent --query-port="$portpart/$p" >/dev/null 2>&1; then
+        firewall-cmd --quiet --permanent --remove-port="$portpart/$p" >/dev/null 2>&1 && fw_reload=1
+        msg+="firewalld $portpart/$p；"
+      fi
+    done
+    if [ $fw_reload = 1 ]; then firewall-cmd --quiet --reload >/dev/null 2>&1 || true; fi
+  fi
+  if [ -n "$msg" ]; then ok "已移除防火墙放行：$msg"; fi
+  return 0
+}
+
+nft_cleanup_tsubasa() { # 清理 tsubasa 残留的 nft 表（异常退出后可能残留）
+  command -v nft >/dev/null 2>&1 || return 0
+  local fam name n=0
+  while read -r fam name; do
+    [ -n "$name" ] || continue
+    nft delete table "$fam" "$name" >/dev/null 2>&1 && n=$((n + 1))
+  done <<EOF
+$(nft list tables 2>/dev/null | awk '$1 == "table" {print $2, $3}' | grep -E '^[a-z0-9]+ tsubasa_' || true)
+EOF
+  [ "$n" -gt 0 ] && ok "已清理 $n 张残留 nft 表"
+  return 0
+}
+
 apply_invalid() { # 校验失败：打印校验输出并恢复旧配置（参数：角色 配置 输出）
   local role=$1 cfg=$2 out=$3
   err "配置校验失败，已回滚"
@@ -3883,12 +3936,17 @@ menu_update() { # 更新 / 回滚内核菜单
 }
 
 # ── 卸载 ──────────────────────────────────────────────────────────────────
-remove_units() { # 删除全部服务单元
+remove_units() { # 删除全部服务单元（停止 + 取消自启 + 删除 unit/init 脚本）
   local svc
   for svc in "${BINS[@]}"; do
     init_do stop "$svc" 2>/dev/null
     init_do disable "$svc" 2>/dev/null
     rm -f "$(unit_file "$svc")"
+    if [ "$INIT" = systemd ]; then
+      systemctl reset-failed "$svc" >/dev/null 2>&1 || true
+    else
+      rm -f "/run/openrc/started/$svc" "/run/openrc/stopping/$svc" 2>/dev/null || true
+    fi
   done
   if [ "$INIT" = systemd ]; then systemctl daemon-reload >/dev/null 2>&1; fi
   return 0
@@ -3902,12 +3960,18 @@ remove_bins() { # 删除内核二进制
 }
 
 menu_uninstall() { # 卸载菜单
-  local c
+  local c ver nrun
   while :; do
     screen "卸载"
-    item 1 "移除服务（停止并删除 unit）"
-    item 2 "仅移除内核（保留配置）"
-    item 3 "完全卸载（全部删除）" "$R"
+    ver=$(core_version)
+    nrun=0
+    for svc in "${BINS[@]}"; do is_up "$svc" && nrun=$((nrun + 1)); done
+    kv "内核" "${ver:-未安装}"
+    kv "服务" "运行中 $nrun 个 · 已配置 $([ -d "$DIR" ] && echo 是 || echo 否)"
+    kv "系统优化" "$([ -f "$TUNE_CONF" ] && echo "已写入 $TUNE_CONF" || echo 未写入) · swap $(awk 'NR>1{n++} END{if(n) print "已启用"; else print "无"}' /proc/swaps 2>/dev/null)"
+    item 1 "移除服务（停止并删除服务单元，保留内核与配置）"
+    item 2 "移除内核（保留配置与调优）"
+    item 3 "完全卸载（删除服务、内核、配置、调优、swap、防火墙放行）" "$R"
     sel c
     case $c in
       1)
@@ -3924,7 +3988,7 @@ menu_uninstall() { # 卸载菜单
         pause
         ;;
       3)
-        yn "确定完全卸载？配置与密码将被删除" n || continue
+        yn "确定完全卸载？配置、密码、调优与 swap 将被删除" n || continue
         uninstall_all
         ok "已完全卸载"
         pause
@@ -4047,11 +4111,22 @@ tune_write() { # 生成 sysctl 配置（参数：缓冲 MB）
 }
 
 tune_apply() { # 应用调优（参数：缓冲 MB）
-  local out
+  local out line k p
   tune_write "$1" || {
     err "写入 $TUNE_CONF 失败"
     return 1
   }
+  # 首次调优前记录原值，移除调优 / 卸载时原样恢复
+  if [ -d "$DIR" ] && [ ! -f "$DIR/tune.base" ]; then
+    : >"$DIR/tune.base"
+    chmod 600 "$DIR/tune.base"
+    while IFS= read -r line; do
+      case $line in '#'* | '') continue ;; esac
+      k=${line%% = *}
+      p=/proc/sys/${k//.//}
+      [ -r "$p" ] && printf '%s=%s\n' "$k" "$(tr -s '[:space:]' ' ' <"$p")" >>"$DIR/tune.base"
+    done <"$TUNE_CONF"
+  fi
   if command -v sysctl >/dev/null 2>&1; then
     out=$(sysctl -p "$TUNE_CONF" 2>&1)
     if printf '%s' "$out" | grep -qiE 'cannot stat|invalid|error|permitted'; then
@@ -4163,18 +4238,23 @@ tune_overrides() { # 检查加载顺序晚于本配置的 sysctl 文件（可能
   return 0
 }
 
-tune_restore_defaults() { # 重新载入系统 sysctl，尽量立即恢复默认
+tune_restore_defaults() { # 重新载入系统 sysctl，并按调优前记录恢复运行时取值
+  local line n=0
   if command -v sysctl >/dev/null 2>&1; then
-    if sysctl --system >/dev/null 2>&1; then
-      inf "已重新载入系统 sysctl 配置（部分动态项需重启后完全还原）"
-      return 0
-    fi
-    if [ -f /etc/sysctl.conf ] && sysctl -p /etc/sysctl.conf >/dev/null 2>&1; then
-      inf "已重新载入 /etc/sysctl.conf（部分动态项需重启后完全还原）"
+    sysctl --system >/dev/null 2>&1 || true
+  fi
+  if [ -f "$DIR/tune.base" ]; then
+    while IFS= read -r line; do
+      [ -n "$line" ] || continue
+      sysctl -q -w "$line" >/dev/null 2>&1 && n=$((n + 1))
+    done <"$DIR/tune.base"
+    rm -f "$DIR/tune.base"
+    if [ "$n" -gt 0 ]; then
+      ok "已恢复调优前的系统参数（$n 项）"
       return 0
     fi
   fi
-  inf "重启后恢复默认（或手动执行 sysctl --system）"
+  inf "已重新载入系统 sysctl（若仍有动态项未还原，重启后生效）"
 }
 menu_swap() { # 低内存优化：创建/移除 /swapfile（参考 yamabiko-slugger）
   local mem swap_mb avail_mb
@@ -4190,6 +4270,7 @@ menu_swap() { # 低内存优化：创建/移除 /swapfile（参考 yamabiko-slug
       swapoff /swapfile 2>/dev/null || true
       rm -f /swapfile /etc/sysctl.d/99-tsubasa-swap.conf
       sed -i '\|^/swapfile .*# tsubasa|d' /etc/fstab
+      sysctl -q -w vm.swappiness=60 vm.page-cluster=3 >/dev/null 2>&1 || true
       ok "已移除 /swapfile"
     fi
     return 0
@@ -4331,23 +4412,27 @@ verify_listen() { # 启动后确认监听端口已在监听，仅提示（参数
   return 0
 }
 
-uninstall_all() { # 完全卸载（服务 + 内核 + 配置 + 调优 + 日志）
+uninstall_all() { # 完全卸载（服务 + 内核 + 配置 + 调优 + swap + 防火墙规则 + 日志）
+  local role
+  for role in tun-server server middle; do fw_remove_role "$role"; done
   remove_units
   remove_bins
+  rm -f "$TUNE_CONF"
+  tune_restore_defaults
   rm -rf "$DIR"
-  rm -f "$TUNE_CONF" /var/log/tsubasa-*.log /run/tsubasa-*.pid /run/tsubasa-control.sock 2>/dev/null || true
+  rm -f /etc/sysctl.d/99-tsubasa-swap.conf /var/log/tsubasa-*.log /run/tsubasa-*.pid /run/tsubasa-control.sock 2>/dev/null || true
   rm -f /usr/local/bin/tsubasa.sh 2>/dev/null || true
-  if [ -f /etc/sysctl.conf ] && command -v sysctl >/dev/null 2>&1; then
-    sysctl -p /etc/sysctl.conf >/dev/null 2>&1 || true
-  fi
+  nft_cleanup_tsubasa
   if [ "$INIT" = openrc ] && id tsubasa >/dev/null 2>&1; then
     deluser tsubasa >/dev/null 2>&1 || true
     delgroup tsubasa >/dev/null 2>&1 || true
   fi
   if grep -q '^/swapfile .*# tsubasa' /etc/fstab 2>/dev/null; then
     swapoff /swapfile 2>/dev/null || true
-    rm -f /swapfile /etc/sysctl.d/99-tsubasa-swap.conf
+    rm -f /swapfile
     sed -i '\|^/swapfile .*# tsubasa|d' /etc/fstab
+    sysctl -q -w vm.swappiness=60 vm.page-cluster=3 >/dev/null 2>&1 || true
+    ok "已移除 /swapfile（swap）"
   fi
 }
 
