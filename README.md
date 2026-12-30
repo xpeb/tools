@@ -14,6 +14,9 @@ bash <(curl -fsSL https://raw.githubusercontent.com/xpeb/tools/main/sing-box.sh)
 bash <(curl -fsSL https://raw.githubusercontent.com/xpeb/tools/main/xray-core.sh)   # Xray-core
 bash <(curl -fsSL https://raw.githubusercontent.com/xpeb/tools/main/mihomo.sh)      # mihomo
 
+# 隧道
+bash <(curl -fsSL https://raw.githubusercontent.com/xpeb/tools/main/tsubasa.sh)      # tsubasa
+
 # 运维工具
 bash <(curl -fsSL https://raw.githubusercontent.com/xpeb/tools/main/cliproxyapi.sh) # CLIProxyAPI
 bash <(curl -fsSL https://raw.githubusercontent.com/xpeb/tools/main/vps.sh)         # VPS 综合管理
@@ -28,6 +31,14 @@ bash <(curl -fsSL https://raw.githubusercontent.com/xpeb/tools/main/vps.sh)     
 | **mihomo.sh** | Shadowsocks · VMess（TCP / WS / gRPC，TLS / REALITY / 无加密）· VLESS（TCP / WS / gRPC / XHTTP，REALITY / TLS / Encryption）· Trojan（TCP / WS / gRPC，TLS / REALITY）· AnyTLS · Snell（v6）· Mieru · Sudoku · TrustTunnel · TUIC v5 · Hysteria2 |
 
 **通用功能**：入站管理 · 监听模式 · 出口优先 · 证书（自签 / 导入 / acme.sh）· 服务管理 · 送中检测 · 禁止大陆直连 / BT · 端口跳跃（Hysteria2）· nftables 转发 · 内核更新与回滚 · 卸载内核
+
+## 隧道
+
+| 脚本 | 功能 |
+| :--- | :--- |
+| **tsubasa.sh** | tsubasa 抗丢包 UDP 隧道：出口服务端（yamabiko / VPN 服务端，`-streams`）· VPN 客户端（`tsubasa-tun`）· 单应用 UDP 转发（`tsubasa-server` / `tsubasa-client`）· 中继节点（`tsubasa-middle`）· yamabiko 链接与客户端名单（peers.toml）· 内核更新与回滚 |
+
+> `tsubasa-server` / `tsubasa-client` 只用于单个应用的 UDP（如 WireGuard、游戏），不做 TCP 加速；需要 TCP 走流模式时用 `tsubasa-tun`（服务端 `-streams`）+ yamabiko 客户端。
 
 ## 运维工具
 
