@@ -39,6 +39,8 @@ bash <(curl -fsSL https://raw.githubusercontent.com/xpeb/tools/main/vps.sh)     
 | **tsubasa.sh** | tsubasa 抗丢包 UDP 隧道：出口服务端（yamabiko / VPN 服务端，`-streams`）· VPN 客户端（`tsubasa-tun`）· 单应用 UDP 转发（`tsubasa-server` / `tsubasa-client`）· 中继节点（`tsubasa-middle`）· 配置向导与逐项修改（全部参数）· yamabiko 链接与客户端名单（peers.toml，可逐项编辑）· 内核更新与回滚 |
 
 > `tsubasa-server` / `tsubasa-client` 只用于单个应用的 UDP（如 WireGuard、游戏），不做 TCP 加速；需要 TCP 走流模式时用 `tsubasa-tun`（服务端 `-streams`）+ yamabiko 客户端。
+>
+> `tsubasa-tun` 需要 `/dev/net/tun`；`-gateway` / `-firewall` 依赖 `nftables`（或 `iptables`），脚本会自动安装依赖并校验配置，热重载失败时自动回滚。
 
 ## 运维工具
 

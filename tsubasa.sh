@@ -100,7 +100,10 @@ pipe_say() {
   while IFS= read -r l; do say "$l"; done
 }
 
+cleanup_tmp() { rm -f "$TUN_CFG.new" 2>/dev/null || true; }
+
 on_int() {
+  cleanup_tmp
   printf '\n%s已取消%s\n' "$D" "$N"
   exit 130
 }
@@ -133,6 +136,7 @@ item() {
 ask() {
   local _d=${3:-} _r
   read -r -p "${C}›${N} $2${_d:+ ${D}[$_d]${N}}: " _r || {
+    cleanup_tmp
     printf '\n%s已退出%s\n' "$D" "$N"
     exit 130
   }
@@ -267,14 +271,18 @@ pkg() {
 }
 
 deps() {
-  local c need=0 pk=(curl tar ca-certificates iproute2)
-  for c in curl tar ip sha256sum; do command -v "$c" >/dev/null 2>&1 || need=1; done
+  local c need=0 pk=(curl tar ca-certificates iproute2 nftables)
+  for c in curl tar ip sha256sum nft sysctl; do command -v "$c" >/dev/null 2>&1 || need=1; done
   [ $need = 0 ] && return 0
+  if ! command -v sysctl >/dev/null 2>&1 && [ "$PM" = apt ]; then pk+=(procps); fi
   dim "安装依赖…"
-  pkg "${pk[@]}" || {
-    err "依赖安装失败：${pk[*]}"
-    exit 1
-  }
+  if ! pkg "${pk[@]}"; then
+    pkg curl tar ca-certificates iproute2 || {
+      err "依赖安装失败"
+      exit 1
+    }
+    warn "nftables / procps 安装失败：-firewall / -gateway 可能不可用"
+  fi
 }
 
 has_v6_global() {
@@ -312,7 +320,48 @@ get_ip() {
   return 0
 }
 
-valid_ipv6() { [[ $1 == *:* ]] && [[ $1 =~ ^[0-9A-Fa-f:.]+$ ]]; }
+valid_ipv4() {
+  local ip=$1 x o
+  [[ $ip =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
+  IFS=. read -ra o <<<"$ip"
+  for x in "${o[@]}"; do
+    [ "$((10#$x))" -le 255 ] || return 1
+  done
+  return 0
+}
+
+valid_ipv6() {
+  local ip=$1 head tail g n=0
+  local -a lg=() rg=()
+  [[ $ip == *:* ]] || return 1
+  if [[ $ip == *.* ]]; then
+    [[ $ip =~ ^(.*:)([0-9.]+)$ ]] || return 1
+    head=${BASH_REMATCH[1]}
+    tail=${BASH_REMATCH[2]}
+    valid_ipv4 "$tail" || return 1
+    ip="${head}0:0"
+  fi
+  [[ $ip =~ ^[0-9A-Fa-f:]+$ ]] || return 1
+  [[ $ip == *::*::* ]] && return 1
+  if [[ $ip == *::* ]]; then
+    head=${ip%%::*}
+    tail=${ip#*::}
+    [ -n "$head" ] && IFS=: read -ra lg <<<"$head"
+    [ -n "$tail" ] && IFS=: read -ra rg <<<"$tail"
+    n=$((${#lg[@]} + ${#rg[@]}))
+    [ "$n" -le 7 ] || return 1
+    for g in "${lg[@]}" "${rg[@]}"; do
+      [[ $g =~ ^[0-9A-Fa-f]{1,4}$ ]] || return 1
+    done
+  else
+    IFS=: read -ra lg <<<"$ip"
+    [ "${#lg[@]}" -eq 8 ] || return 1
+    for g in "${lg[@]}"; do
+      [[ $g =~ ^[0-9A-Fa-f]{1,4}$ ]] || return 1
+    done
+  fi
+  return 0
+}
 
 fetch_file() {
   local f=$1 t=$1.tmp u
@@ -345,24 +394,41 @@ gen_secret() {
 
 # ── TOML 简单读写（本脚本写出的均为 key = value 扁平格式）──
 toml_unquote() {
-  local v=$1
+  local v=$1 out='' c
   case $v in
     \"*)
-      v=${v#\"}
-      v=${v%\"}
-      v=${v//\\\"/\"}
-      v=${v//\\\\/\\}
+      v=${v:1}
+      while [ -n "$v" ]; do
+        c=${v:0:1}
+        if [ "$c" = "\\" ]; then
+          v=${v:1}
+          c=${v:0:1}
+          v=${v:1}
+          case $c in
+            n) out+=$'\n' ;;
+            t) out+=$'\t' ;;
+            r) out+=$'\r' ;;
+            *) out+=$c ;;
+          esac
+        elif [ "$c" = '"' ]; then
+          break
+        else
+          out+=$c
+          v=${v:1}
+        fi
+      done
+      printf '%s' "$out"
       ;;
     \[*)
       v=${v%%]*}
-      v="${v}]"
+      printf '%s]' "$v"
       ;;
     *)
       v=${v%%#*}
       v=${v%"${v##*[![:space:]]}"}
+      printf '%s' "$v"
       ;;
   esac
-  printf '%s' "$v"
 }
 
 toml_raw() { # 取原始值（未去引号）
@@ -445,9 +511,19 @@ set_num() { # file key value：非空写入数字，空则删除
 
 # ── 输入校验 ──
 valid_listen() { # :15300 | HOST:15300 | :15300-15307
-  local s=$1 port a b
+  local s=$1 host port a b
   [[ $s == *:* ]] || return 1
+  host=${s%:*}
   port=${s##*:}
+  if [ -n "$host" ]; then
+    if [[ $host == \[*\] ]]; then
+      host=${host#\[}
+      host=${host%\]}
+      valid_ipv6 "$host" || return 1
+    else
+      valid_host "$host" || return 1
+    fi
+  fi
   if [[ $port =~ ^[0-9]{1,5}$ ]]; then
     [ "$((10#$port))" -ge 1 ] && [ "$((10#$port))" -le 65535 ]
     return
@@ -465,12 +541,15 @@ valid_hostport_one() {
   local s=$1 host port
   [[ $s == *:* ]] || return 1
   if [[ $s == \[* ]]; then
-    [[ $s =~ ^\[[0-9A-Fa-f:]+\]:([0-9]{1,5})$ ]] || return 1
-    port=${BASH_REMATCH[1]}
+    [[ $s =~ ^\[([0-9A-Fa-f:.]+)\]:([0-9]{1,5})$ ]] || return 1
+    host=${BASH_REMATCH[1]}
+    port=${BASH_REMATCH[2]}
+    valid_ipv6 "$host" || return 1
   else
     host=${s%:*}
     port=${s##*:}
-    [[ -n $host && $host != *:* && $host != *[[:space:]]* ]] || return 1
+    [[ $host != *:* ]] || return 1
+    valid_host "$host" || return 1
     [[ $port =~ ^[0-9]{1,5}$ ]] || return 1
   fi
   [ "$((10#$port))" -ge 1 ] && [ "$((10#$port))" -le 65535 ]
@@ -483,9 +562,41 @@ valid_hostport_list() {
   for x in "${parts[@]}"; do valid_hostport_one "$x" || return 1; done
 }
 
-valid_cidr_any() { [[ $1 =~ ^[0-9A-Fa-f:.]+/[0-9]{1,3}$ ]]; }
+valid_cidr_any() {
+  local cidr=$1 ip p
+  [[ $cidr == */* ]] || return 1
+  ip=${cidr%/*}
+  p=${cidr#*/}
+  [[ $p =~ ^[0-9]{1,3}$ ]] || return 1
+  if [[ $ip == *:* ]]; then
+    [ "$((10#$p))" -le 128 ] || return 1
+    valid_ipv6 "$ip"
+  else
+    [ "$((10#$p))" -le 32 ] || return 1
+    valid_ipv4 "$ip"
+  fi
+}
 
-valid_ipv4_cidr() { [[ $1 =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}/[0-9]{1,2}$ ]]; }
+valid_ipv4_cidr() {
+  local p
+  [[ $1 == */* ]] || return 1
+  p=${1#*/}
+  [[ $p =~ ^[0-9]{1,2}$ ]] || return 1
+  [ "$((10#$p))" -le 32 ] || return 1
+  valid_ipv4 "${1%/*}"
+}
+
+valid_duration() { [[ $1 =~ ^(0|[0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))$ ]]; }
+
+valid_host() {
+  local h=$1
+  [ -n "$h" ] || return 1
+  if [[ $h == *:* ]]; then
+    valid_ipv6 "$h"
+    return
+  fi
+  [[ $h =~ ^[A-Za-z0-9._-]+$ ]]
+}
 
 valid_tun_addr() { # IPv4/xx[,IPv6/xx]
   local x p
@@ -531,7 +642,7 @@ role_configured() {
     tun-server) [ -f "$TUN_CFG" ] && [ "$(tun_mode)" = server ] ;;
     tun-client) [ -f "$TUN_CFG" ] && [ "$(tun_mode)" = client ] ;;
     server) [ -f "$SRV_CFG" ] ;;
-    client) [ -f "$CLI_CFG" ] && [ -f "$CLI_ENV" ] ;;
+    client) [ -f "$CLI_CFG" ] ;;
     middle) [ -f "$MID_CFG" ] ;;
     *) return 1 ;;
   esac
@@ -541,7 +652,7 @@ svc_configured() {
   case $1 in
     tsubasa-tun) [ -f "$TUN_CFG" ] ;;
     tsubasa-server) [ -f "$SRV_CFG" ] ;;
-    tsubasa-client) [ -f "$CLI_CFG" ] && [ -f "$CLI_ENV" ] ;;
+    tsubasa-client) [ -f "$CLI_CFG" ] ;;
     tsubasa-middle) [ -f "$MID_CFG" ] ;;
     *) return 1 ;;
   esac
@@ -627,6 +738,34 @@ unit_file() {
   if [ "$INIT" = systemd ]; then echo "/etc/systemd/system/$1.service"; else echo "/etc/init.d/$1"; fi
 }
 
+svc_log_cursor() { # 日志游标：systemd 用 journal cursor，OpenRC 用行数
+  case $INIT in
+    systemd) journalctl -u "$1" -n 1 --show-cursor -o cat 2>/dev/null | sed -n 's/^-- cursor: //p' ;;
+    openrc) [ -f "/var/log/$1.log" ] && wc -l <"/var/log/$1.log" | tr -d ' ' ;;
+  esac
+}
+
+svc_log_since() { # svc cursor → 游标之后的新日志
+  local u=$1 cur=${2:-}
+  case $INIT in
+    systemd) [ -n "$cur" ] && journalctl -u "$u" --after-cursor "$cur" -o cat --no-pager 2>/dev/null ;;
+    openrc) [ -f "/var/log/$u.log" ] && tail -n "+$((${cur:-0} + 1))" "/var/log/$u.log" 2>/dev/null ;;
+  esac
+}
+
+tun_reload() { # SIGHUP 热重载：0=新配置已生效 1=新配置未启动（旧配置仍在跑） 2=进程退出
+  local cur out
+  cur=$(svc_log_cursor tsubasa-tun)
+  init_do reload tsubasa-tun
+  sleep 0.8
+  is_up tsubasa-tun || return 2
+  if [ -n "$cur" ]; then
+    out=$(svc_log_since tsubasa-tun "$cur")
+    if printf '%s' "$out" | grep -qE 'would not start|was not taken'; then return 1; fi
+  fi
+  return 0
+}
+
 svc_exec() { # 服务名 → ExecStart
   case $1 in
     tsubasa-tun) echo "$BIN_DIR/tsubasa-tun -config $TUN_CFG" ;;
@@ -673,7 +812,7 @@ write_units() {
       } >"$u"
       chmod 644 "$u"
     done
-    systemctl daemon-reload >/dev/null 2>&1
+    systemctl daemon-reload >/dev/null 2>&1 || true
   else
     for svc in tsubasa-tun tsubasa-server tsubasa-client tsubasa-middle; do
       exec=$(svc_exec "$svc")
@@ -750,9 +889,16 @@ core_install() {
     return 1
   fi
   d=$tmp/tsubasa-$ver-linux-$ARCH
+  local bv
   for b in "${BINS[@]}"; do
     if [ ! -x "$d/$b" ] || ! "$d/$b" -version >/dev/null 2>&1; then
       err "安装包异常：$b 缺失或无法运行"
+      rm -rf "$tmp"
+      return 1
+    fi
+    bv=$("$d/$b" -version 2>/dev/null | awk '{print $2}')
+    if [ "$bv" != "$ver" ]; then
+      err "安装包版本不符：$b 为 ${bv:-未知}，期望 $ver"
       rm -rf "$tmp"
       return 1
     fi
@@ -788,11 +934,21 @@ core_install() {
   ok "已安装 tsubasa v$XVER"
 }
 
+prev_ready() {
+  local b
+  for b in "${BINS[@]}"; do
+    [ -x "$PREV_DIR/$b" ] || return 1
+  done
+  return 0
+}
+
 restore_prev() {
   local b
-  [ -x "$PREV_DIR/tsubasa-tun" ] || return 1
+  if ! prev_ready; then
+    err "上一版本不完整（四个二进制需齐全）"
+    return 1
+  fi
   for b in "${BINS[@]}"; do
-    [ -f "$PREV_DIR/$b" ] || continue
     install -m 755 "$PREV_DIR/$b" "$BIN_DIR/$b.new" && mv -f "$BIN_DIR/$b.new" "$BIN_DIR/$b" || return 1
   done
   refresh_ver
@@ -800,19 +956,28 @@ restore_prev() {
 }
 
 apply_after_update() {
-  local svc
+  local svc rc
   for svc in tsubasa-tun tsubasa-server tsubasa-client tsubasa-middle; do
     is_up "$svc" || continue
     if [ "$svc" = tsubasa-tun ] && [ "$(tun_mode)" = server ]; then
-      init_do reload "$svc"
-      sleep 0.8
-      if ! is_up "$svc"; then
-        init_do restart "$svc"
+      tun_reload
+      rc=$?
+      if [ $rc = 0 ]; then
+        ok "$svc 已运行新版本（热重载）"
+        continue
       fi
+      if [ $rc = 1 ]; then
+        warn "$svc 新版本未能通过热重载接管，改为重启"
+      fi
+      init_do restart "$svc"
     else
       init_do restart "$svc"
     fi
-    if wait_up "$svc"; then ok "$svc 已运行新版本"; else warn "$svc 重启失败"; fi
+    if wait_up "$svc"; then
+      ok "$svc 已运行新版本"
+    else
+      warn "$svc 重启失败，可在「更新内核 / 版本」中回滚"
+    fi
   done
 }
 
@@ -990,226 +1155,253 @@ ask_look() { # var prompt current
   fi
 }
 
-apply_tun() {
-  local was=0
-  chmod 600 "$TUN_CFG"
-  write_units
-  is_up tsubasa-tun && was=1
-  if [ $was = 1 ]; then
-    if [ "$(tun_mode)" = server ]; then
-      init_do reload tsubasa-tun
-      sleep 0.8
-      if ! is_up tsubasa-tun; then
-        warn "热重载失败，改为重启"
-        init_do restart tsubasa-tun
-      fi
-    else
-      init_do restart tsubasa-tun
-    fi
-    if wait_up tsubasa-tun; then
-      ok "配置已应用（服务运行中）"
-    else
-      err "服务启动失败"
-      svc_log_tail tsubasa-tun | pipe_say
-      return 1
-    fi
-  else
-    ok "配置已保存"
-    if yn "立即启动服务？" y; then
-      svc_enable tsubasa-tun
-      init_do start tsubasa-tun
-      if wait_up tsubasa-tun; then
-        ok "服务已启动"
-      else
-        err "启动失败"
-        svc_log_tail tsubasa-tun | pipe_say
-        return 1
-      fi
-    fi
-  fi
-}
-
-apply_role() { # role：server / client / middle
-  local role=$1 svc cfg out was=0
+apply_cfg() { # role [prompt_start=0] [old_tun_mode]：校验 → 应用（失败回滚 .bak）
+  local role=$1 prompt=${2:-0} oldmode=${3:-} svc cfg out was=0
   svc=$(role_svc "$role")
   cfg=$(role_cfg "$role")
-  chmod 600 "$cfg"
+  if [ "$role" = client ]; then gen_client_env; fi
+  case $role in
+    tun-server | tun-client)
+      if ! out=$(tun_check "$cfg"); then
+        if [ "$role" = tun-client ] && printf '%s' "$out" | grep -qE 'resolve |no such host'; then
+          warn "服务端/中继地址暂时无法解析（DNS）"
+          if ! yn "跳过校验，仍保存此配置？" y; then
+            cfg_restore "$cfg"
+            return 1
+          fi
+        else
+          err "配置校验失败，已回滚"
+          printf '%s\n' "$out" | pipe_say
+          cfg_restore "$cfg"
+          return 1
+        fi
+      fi
+      is_up tsubasa-tun && was=1
+      ;;
+    *)
+      is_up "$svc" && was=1
+      if [ $was = 0 ]; then
+        if ! out=$(smoke_check "$role"); then
+          err "配置校验失败，已回滚"
+          printf '%s\n' "$out" | pipe_say
+          cfg_restore "$cfg"
+          if [ "$role" = client ]; then gen_client_env; fi
+          return 1
+        fi
+      fi
+      ;;
+  esac
   write_units
-  is_up "$svc" && was=1
-  if [ $was = 0 ]; then
-    if ! out=$(smoke_check "$role"); then
-      err "配置校验失败"
-      printf '%s\n' "$out" | pipe_say
-      cfg_restore "$cfg"
-      if [ "$role" = client ]; then gen_client_env; fi
-      return 1
-    fi
-  fi
-  cfg_drop_bak "$cfg"
   if [ $was = 1 ]; then
+    if [ "$role" = tun-server ] && [ "$oldmode" = server ] && [ "$(tun_mode)" = server ]; then
+      tun_reload
+      case $? in
+        0)
+          cfg_drop_bak "$cfg"
+          ok "已生效（服务运行中，热重载）"
+          return 0
+          ;;
+        1)
+          err "新配置未能启动，服务继续使用旧配置（已恢复修改前配置）"
+          svc_log_tail tsubasa-tun | pipe_say
+          cfg_restore "$cfg"
+          return 1
+          ;;
+        *)
+          warn "服务在重载时退出，恢复修改前配置并重启"
+          cfg_restore "$cfg"
+          init_do restart tsubasa-tun
+          if wait_up tsubasa-tun; then warn "已回滚到修改前配置"; else err "回滚后服务仍无法启动"; fi
+          return 1
+          ;;
+      esac
+    fi
     init_do restart "$svc"
     if wait_up "$svc"; then
-      ok "配置已应用（服务运行中）"
-    else
-      err "服务启动失败"
-      svc_log_tail "$svc" | pipe_say
-      return 1
+      cfg_drop_bak "$cfg"
+      ok "已生效（服务运行中）"
+      return 0
     fi
-  else
-    ok "配置已保存"
+    err "服务启动失败"
+    svc_log_tail "$svc" | pipe_say
+    cfg_restore "$cfg"
+    if [ "$role" = client ]; then gen_client_env; fi
+    init_do restart "$svc"
+    if wait_up "$svc"; then warn "已回滚到修改前配置"; else err "回滚后服务仍无法启动"; fi
+    return 1
+  fi
+  if [ "$prompt" = 1 ]; then
     if yn "立即启动服务？" y; then
       svc_enable "$svc"
       init_do start "$svc"
       if wait_up "$svc"; then
-        ok "服务已启动"
-      else
-        err "启动失败"
-        svc_log_tail "$svc" | pipe_say
-        return 1
+        cfg_drop_bak "$cfg"
+        ok "配置已保存，服务已启动"
+        return 0
       fi
+      err "服务启动失败"
+      svc_log_tail "$svc" | pipe_say
+      if [ -f "$cfg.bak" ]; then
+        cfg_restore "$cfg"
+        if [ "$role" = client ]; then gen_client_env; fi
+        warn "已恢复修改前配置"
+      fi
+      return 1
     fi
   fi
+  cfg_drop_bak "$cfg"
+  ok "配置已保存（服务未启动）"
+  return 0
 }
 
 # ── 配置向导：tsubasa-tun 服务端 ──
 conf_tun_server() {
-  local listen tunaddr gw streams fec multi transport c2c maxrate usepeers looksite firewall pw out
+  local listen tunaddr gw streams fec multi transport c2c maxrate usepeers looksite firewall pw
+  local oldmode cfg oldpw
+  oldmode=$(tun_mode)
+  cfg=$TUN_CFG
   screen "出口服务端配置"
-  if [ -f "$TUN_CFG" ] && [ "$(tun_mode)" != server ]; then
-    warn "当前 tun.toml 为客户端模式，切换为服务端会覆盖原配置"
+  if [ -f "$TUN_CFG" ] && [ "$oldmode" != server ]; then
+    warn "当前 tun.toml 为客户端模式，切换为服务端会替换原配置（应用成功前原配置保持不变）"
     yn "继续切换为服务端模式？" n || return 1
-    cp -p "$TUN_CFG" "$TUN_CFG.bak"
-    rm -f "$TUN_CFG"
+    cfg="$TUN_CFG.new"
+    rm -f "$cfg"
+    : >"$cfg"
+    chmod 600 "$cfg"
+    oldpw=$(toml_get "$TUN_CFG" password 2>/dev/null || true)
+    [ -n "$oldpw" ] && toml_set "$cfg" password "$(tq "$oldpw")"
   fi
   [ -e /dev/net/tun ] || warn "未找到 /dev/net/tun（TUN/TAP），tsubasa-tun 可能无法启动"
-  ask_listen listen "监听地址:端口（:15300 或端口范围 :15300-15307）" "$(cget "$TUN_CFG" listen ':15300')"
+  ask_listen listen "监听地址:端口（:15300 或端口范围 :15300-15307）" "$(cget "$cfg" listen ':15300')"
   while :; do
-    ask tunaddr "隧道网段（如 10.9.0.1/24，可逗号加 IPv6：10.9.0.1/24,fd09::1/64）" "$(cget "$TUN_CFG" tun-addr '10.9.0.1/24')"
+    ask tunaddr "隧道网段（如 10.9.0.1/24，可逗号加 IPv6 fd09::1/64）" "$(cget "$cfg" tun-addr '10.9.0.1/24')"
     valid_tun_addr "$tunaddr" && break
     bad "格式无效，例如 10.9.0.1/24"
   done
-  [ "$(cbool "$TUN_CFG" gateway true)" = 1 ] && gw=y || gw=n
-  yn "网关模式：转发并 NAT 客户端流量（-gateway）？" "$gw" && gw=1 || gw=0
-  [ "$(cbool "$TUN_CFG" streams true)" = 1 ] && streams=y || streams=n
-  yn "流模式：把 TCP 连接作为流打开（-streams，yamabiko 加速必开）？" "$streams" && streams=1 || streams=0
-  [ "$(cbool "$TUN_CFG" fec true)" = 1 ] && fec=y || fec=n
+  [ "$(cbool "$cfg" gateway true)" = 1 ] && gw=y || gw=n
+  yn "网关模式（-gateway，转发并 NAT 客户端流量）？" "$gw" && gw=1 || gw=0
+  if [ "$gw" = 1 ] && ! command -v nft >/dev/null 2>&1 && ! command -v iptables >/dev/null 2>&1; then
+    warn "未找到 nft / iptables，-gateway 的 NAT 规则可能无法配置"
+  fi
+  [ "$(cbool "$cfg" streams true)" = 1 ] && streams=y || streams=n
+  yn "流模式（-streams，yamabiko 加速，强烈建议开启）？" "$streams" && streams=1 || streams=0
+  [ "$(cbool "$cfg" fec true)" = 1 ] && fec=y || fec=n
   yn "前向纠错（-fec）？" "$fec" && fec=1 || fec=0
-  [ "$(cbool "$TUN_CFG" multi true)" = 1 ] && multi=y || multi=n
-  yn "多客户端（-multi，每客户端独立内网地址）？" "$multi" && multi=1 || multi=0
-  ask_transport transport "传输方式（-transport）" "$(cget "$TUN_CFG" transport udp)"
-  [ "$(cbool "$TUN_CFG" client-to-client false)" = 1 ] && c2c=y || c2c=n
-  yn "客户端之间互通（-client-to-client）？" "$c2c" && c2c=1 || c2c=0
+  [ "$(cbool "$cfg" multi true)" = 1 ] && multi=y || multi=n
+  yn "多客户端（-multi）？" "$multi" && multi=1 || multi=0
+  ask_transport transport "传输方式（-transport）" "$(cget "$cfg" transport udp)"
+  [ "$(cbool "$cfg" client-to-client false)" = 1 ] && c2c=y || c2c=n
+  yn "客户端互通（-client-to-client）？" "$c2c" && c2c=1 || c2c=0
   while :; do
-    ask maxrate "端口限速（如 100M，留空不限）" "$(cget "$TUN_CFG" max-rate '')"
+    ask maxrate "端口限速（-max-rate，如 100M，留空不限）" "$(cget "$cfg" max-rate '')"
     if [ -z "$maxrate" ] || [[ $maxrate =~ ^[0-9]+[kKmMgG]?$ ]]; then break; fi
     bad "格式无效，例如 100M"
   done
-  [ -n "$(cget "$TUN_CFG" peers '')" ] && usepeers=y || usepeers=n
+  [ -n "$(cget "$cfg" peers '')" ] && usepeers=y || usepeers=n
   yn "使用客户端名单 peers.toml（每客户端独立密码/地址）？" "$usepeers" && usepeers=1 || usepeers=0
   if [ $usepeers = 1 ] && [ -z "$(peers_names)" ]; then
     warn "peers 名单为空（服务端要求至少一个客户端）：先不启用，添加客户端后可在「客户端名单 peers」中启用"
     usepeers=0
   fi
   while :; do
-    ask looksite "伪装站点 host:port（-look-site，留空自动，仅 look=quic 时用）" "$(cget "$TUN_CFG" look-site '')"
+    ask looksite "伪装站点 host:port（-look-site，留空自动，仅 look=quic 用）" "$(cget "$cfg" look-site '')"
     if [ -z "$looksite" ] || valid_hostport_one "$looksite"; then break; fi
     bad "格式无效，例如 www.example.org:443"
   done
-  [ "$(cbool "$TUN_CFG" firewall true)" = 1 ] && firewall=y || firewall=n
+  [ "$(cbool "$cfg" firewall true)" = 1 ] && firewall=y || firewall=n
   yn "自动管理本机防火墙规则（-firewall）？" "$firewall" && firewall=1 || firewall=0
   if [ $usepeers = 1 ]; then
-    ask_pw pw "共享密码（可留空：仅服务 peers 名单中的客户端）" "$(cget "$TUN_CFG" password '')" 1
+    ask_pw pw "共享密码（可留空，仅服务 peers 中列出的客户端）" "$(cget "$cfg" password '')" 1
   else
-    ask_pw pw "共享密码（-password）" "$(cget "$TUN_CFG" password '')"
+    ask_pw pw "共享密码（yamabiko 客户端用）" "$(cget "$cfg" password '')"
   fi
-  cfg_backup "$TUN_CFG"
-  toml_set "$TUN_CFG" mode '"server"'
-  toml_set "$TUN_CFG" listen "$(tq "$listen")"
-  toml_set "$TUN_CFG" tun-addr "$(tq "$tunaddr")"
-  set_bool "$TUN_CFG" gateway "$gw"
-  set_bool "$TUN_CFG" streams "$streams"
-  set_bool "$TUN_CFG" fec "$fec"
-  set_bool "$TUN_CFG" multi "$multi"
-  set_str "$TUN_CFG" transport "$transport"
-  set_bool "$TUN_CFG" client-to-client "$c2c"
-  set_str "$TUN_CFG" max-rate "$maxrate"
+  if [ "$cfg" = "$TUN_CFG" ]; then
+    cfg_backup "$TUN_CFG"
+  else
+    cp -p "$TUN_CFG" "$TUN_CFG.bak"
+  fi
+  toml_set "$cfg" mode '"server"'
+  toml_set "$cfg" listen "$(tq "$listen")"
+  toml_set "$cfg" tun-addr "$(tq "$tunaddr")"
+  set_bool "$cfg" gateway "$gw"
+  set_bool "$cfg" streams "$streams"
+  set_bool "$cfg" fec "$fec"
+  set_bool "$cfg" multi "$multi"
+  toml_set "$cfg" transport "$(tq "$transport")"
+  set_bool "$cfg" client-to-client "$c2c"
+  set_str "$cfg" max-rate "$maxrate"
+  set_str "$cfg" look-site "$looksite"
+  set_bool "$cfg" firewall "$firewall"
   if [ $usepeers = 1 ]; then
-    [ -f "$PEERS_CFG" ] || {
-      : >"$PEERS_CFG"
-      chmod 600 "$PEERS_CFG"
-    }
-    toml_set "$TUN_CFG" peers "$(tq "$PEERS_CFG")"
+    toml_set "$cfg" peers "$(tq "$PEERS_CFG")"
   else
-    toml_del "$TUN_CFG" peers
+    toml_del "$cfg" peers
   fi
-  set_str "$TUN_CFG" look-site "$looksite"
-  set_bool "$TUN_CFG" firewall "$firewall"
-  set_str "$TUN_CFG" password "$pw"
-  chmod 600 "$TUN_CFG"
-  if ! out=$(tun_check "$TUN_CFG"); then
-    err "配置校验失败"
-    printf '%s\n' "$out" | pipe_say
-    cfg_restore "$TUN_CFG"
-    return 1
-  fi
-  cfg_drop_bak "$TUN_CFG"
-  apply_tun || return 1
+  set_str "$cfg" password "$pw"
+  chmod 600 "$cfg"
+  if [ "$cfg" != "$TUN_CFG" ]; then mv -f "$cfg" "$TUN_CFG"; fi
+  apply_cfg tun-server 1 "$oldmode" || return 1
   port_hint "$listen" "$transport"
   [ $streams = 1 ] || warn "未启用 streams：yamabiko 的 TCP 将以包模式传输，在丢包链路上会慢很多"
   inf "更多参数可在「修改配置（逐项）」中调整"
-  [ $usepeers = 1 ] && inf "可在「客户端名单 peers」中添加客户端并生成链接"
-  return 0
 }
 
 # ── 配置向导：tsubasa-tun 客户端 ──
 conf_tun_client() {
-  local server tunaddr routes tunname tunmtu fec obfs look lookname transport paths via viapw pw out
+  local server tunaddr routes tunname tunmtu fec obfs look lookname transport paths via viapw pw
+  local oldmode cfg oldpw
+  oldmode=$(tun_mode)
+  cfg=$TUN_CFG
   screen "VPN 客户端配置"
-  if [ -f "$TUN_CFG" ] && [ "$(tun_mode)" != client ]; then
-    warn "当前 tun.toml 为服务端模式，切换为客户端会覆盖原配置"
+  if [ -f "$TUN_CFG" ] && [ "$oldmode" != client ]; then
+    warn "当前 tun.toml 为服务端模式，切换为客户端会替换原配置（应用成功前原配置保持不变）"
     yn "继续切换为客户端模式？" n || return 1
-    cp -p "$TUN_CFG" "$TUN_CFG.bak"
-    rm -f "$TUN_CFG"
+    cfg="$TUN_CFG.new"
+    rm -f "$cfg"
+    : >"$cfg"
+    chmod 600 "$cfg"
+    oldpw=$(toml_get "$TUN_CFG" password 2>/dev/null || true)
+    [ -n "$oldpw" ] && toml_set "$cfg" password "$(tq "$oldpw")"
   fi
   [ -e /dev/net/tun ] || warn "未找到 /dev/net/tun（TUN/TAP），tsubasa-tun 可能无法启动"
   local conn=1
-  [ -n "$(cget "$TUN_CFG" via '')" ] && conn=2
+  [ -n "$(cget "$cfg" via '')" ] && conn=2
   choose conn "连接方式" "直连服务端（-server）" "经由中继链（-via，tsubasa-middle / -carry-listen）" || conn=1
   if [ "$conn" = 1 ]; then
-    ask_hostport server "服务端地址（host:port，多个用逗号分隔做故障切换）" "$(cget "$TUN_CFG" server '')" 1
+    ask_hostport server "服务端地址（host:port，多个用逗号分隔做故障切换）" "$(cget "$cfg" server '')" 1
     via=""
     viapw=""
   else
     server=""
-    ask_hostport via "中继链首跳地址（-via，host:port，多个逗号分隔）" "$(cget "$TUN_CFG" via '')" 1
-    ask_pw viapw "中继链密码（-via-password）" "$(cget "$TUN_CFG" via-password '')"
+    ask_hostport via "中继链首跳地址（-via，host:port，多个逗号分隔）" "$(cget "$cfg" via '')" 1
+    ask_pw viapw "中继链密码（-via-password）" "$(cget "$cfg" via-password '')"
   fi
   while :; do
-    ask tunaddr "本机隧道地址（如 10.9.0.2/24）" "$(cget "$TUN_CFG" tun-addr '10.9.0.2/24')"
+    ask tunaddr "本机隧道地址（如 10.9.0.2/24）" "$(cget "$cfg" tun-addr '10.9.0.2/24')"
     valid_tun_addr "$tunaddr" && break
     bad "格式无效，例如 10.9.0.2/24"
   done
   while :; do
-    ask routes "经隧道转发的网段（逗号分隔，0.0.0.0/0=全局）" "$(cget "$TUN_CFG" routes '0.0.0.0/0')"
+    ask routes "经隧道转发的网段（逗号分隔，0.0.0.0/0=全局）" "$(cget "$cfg" routes '0.0.0.0/0')"
     valid_routes "$routes" && break
     bad "格式无效，例如 0.0.0.0/0 或 10.0.0.0/8,192.168.0.0/16"
   done
   while :; do
-    ask tunname "TUN 网卡名（-tun）" "$(cget "$TUN_CFG" tun 'tsub0')"
+    ask tunname "TUN 网卡名（-tun）" "$(cget "$cfg" tun 'tsub0')"
     [[ $tunname =~ ^[A-Za-z0-9_.-]{1,15}$ ]] && break
     bad "网卡名需为 1-15 位字母数字._-"
   done
-  ask_int tunmtu "TUN MTU（-tun-mtu）" "$(cget "$TUN_CFG" tun-mtu 1380)" 576 65000
-  [ "$(cbool "$TUN_CFG" fec true)" = 1 ] && fec=y || fec=n
+  ask_int tunmtu "TUN MTU（-tun-mtu）" "$(cget "$cfg" tun-mtu 1380)" 576 65000
+  [ "$(cbool "$cfg" fec true)" = 1 ] && fec=y || fec=n
   yn "前向纠错（-fec，需服务端同样开启）？" "$fec" && fec=1 || fec=0
-  [ "$(cbool "$TUN_CFG" obfs true)" = 1 ] && obfs=y || obfs=n
+  [ "$(cbool "$cfg" obfs true)" = 1 ] && obfs=y || obfs=n
   yn "混淆（-obfs）？" "$obfs" && obfs=1 || obfs=0
-  ask_look look "线路外观（-look）" "$(cget "$TUN_CFG" look '')"
+  ask_look look "线路外观（-look）" "$(cget "$cfg" look '')"
   if [ "$look" = quic ] && [ "$obfs" = 1 ]; then
     obfs=0
     inf "look=quic 取代 obfs，已自动关闭 -obfs"
   fi
-  lookname=$(cget "$TUN_CFG" look-name '')
+  lookname=$(cget "$cfg" look-name '')
   if [ "$look" = quic ]; then
     while :; do
       ask lookname "QUIC 外观请求的域名（-look-name，留空自动选择）" "$lookname"
@@ -1219,38 +1411,32 @@ conf_tun_client() {
   else
     lookname=""
   fi
-  ask_transport transport "传输方式（-transport）" "$(cget "$TUN_CFG" transport udp)"
-  ask_int paths "路径数（-paths，多路由并发/择优）" "$(cget "$TUN_CFG" paths 1)" 1 16
-  ask_pw pw "连接密码（与服务端一致）" "$(cget "$TUN_CFG" password '')"
-  cfg_backup "$TUN_CFG"
-  toml_set "$TUN_CFG" mode '"client"'
-  set_str "$TUN_CFG" server "$server"
-  toml_set "$TUN_CFG" tun-addr "$(tq "$tunaddr")"
-  toml_set "$TUN_CFG" routes "$(tq "$routes")"
-  toml_set "$TUN_CFG" tun "$(tq "$tunname")"
-  toml_set "$TUN_CFG" tun-mtu "$tunmtu"
-  set_bool "$TUN_CFG" fec "$fec"
-  set_bool "$TUN_CFG" obfs "$obfs"
-  set_str "$TUN_CFG" look "$look"
-  set_str "$TUN_CFG" look-name "$lookname"
-  toml_set "$TUN_CFG" transport "$(tq "$transport")"
-  toml_set "$TUN_CFG" paths "$paths"
-  set_str "$TUN_CFG" via "$via"
-  set_str "$TUN_CFG" via-password "$viapw"
-  toml_set "$TUN_CFG" password "$(tq "$pw")"
-  chmod 600 "$TUN_CFG"
-  if ! out=$(tun_check "$TUN_CFG"); then
-    if [[ $out == *resolve* ]] && yn "服务端地址暂时无法解析，仍要保存配置？" y; then
-      :
-    else
-      err "配置校验失败"
-      printf '%s\n' "$out" | pipe_say
-      cfg_restore "$TUN_CFG"
-      return 1
-    fi
+  ask_transport transport "传输方式（-transport）" "$(cget "$cfg" transport udp)"
+  ask_int paths "路径数（-paths，多路由并发/择优）" "$(cget "$cfg" paths 1)" 1 16
+  ask_pw pw "连接密码（与服务端一致）" "$(cget "$cfg" password '')"
+  if [ "$cfg" = "$TUN_CFG" ]; then
+    cfg_backup "$TUN_CFG"
+  else
+    cp -p "$TUN_CFG" "$TUN_CFG.bak"
   fi
-  cfg_drop_bak "$TUN_CFG"
-  apply_tun || return 1
+  toml_set "$cfg" mode '"client"'
+  set_str "$cfg" server "$server"
+  toml_set "$cfg" tun-addr "$(tq "$tunaddr")"
+  toml_set "$cfg" routes "$(tq "$routes")"
+  toml_set "$cfg" tun "$(tq "$tunname")"
+  toml_set "$cfg" tun-mtu "$tunmtu"
+  set_bool "$cfg" fec "$fec"
+  set_bool "$cfg" obfs "$obfs"
+  set_str "$cfg" look "$look"
+  set_str "$cfg" look-name "$lookname"
+  toml_set "$cfg" transport "$(tq "$transport")"
+  toml_set "$cfg" paths "$paths"
+  set_str "$cfg" via "$via"
+  set_str "$cfg" via-password "$viapw"
+  toml_set "$cfg" password "$(tq "$pw")"
+  chmod 600 "$cfg"
+  if [ "$cfg" != "$TUN_CFG" ]; then mv -f "$cfg" "$TUN_CFG"; fi
+  apply_cfg tun-client 1 "$oldmode" || return 1
   inf "更多参数可在「修改配置（逐项）」中调整"
 }
 
@@ -1265,9 +1451,9 @@ conf_server() {
   ask_transport transport "传输方式（-transport）" "$(cget "$SRV_CFG" transport udp)"
   ask_int workers "接收工作线程数（-workers）" "$(cget "$SRV_CFG" workers 1)" 1 64
   while :; do
-    ask idle "会话空闲超时（-idle，如 2m）" "$(cget "$SRV_CFG" idle '2m')"
-    [[ $idle =~ ^[0-9]+(ms|s|m|h)$ ]] && break
-    bad "格式无效，例如 2m、90s"
+    ask idle "会话空闲超时（-idle，如 2m，0=不超时）" "$(cget "$SRV_CFG" idle '2m')"
+    valid_duration "$idle" && break
+    bad "格式无效，例如 2m、90s、0"
   done
   while :; do
     ask looksite "伪装站点 host:port（-look-site，留空自动）" "$(cget "$SRV_CFG" look-site '')"
@@ -1276,6 +1462,9 @@ conf_server() {
   done
   [ "$(cbool "$SRV_CFG" firewall true)" = 1 ] && firewall=y || firewall=n
   yn "自动管理本机防火墙规则（-firewall）？" "$firewall" && firewall=1 || firewall=0
+  if [ "$firewall" = 1 ] && ! command -v nft >/dev/null 2>&1; then
+    warn "未找到 nft（nftables），-firewall 规则将无法生效"
+  fi
   ask_pw pw "共享密码（与客户端一致）" "$(cget "$SRV_CFG" password '')"
   cfg_backup "$SRV_CFG"
   toml_set "$SRV_CFG" listen "$(tq "$listen")"
@@ -1288,7 +1477,7 @@ conf_server() {
   set_bool "$SRV_CFG" firewall "$firewall"
   toml_set "$SRV_CFG" password "$(tq "$pw")"
   chmod 600 "$SRV_CFG"
-  apply_role server || return 1
+  apply_cfg server 1 || return 1
   port_hint "$listen" "$transport"
   inf "更多参数可在「修改配置（逐项）」中调整"
 }
@@ -1333,7 +1522,7 @@ conf_client() {
   toml_set "$CLI_CFG" password "$(tq "$pw")"
   chmod 600 "$CLI_CFG"
   gen_client_env
-  apply_role client || return 1
+  apply_cfg client 1 || return 1
   inf "更多参数可在「修改配置（逐项）」中调整"
 }
 
@@ -1359,6 +1548,9 @@ conf_middle() {
   done
   [ "$(cbool "$MID_CFG" firewall true)" = 1 ] && firewall=y || firewall=n
   yn "自动管理本机防火墙规则（-firewall）？" "$firewall" && firewall=1 || firewall=0
+  if [ "$firewall" = 1 ] && ! command -v nft >/dev/null 2>&1; then
+    warn "未找到 nft（nftables），-firewall 规则将无法生效"
+  fi
   cfg_backup "$MID_CFG"
   toml_set "$MID_CFG" listen "$(tq "$listen")"
   toml_set "$MID_CFG" next "$(tq "$next")"
@@ -1372,7 +1564,7 @@ conf_middle() {
   set_str "$MID_CFG" look-site "$looksite"
   set_bool "$MID_CFG" firewall "$firewall"
   chmod 600 "$MID_CFG"
-  apply_role middle || return 1
+  apply_cfg middle 1 || return 1
   port_hint "$listen" "$transport"
   inf "更多参数可在「修改配置（逐项）」中调整"
 }
@@ -1513,9 +1705,12 @@ peer_del() { # name
 
 valid_ip_item() {
   local x=$1 ip
-  [[ $x == */* ]] && ip=${x%/*} || ip=$x
-  if [[ $ip =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then return 0; fi
-  valid_ipv6 "$ip"
+  if [[ $x == */* ]]; then
+    valid_cidr_any "$x"
+    return
+  fi
+  ip=$x
+  if [[ $ip == *:* ]]; then valid_ipv6 "$ip"; else valid_ipv4 "$ip"; fi
 }
 
 valid_ip_list() { # ip[,ip...] 或 none
@@ -1541,19 +1736,76 @@ next_free_ip() {
   echo "$pre.2"
 }
 
-peers_reload() {
-  if is_up tsubasa-tun && [ "$(tun_mode)" = server ]; then
-    init_do reload tsubasa-tun
-    sleep 0.5
-    if is_up tsubasa-tun; then
-      ok "已通知服务重新读取名单"
-      return 0
-    fi
-    warn "服务重载后异常，请检查日志"
+peers_snapshot() { # 修改名单前备份
+  [ -f "$PEERS_CFG" ] && cp -p "$PEERS_CFG" "$PEERS_CFG.bak"
+  return 0
+}
+
+peers_reload() { # 校验并热重载 peers（失败时恢复修改前名单）
+  local out rc
+  if [ ! -f "$TUN_CFG" ]; then
+    inf "尚未配置 tun.toml，名单将在配置后生效"
+    rm -f "$PEERS_CFG.bak"
+    return 0
+  fi
+  if [ "$(tun_mode)" != server ]; then
+    err "当前 tun.toml 不是服务端模式，peers 仅服务端使用"
     return 1
   fi
-  inf "服务未运行，名单将在启动时生效"
-  return 0
+  if [ -z "$(cget "$TUN_CFG" peers '')" ]; then
+    inf "tun.toml 未启用 peers，名单暂不生效"
+    rm -f "$PEERS_CFG.bak"
+    return 0
+  fi
+  if ! out=$(tun_check "$TUN_CFG"); then
+    err "名单校验失败"
+    printf '%s\n' "$out" | pipe_say
+    if [ -f "$PEERS_CFG.bak" ]; then
+      mv -f "$PEERS_CFG.bak" "$PEERS_CFG"
+      warn "已恢复修改前的名单"
+    fi
+    return 1
+  fi
+  if ! is_up tsubasa-tun; then
+    inf "服务未运行，名单将在启动时生效"
+    rm -f "$PEERS_CFG.bak"
+    return 0
+  fi
+  tun_reload
+  rc=$?
+  case $rc in
+    0)
+      rm -f "$PEERS_CFG.bak"
+      ok "服务已重新读取名单"
+      return 0
+      ;;
+    1)
+      err "新名单未生效（详见日志）"
+      svc_log_tail tsubasa-tun | pipe_say
+      if [ -f "$PEERS_CFG.bak" ]; then
+        mv -f "$PEERS_CFG.bak" "$PEERS_CFG"
+        warn "已恢复修改前的名单"
+      fi
+      return 1
+      ;;
+    *)
+      warn "服务在重载时退出，尝试重启"
+      init_do restart tsubasa-tun
+      if wait_up tsubasa-tun; then
+        rm -f "$PEERS_CFG.bak"
+        ok "服务已重启并读取名单"
+        return 0
+      fi
+      err "服务启动失败"
+      if [ -f "$PEERS_CFG.bak" ]; then
+        mv -f "$PEERS_CFG.bak" "$PEERS_CFG"
+        init_do restart tsubasa-tun
+        wait_up tsubasa-tun || true
+        warn "已恢复修改前的名单并重启"
+      fi
+      return 1
+      ;;
+  esac
 }
 
 show_peers() {
@@ -1577,10 +1829,21 @@ show_peers() {
     to=$(peer_get "$n" to || true)
     ref=$(peer_get "$n" refuse || true)
     if [ $first = 1 ]; then
-      printf '%s%-16s %-22s %-14s %s%s\n' "$D" "名称" "内网地址" "转发到" "密码" "$N"
+      printf '%s' "$D"
+      padw "名称" 16
+      printf ' '
+      padw "内网地址" 22
+      printf ' '
+      padw "转发到" 14
+      printf ' %s%s\n' "密码" "$N"
       first=0
     fi
-    printf '%-16s %-22s %-14s %s%s\n' "$n" "${ips:-—}" "${to:-—}" "${pw:0:6}…" "${ref:+ ${Y}[拒:${ref}]${N}}"
+    padw "$n" 16
+    printf ' '
+    padw "${ips:-—}" 22
+    printf ' '
+    padw "${to:-—}" 14
+    printf ' %s%s%s\n' "${pw:0:6}…" "${ref:+ ${Y}[拒:${ref}]${N}}" ""
     BUF+="$n ${ips:-$to}"$'\n'
   done < <(peers_names)
 }
@@ -1613,6 +1876,7 @@ peer_edit_menu() { # name
     case $c in
       1)
         ask_pw pw "该客户端的新密码" "$pw"
+        peers_snapshot
         peer_set "$name" password "$(tq "$pw")"
         peers_reload
         pause
@@ -1623,6 +1887,7 @@ peer_edit_menu() { # name
           valid_ip_list "$ips" && break
           bad "地址格式无效，例如 10.9.0.2 或 10.9.0.2,fd09::2"
         done
+        peers_snapshot
         peer_set "$name" ips "$(ip_array_val "$ips")"
         peers_reload
         pause
@@ -1634,6 +1899,7 @@ peer_edit_menu() { # name
           if [ -z "$to" ] || [[ $to =~ ^[A-Za-z0-9_.-]{1,32}$ ]]; then break; fi
           bad "节点名格式无效"
         done
+        peers_snapshot
         if [ -n "$to" ]; then peer_set "$name" to "$(tq "$to")"; else peer_del_key "$name" to; fi
         peers_reload
         pause
@@ -1641,6 +1907,7 @@ peer_edit_menu() { # name
       4)
         ask ref "拒用原因（留空保持，- 清除；设置后拒绝该客户端并在日志说明原因）" "$ref"
         [ "$ref" = "-" ] && ref=""
+        peers_snapshot
         if [ -n "$ref" ]; then peer_set "$name" refuse "$(tq "$ref")"; else peer_del_key "$name" refuse; fi
         peers_reload
         pause
@@ -1688,6 +1955,7 @@ menu_peers() {
           if [ -z "$to" ] || [[ $to =~ ^[A-Za-z0-9_.-]{1,32}$ ]]; then break; fi
           bad "节点名格式无效"
         done
+        peers_snapshot
         [ -f "$PEERS_CFG" ] || {
           : >"$PEERS_CFG"
           chmod 600 "$PEERS_CFG"
@@ -1696,8 +1964,11 @@ menu_peers() {
         ok "已添加客户端 $n"
         if [ -z "$(cget "$TUN_CFG" peers '')" ] && [ -f "$TUN_CFG" ] && [ "$(tun_mode)" = server ]; then
           if yn "在 tun.toml 中启用 peers 名单？" y; then
+            cp -p "$TUN_CFG" "$TUN_CFG.bak"
             toml_set "$TUN_CFG" peers "$(tq "$PEERS_CFG")"
-            peers_reload
+            if ! peers_reload; then mv -f "$TUN_CFG.bak" "$TUN_CFG"; fi
+          else
+            rm -f "$PEERS_CFG.bak"
           fi
         else
           peers_reload
@@ -1728,15 +1999,26 @@ menu_peers() {
         choose c "选择要删除的客户端" "${arr[@]}" || continue
         n=${arr[$((c - 1))]}
         yn "确定删除客户端 $n？" n || continue
+        peers_snapshot
         peer_del "$n"
         ok "已删除 $n"
         if [ -z "$(peers_names)" ] && [ -n "$(cget "$TUN_CFG" peers '')" ]; then
-          warn "peers 名单已空：tun.toml 仍引用 peers 文件，重载会失败"
+          warn "peers 名单已空：服务端要求至少一个客户端"
           if yn "关闭 peers（改用共享密码）？" n; then
+            cp -p "$TUN_CFG" "$TUN_CFG.bak"
             toml_del "$TUN_CFG" peers
+            if apply_cfg tun-server 0 server; then
+              rm -f "$PEERS_CFG.bak"
+            elif [ -f "$PEERS_CFG.bak" ]; then
+              mv -f "$PEERS_CFG.bak" "$PEERS_CFG"
+            fi
+          else
+            if [ -f "$PEERS_CFG.bak" ]; then mv -f "$PEERS_CFG.bak" "$PEERS_CFG"; fi
+            warn "已取消删除（名单不能为空；可先添加客户端，或设置共享密码后再关闭 peers）"
           fi
+        else
+          peers_reload
         fi
-        peers_reload
         pause
         ;;
       4)
@@ -1768,7 +2050,7 @@ show_tun_links() { # [$1=1 强制带 -peers]
     extra=(-peers "$PEERS_CFG")
   fi
   get_ip
-  srv=${IP4:-example.com}
+  srv=${IP4:-${IP6:-example.com}}
   ask host "客户端访问服务端的地址（域名或 IP）" "$srv"
   [ -n "$host" ] || return 1
   out=$("$BIN_DIR/tsubasa-tun" -config "$TUN_CFG" "${extra[@]}" -link "$host" 2>&1) || {
@@ -1780,7 +2062,7 @@ show_tun_links() { # [$1=1 强制带 -peers]
   printf '%s\n' "$out" | pipe_say
   rule
   inf "把链接粘贴到 yamabiko 面板；链接含密码，请勿公开"
-  [ "$(cbool "$TUN_CFG" streams true)" = 1 ] || warn "服务端未启用 streams，yamabiko 的 TCP 将走包模式（较慢）"
+  [ "$(cbool "$TUN_CFG" streams false)" = 1 ] || warn "服务端未启用 streams，yamabiko 的 TCP 将走包模式（较慢）"
   return 0
 }
 
@@ -1796,14 +2078,14 @@ show_cfg() { # file
 }
 
 edit_role_cfg() { # role
-  local role=$1 f ed out
+  local role=$1 f ed oldmode
   f=$(role_cfg "$role")
   [ -f "$f" ] || {
     err "尚未配置"
     return 1
   }
   ed=${EDITOR:-}
-  if [ -z "$ed" ]; then
+  if [ -z "$ed" ] || ! command -v "$ed" >/dev/null 2>&1; then
     for ed in nano vim vi; do
       command -v "$ed" >/dev/null 2>&1 && break
     done
@@ -1812,28 +2094,11 @@ edit_role_cfg() { # role
     err "找不到编辑器（nano / vim / vi）"
     return 1
   }
+  oldmode=$(tun_mode)
   cp -p "$f" "$f.bak"
   "$ed" "$f"
   chmod 600 "$f"
-  if [ "$role" = client ]; then gen_client_env; fi
-  case $role in
-    tun-server | tun-client)
-      if ! out=$(tun_check "$f"); then
-        err "配置校验失败，已恢复原配置"
-        printf '%s\n' "$out" | pipe_say
-        cfg_restore "$f"
-        return 1
-      fi
-      cfg_drop_bak "$f"
-      apply_tun
-      ;;
-    *)
-      if ! apply_role "$role"; then
-        if [ "$role" = client ]; then gen_client_env; fi
-        return 1
-      fi
-      ;;
-  esac
+  apply_cfg "$role" 0 "$oldmode"
 }
 
 # ── 逐项配置编辑 ──
@@ -2211,11 +2476,7 @@ role_normalize() { # role：修正互斥字段
       fi
       ;;
     tun-client)
-      if [ -n "$(cget "$cfg" via '')" ]; then
-        toml_del "$cfg" server
-      else
-        toml_del "$cfg" via-password
-      fi
+      [ -n "$(cget "$cfg" via '')" ] && toml_del "$cfg" server
       ;;
   esac
   case $role in
@@ -2233,84 +2494,8 @@ role_normalize() { # role：修正互斥字段
   return 0
 }
 
-apply_edit() { # role：校验并应用单次修改（失败回滚 .bak）
-  local role=$1 svc cfg out was=0
-  svc=$(role_svc "$role")
-  cfg=$(role_cfg "$role")
-  if [ "$role" = client ]; then gen_client_env; fi
-  case $role in
-    tun-server | tun-client)
-      if ! out=$(tun_check "$cfg"); then
-        if [ "$role" = tun-client ] && printf '%s' "$out" | grep -qE 'resolve |no such host'; then
-          warn "服务端/中继地址暂时无法解析（DNS）"
-          if ! yn "跳过校验，仍保存此配置？" y; then
-            cfg_restore "$cfg"
-            return 1
-          fi
-        else
-          err "配置校验失败，已回滚"
-          printf '%s\n' "$out" | pipe_say
-          cfg_restore "$cfg"
-          return 1
-        fi
-      fi
-      is_up tsubasa-tun && was=1
-      if [ $was = 1 ]; then
-        if [ "$role" = tun-server ]; then
-          init_do reload tsubasa-tun
-          sleep 0.8
-          is_up tsubasa-tun || {
-            warn "热重载失败，改为重启"
-            init_do restart tsubasa-tun
-          }
-        else
-          init_do restart tsubasa-tun
-        fi
-        if wait_up tsubasa-tun; then
-          cfg_drop_bak "$cfg"
-          ok "已生效（服务运行中）"
-        else
-          err "服务启动失败"
-          svc_log_tail tsubasa-tun | pipe_say
-          cfg_restore "$cfg"
-          init_do restart tsubasa-tun
-          if wait_up tsubasa-tun; then warn "已回滚到修改前配置"; else err "回滚后服务仍无法启动"; fi
-          return 1
-        fi
-      else
-        cfg_drop_bak "$cfg"
-        ok "配置已保存（服务未启动）"
-      fi
-      ;;
-    *)
-      is_up "$svc" && was=1
-      if [ $was = 0 ]; then
-        if ! out=$(smoke_check "$role"); then
-          err "配置校验失败，已回滚"
-          printf '%s\n' "$out" | pipe_say
-          cfg_restore "$cfg"
-          if [ "$role" = client ]; then gen_client_env; fi
-          return 1
-        fi
-        cfg_drop_bak "$cfg"
-        ok "配置已保存（服务未启动）"
-      else
-        init_do restart "$svc"
-        if wait_up "$svc"; then
-          cfg_drop_bak "$cfg"
-          ok "已生效（服务运行中）"
-        else
-          err "服务启动失败"
-          svc_log_tail "$svc" | pipe_say
-          cfg_restore "$cfg"
-          if [ "$role" = client ]; then gen_client_env; fi
-          init_do restart "$svc"
-          if wait_up "$svc"; then warn "已回滚到修改前配置"; else err "回滚后服务仍无法启动"; fi
-          return 1
-        fi
-      fi
-      ;;
-  esac
+apply_edit() { # role：逐项修改后校验并应用
+  apply_cfg "$1" 0 "$(tun_mode)"
 }
 
 field_edit() { # role key label kind default
@@ -2445,7 +2630,7 @@ field_edit() { # role key label kind default
       duration)
         while :; do
           ask new "$label${D}（如 30s / 2m / 1h，0=关闭）${N}" "${cur:-$def}"
-          if [[ $new =~ ^(0|[0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))$ ]]; then break; fi
+          if valid_duration "$new"; then break; fi
           bad "时长格式无效，例如 30s、2m、1h、0"
         done
         set_str "$cfg" "$key" "$new"
@@ -2510,7 +2695,7 @@ field_edit() { # role key label kind default
       toml_del "$cfg" via
       toml_del "$cfg" via-password
     elif [ "$key" = via-password ] && [ -z "$(cget "$cfg" via '')" ]; then
-      inf "未设置 -via，该密码暂不生效"
+      inf "已保存 via-password；设置 -via 后生效"
     fi
   fi
   if [ "$key" = look-name ] && [ -n "$(cget "$cfg" look-name '')" ] && [ "$(cget "$cfg" look '')" != quic ]; then
@@ -2547,8 +2732,9 @@ edit_cat_menu() { # role category
     choose c "选择要修改的项目" "${labels[@]}" || return 0
     line=${specs[$((c - 1))]}
     IFS='|' read -r key label kind def <<<"$line"
+    BUF=
     field_edit "$role" "$key" "$label" "$kind" "$def"
-    pause
+    [ -n "$BUF" ] && pause
   done
 }
 
@@ -2639,7 +2825,7 @@ role_menu() {
 
 # ── 服务管理菜单 ──
 svc_menu() {
-  local svc=$1 c a
+  local svc=$1 c a out
   while :; do
     screen "服务 · $svc"
     if ! svc_configured "$svc"; then
@@ -2669,6 +2855,16 @@ svc_menu() {
           2) a=stop ;;
           3) a=restart ;;
         esac
+        if [ "$a" != stop ]; then
+          if [ "$svc" = tsubasa-client ] && [ ! -f "$CLI_ENV" ]; then gen_client_env; fi
+          if [ "$svc" = tsubasa-tun ] && ! out=$(tun_check "$TUN_CFG"); then
+            err "配置校验失败"
+            printf '%s\n' "$out" | pipe_say
+            pause
+            continue
+          fi
+          [ -f "$(unit_file "$svc")" ] || write_units
+        fi
         init_do "$a" "$svc"
         if [ "$a" = stop ]; then
           sleep 0.5
@@ -2741,7 +2937,7 @@ menu_update() {
   if [ -n "$latest" ]; then say "最新版本：$latest"; fi
   hr
   item 1 "安装 / 更新到最新版"
-  if [ -x "$PREV_DIR/tsubasa-tun" ]; then item 2 "回滚到上一版本"; fi
+  if prev_ready; then item 2 "回滚到上一版本"; fi
   sel c
   case $c in
     1)
@@ -2760,7 +2956,7 @@ menu_update() {
       pause
       ;;
     2)
-      [ -x "$PREV_DIR/tsubasa-tun" ] || return
+      prev_ready || return
       yn "回滚到上一版本（当前版本会被替换）？" n || return
       tmpd=$(mktemp -d)
       for b in "${BINS[@]}"; do
@@ -2830,6 +3026,7 @@ menu_uninstall() {
         remove_units
         remove_bins
         rm -rf "$DIR"
+        rm -f /etc/sysctl.d/99-tsubasa.conf /var/log/tsubasa-*.log /run/tsubasa-*.pid 2>/dev/null || true
         ok "已完全卸载"
         pause
         ;;
@@ -2887,6 +3084,7 @@ role_line() { # num role label
     if is_up "$svc"; then st="${G}● 运行中${N}"; else st="${Y}○ 已停止${N}"; fi
     if [ "$role" = tun-client ]; then
       info=$(cget "$f" server '')
+      [ -n "$info" ] || info=$(cget "$f" via '')
     else
       info=$(cget "$f" listen '')
     fi
@@ -2961,7 +3159,6 @@ main() {
     }
   fi
   refresh_ver
-  write_units
   menu_main
 }
 
