@@ -47,7 +47,6 @@ IPDONE=
 XVER=
 BUF=
 HRS=
-CLI=0
 
 if [ -t 1 ]; then
   R=$'\e[31m'
@@ -68,10 +67,7 @@ else
 fi
 
 # ── UI 工具 ──
-cls() {
-  [ "$CLI" = 1 ] && return 0
-  printf '\033[H\033[2J'
-}
+cls() { printf '\033[H\033[2J'; }
 
 mkhr() {
   printf -v HRS '%*s' "$1" ''
@@ -200,7 +196,6 @@ sel() {
 }
 
 pause() {
-  [ "$CLI" = 1 ] && return 0
   [ -n "$BUF" ] || return 0
   local _
   read -r -p "${D}按回车返回${N}" _ || {
@@ -1159,7 +1154,6 @@ core_install() {
   write_units
   refresh_ver
   ok "已安装 tsubasa v$XVER"
-  install_shortcut
 }
 
 prev_ready() {
@@ -2357,7 +2351,7 @@ menu_peers() {
 }
 
 # ── 生成 yamabiko 链接 ──
-show_tun_links() { # [$1=1 用 -peers 逐客户端生成] [$2=客户端访问地址，跳过询问]
+show_tun_links() { # [$1=1 用 -peers 逐客户端生成]
   local host out out6 srv extra=() portpart
   [ -f "$TUN_CFG" ] || {
     err "尚未配置 tun.toml"
@@ -2369,11 +2363,7 @@ show_tun_links() { # [$1=1 用 -peers 逐客户端生成] [$2=客户端访问地
   fi
   get_ip
   srv=${IP4:-${IP6:-example.com}}
-  if [ -n "${2:-}" ]; then
-    host=$2
-  else
-    ask host "客户端访问服务端的地址（域名或 IP，用 -link 生成）" "$srv"
-  fi
+  ask host "客户端访问服务端的地址（域名或 IP，用 -link 生成）" "$srv"
   [ -n "$host" ] || return 1
   if [ "${1:-0}" = 1 ]; then extra=(-peers); fi
   if ! out=$("$BIN_DIR/tsubasa-tun" -config "$TUN_CFG" "${extra[@]}" -link "$host" 2>&1); then
@@ -3752,7 +3742,7 @@ menu_tune() {
   done
 }
 
-# ── 命令行子命令辅助 ──
+# ── 状态与启动辅助 ──
 cpu_accel_text() { # 依据 CPU 指令集判断硬件加速能力
   local f
   f=$(grep -m1 -E '^(flags|Features)' /proc/cpuinfo 2>/dev/null || true)
@@ -3806,237 +3796,11 @@ verify_listen() { # role：启动后确认监听端口已在监听（仅提示�
   return 0
 }
 
-install_shortcut() { # 安装 tsubasa 快捷命令（/usr/local/bin/tsubasa）
-  local dst=$BIN_DIR/tsubasa src='' tmp c
-  for c in "$0" "${BASH_SOURCE[0]:-}"; do
-    case $c in '' | bash | sh | -*) continue ;; esac
-    case $c in /dev/fd/* | /proc/self/fd/*) continue ;; esac
-    [ -f "$c" ] || continue
-    [ "$(tail -n 1 "$c" 2>/dev/null)" = 'main "$@"' ] || continue
-    src=$c
-    break
-  done
-  if [ -n "$src" ]; then
-    if [ "$(readlink -f "$src" 2>/dev/null || echo "$src")" != "$(readlink -f "$dst" 2>/dev/null || echo "$dst")" ]; then
-      if install -m 755 "$src" "$dst" 2>/dev/null; then
-        ok "已安装快捷命令：tsubasa（如 tsubasa status）"
-      fi
-    fi
-    return 0
-  fi
-  # 通过 bash <(curl ...) 等方式运行时，从仓库下载脚本本体
-  command -v curl >/dev/null 2>&1 || return 0
-  tmp=$(mktemp) || return 0
-  if curl -fsSL -m 20 https://raw.githubusercontent.com/xpeb/tools/main/tsubasa.sh -o "$tmp" 2>/dev/null && [ "$(tail -n 1 "$tmp" 2>/dev/null)" = 'main "$@"' ] && bash -n "$tmp" 2>/dev/null; then
-    if install -m 755 "$tmp" "$dst" 2>/dev/null; then
-      ok "已安装快捷命令：tsubasa（如 tsubasa status）"
-    fi
-  fi
-  rm -f "$tmp"
-  return 0
-}
-
-status_json() {
-  local role svc st first=1 n
-  get_ip
-  printf '{\n'
-  printf '  "version": "%s",\n' "$(core_version 2>/dev/null || true)"
-  printf '  "ipv4": "%s",\n' "${IP4:-}"
-  printf '  "ipv6": "%s",\n' "${IP6:-}"
-  printf '  "ip_mode": "%s",\n' "$(ip_mode_text)"
-  printf '  "cpu_accel": "%s",\n' "$(cpu_accel_text)"
-  printf '  "services": {'
-  for role in tun-server tun-client server client middle; do
-    svc=$(role_svc "$role")
-    [ $first = 1 ] || printf ', '
-    first=0
-    if role_configured "$role"; then
-      if is_up "$svc"; then st=true; else st=false; fi
-      printf '"%s": {"configured": true, "active": %s, "service": "%s"}' "$role" "$st" "$svc"
-    else
-      printf '"%s": {"configured": false, "active": false, "service": "%s"}' "$role" "$svc"
-    fi
-  done
-  printf '},\n'
-  printf '  "rmem_max": %s,\n' "$(cat /proc/sys/net/core/rmem_max 2>/dev/null || echo 0)"
-  printf '  "congestion_control": "%s",\n' "$(cat /proc/sys/net/ipv4/tcp_congestion_control 2>/dev/null || true)"
-  printf '  "default_qdisc": "%s",\n' "$(cat /proc/sys/net/core/default_qdisc 2>/dev/null || true)"
-  printf '  "ip_forward": %s,\n' "$(cat /proc/sys/net/ipv4/ip_forward 2>/dev/null || echo 0)"
-  if [ -f "$TUNE_CONF" ]; then printf '  "tuned": true,\n'; else printf '  "tuned": false,\n'; fi
-  n=0
-  if command -v nft >/dev/null 2>&1; then n=$(nft list tables 2>/dev/null | grep -c tsubasa || true); fi
-  printf '  "nft_tables": %s\n' "${n:-0}"
-  printf '}\n'
-}
-
-uninstall_all() { # 完全卸载（服务 + 内核 + 配置 + 调优 + 日志 + 快捷命令）
+uninstall_all() { # 完全卸载（服务 + 内核 + 配置 + 调优 + 日志）
   remove_units
   remove_bins
   rm -rf "$DIR"
-  rm -f /etc/sysctl.d/99-tsubasa.conf /var/log/tsubasa-*.log /run/tsubasa-*.pid /run/tsubasa-control.sock "$BIN_DIR/tsubasa" 2>/dev/null || true
-}
-
-cli_status() {
-  refresh_ver
-  if [ "${1:-}" = --json ]; then status_json; else menu_status; fi
-}
-
-cli_links() {
-  show_tun_links 0 "${1:-}"
-}
-
-cli_online() {
-  menu_online
-}
-
-cli_tune() {
-  local a=${1:-auto}
-  case $a in
-    auto | recommend)
-      tune_apply "$(tune_buf_mb)"
-      tune_nic
-      tune_overrides
-      ;;
-    8 | 16 | 32 | 64)
-      tune_apply "$a"
-      tune_nic
-      tune_overrides
-      ;;
-    nic) tune_nic ;;
-    show | status) tune_show ;;
-    reset | remove | off)
-      if [ -f "$TUNE_CONF" ]; then
-        rm -f "$TUNE_CONF"
-        ok "已删除 $TUNE_CONF（重启后恢复系统默认）"
-      else
-        inf "未找到 $TUNE_CONF"
-      fi
-      ;;
-    *)
-      err "未知调优参数：$a（可用 auto | 8 | 16 | 32 | 64 | nic | show | reset）"
-      return 1
-      ;;
-  esac
-}
-
-cli_ip() {
-  local want=${1:-}
-  if [ ! -f "$TUN_CFG" ] || [ "$(tun_mode)" != server ]; then
-    err "请先配置出口服务端"
-    return 1
-  fi
-  case $want in
-    ipv4 | 4) ipmode_apply ipv4 ;;
-    dual | both) ipmode_apply dual ;;
-    '')
-      kv "当前监听" "$(cget "$TUN_CFG" listen ':15300')"
-      kv "当前网段" "$(cget "$TUN_CFG" tun-addr '10.9.0.1/24')"
-      kv "当前模式" "$(ip_mode_text)"
-      ;;
-    *)
-      err "未知模式：$want（可用 ipv4 | dual）"
-      return 1
-      ;;
-  esac
-}
-
-cli_update() {
-  local latest=${1:-}
-  deps
-  refresh_ver
-  if [ -n "$latest" ]; then latest=${latest#v}; else latest=$(latest_tag) || latest=""; fi
-  if [ -z "$latest" ]; then
-    err "获取最新版本失败"
-    return 1
-  fi
-  say "当前版本：${XVER:-未安装} · 目标版本：$latest"
-  if [ "$latest" = "$XVER" ]; then
-    ok "已是最新版本 v$XVER"
-    return 0
-  fi
-  if core_install "$latest"; then apply_after_update; else return 1; fi
-}
-
-cli_rollback() {
-  local tmpd b
-  prev_ready || {
-    err "没有可回滚的上一版本"
-    return 1
-  }
-  tmpd=$(mktemp -d)
-  for b in "${BINS[@]}"; do
-    [ -f "$BIN_DIR/$b" ] && cp -p "$BIN_DIR/$b" "$tmpd/$b"
-  done
-  if restore_prev; then
-    for b in "${BINS[@]}"; do
-      [ -f "$tmpd/$b" ] && cp -p "$tmpd/$b" "$PREV_DIR/$b"
-    done
-    rm -rf "$tmpd"
-    write_units
-    apply_after_update
-    ok "已回滚到 v$XVER"
-  else
-    rm -rf "$tmpd"
-    err "回滚失败"
-    return 1
-  fi
-}
-
-cli_selfupdate() {
-  local url=https://raw.githubusercontent.com/xpeb/tools/main/tsubasa.sh tmp dst=$BIN_DIR/tsubasa.sh
-  tmp=$(mktemp) || return 1
-  if ! curl -fsSL -m 30 "$url" -o "$tmp"; then
-    err "下载失败：$url"
-    rm -f "$tmp"
-    return 1
-  fi
-  if ! bash -n "$tmp"; then
-    err "下载的脚本语法检查失败，已放弃"
-    rm -f "$tmp"
-    return 1
-  fi
-  if cmp -s "$tmp" "${BASH_SOURCE[0]}" 2>/dev/null; then
-    ok "当前脚本已是最新版本"
-    rm -f "$tmp"
-    return 0
-  fi
-  install -m 755 "$tmp" "$dst" 2>/dev/null || cp -f "$tmp" "$dst"
-  install -m 755 "$tmp" "$BIN_DIR/tsubasa" 2>/dev/null || true
-  rm -f "$tmp"
-  ok "已更新到 $dst"
-}
-
-cli_uninstall() {
-  if [ "${1:-}" = --yes ] || [ "${1:-}" = -y ]; then
-    uninstall_all
-    ok "已完全卸载"
-  else
-    err "非交互卸载需要 --yes（完全卸载）；交互式请用 menu"
-    return 1
-  fi
-}
-
-show_help() {
-  cat <<'EOF'
-tsubasa.sh — tsubasa 隧道管理脚本
-
-用法：tsubasa.sh [命令] [参数]
-
-命令：
-  menu                                   打开交互式管理菜单（默认）
-  status [--json]                        状态总览（--json 输出机器可读结果）
-  links [地址]                           输出 yamabiko 链接与 yamabiko.toml（默认用本机公网 IP）
-  online                                 查看在线客户端（-control 控制接口）
-  tune [auto|8|16|32|64|nic|show|reset]  系统网络调优
-  ip [ipv4|dual]                         tun-server IP 协议模式
-  update [版本号]                        更新内核到最新版或指定版本
-  rollback                               回滚到上一版本内核
-  self-update                            更新脚本自身
-  uninstall --yes                        完全卸载（服务 + 内核 + 配置 + 调优）
-  help                                   显示本帮助
-
-别名：link=links · sysctl=tune · upgrade=update · remove=uninstall
-EOF
+  rm -f /etc/sysctl.d/99-tsubasa.conf /var/log/tsubasa-*.log /run/tsubasa-*.pid /run/tsubasa-control.sock 2>/dev/null || true
 }
 
 # ── 主菜单 ──
@@ -4163,7 +3927,6 @@ menu_selfupdate() {
   fi
   install -m 755 "$tmp" /usr/local/bin/tsubasa.sh 2>/dev/null || cp -f "$tmp" /usr/local/bin/tsubasa.sh
   chmod 755 /usr/local/bin/tsubasa.sh 2>/dev/null || true
-  install -m 755 "$tmp" "$BIN_DIR/tsubasa" 2>/dev/null || true
   if [ -f "$0" ] && [ -w "$0" ] && [ "$0" != /usr/local/bin/tsubasa.sh ]; then
     cp -f "$tmp" "$0" 2>/dev/null || true
   fi
@@ -4210,40 +3973,6 @@ menu_main() {
 
 main() {
   trap on_int INT
-  local cmd=${1:-menu}
-  case $cmd in
-    -h | --help | help)
-      show_help
-      return 0
-      ;;
-    menu | status | link | links | online | tune | sysctl | ip | update | upgrade | rollback | self-update | uninstall | remove) shift || true ;;
-    *)
-      err "未知命令：$cmd（tsubasa.sh help 查看用法）"
-      return 1
-      ;;
-  esac
-  case $cmd in
-    link) cmd=links ;;
-    sysctl) cmd=tune ;;
-    upgrade) cmd=update ;;
-    remove) cmd=uninstall ;;
-  esac
-  if [ "$cmd" != menu ]; then
-    CLI=1
-    detect
-    case $cmd in
-      status) cli_status "$@" ;;
-      links) cli_links "$@" ;;
-      online) cli_online "$@" ;;
-      tune) cli_tune "$@" ;;
-      ip) cli_ip "$@" ;;
-      update) cli_update "$@" ;;
-      rollback) cli_rollback "$@" ;;
-      self-update) cli_selfupdate "$@" ;;
-      uninstall) cli_uninstall "$@" ;;
-    esac
-    return $?
-  fi
   [ -t 0 ] || {
     echo "请在终端中运行：bash $CORE_SCRIPT"
     exit 1
