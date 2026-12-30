@@ -274,10 +274,28 @@ pkg() {
   else apk add --no-cache "$@"; fi >/dev/null 2>&1
 }
 
+ensure_tun_dev() { # 尝试修复 /dev/net/tun 缺失（容器 / 精简系统）
+  [ -e /dev/net/tun ] && return 0
+  command -v modprobe >/dev/null 2>&1 && modprobe tun >/dev/null 2>&1
+  [ -e /dev/net/tun ] && return 0
+  if [ -d /dev/net ] || mkdir -p /dev/net 2>/dev/null; then
+    if grep -qw tun /proc/misc 2>/dev/null; then
+      if mknod /dev/net/tun c 10 200 2>/dev/null; then
+        chmod 666 /dev/net/tun
+        return 0
+      fi
+    fi
+  fi
+  return 1
+}
+
 deps() {
   local c need=0 pk=(curl tar ca-certificates iproute2 nftables openssl)
   for c in curl tar ip sha256sum nft sysctl openssl; do command -v "$c" >/dev/null 2>&1 || need=1; done
-  [ $need = 0 ] && return 0
+  if [ $need = 0 ]; then
+    ensure_tun_dev || true
+    return 0
+  fi
   if ! command -v sysctl >/dev/null 2>&1 && [ "$PM" = apt ]; then pk+=(procps); fi
   dim "安装依赖…"
   if ! pkg "${pk[@]}"; then
@@ -287,6 +305,7 @@ deps() {
     }
     warn "nftables / procps 安装失败：-firewall / -gateway 可能不可用"
   fi
+  ensure_tun_dev || true
 }
 
 has_v6_global() {
@@ -588,6 +607,19 @@ valid_ipv4_cidr() {
   [[ $p =~ ^[0-9]{1,2}$ ]] || return 1
   [ "$((10#$p))" -le 32 ] || return 1
   valid_ipv4 "${1%/*}"
+}
+
+valid_control() { # -control：unix:/绝对路径 或 回环 host:port，空=不用
+  local s=$1
+  [ -z "$s" ] && return 0
+  case $s in
+    unix:/*) [[ $s =~ ^unix:/[A-Za-z0-9_./-]+$ ]] ;;
+    *)
+      valid_hostport_one "$s" || return 1
+      case $s in 127.0.0.1:* | localhost:* | \[::1\]:*) return 0 ;; esac
+      return 1
+      ;;
+  esac
 }
 
 valid_duration() { [[ $1 =~ ^(0|[0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))$ ]]; }
@@ -1345,6 +1377,46 @@ ask_look() { # var prompt current
   fi
 }
 
+fw_allow_role() { # role：ufw / firewalld 自动放行监听端口（幂等）
+  local role=$1 cfg listen portpart protos p spec out msg='' fw_reload=0
+  case $role in
+    tun-server) cfg=$TUN_CFG ;;
+    server) cfg=$SRV_CFG ;;
+    middle) cfg=$MID_CFG ;;
+    *) return 0 ;;
+  esac
+  [ -f "$cfg" ] || return 0
+  listen=$(cget "$cfg" listen '')
+  [ -n "$listen" ] || return 0
+  portpart=${listen##*:}
+  case $portpart in
+    *-*) ;;
+    *) [[ $portpart =~ ^[0-9]+$ ]] || return 0 ;;
+  esac
+  protos=udp
+  case $(cget "$cfg" transport udp) in
+    auto | faketcp) protos="udp tcp" ;;
+  esac
+  if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q '^Status: active'; then
+    for p in $protos; do
+      spec=$portpart
+      case $portpart in *-*) spec=${portpart/-/:} ;; esac
+      out=$(ufw allow "$spec/$p" 2>&1) || continue
+      if ! printf '%s' "$out" | grep -qi 'skipping'; then msg+="ufw $spec/$p；"; fi
+    done
+  elif command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
+    for p in $protos; do
+      firewall-cmd --quiet --query-port="$portpart/$p" >/dev/null 2>&1 && continue
+      firewall-cmd --quiet --add-port="$portpart/$p" >/dev/null 2>&1 && fw_reload=1
+      firewall-cmd --quiet --permanent --add-port="$portpart/$p" >/dev/null 2>&1
+      msg+="firewalld $portpart/$p；"
+    done
+    if [ $fw_reload = 1 ]; then firewall-cmd --quiet --reload >/dev/null 2>&1 || true; fi
+  fi
+  if [ -n "$msg" ]; then ok "防火墙已自动放行：$msg"; fi
+  return 0
+}
+
 apply_cfg() { # role [prompt_start=0] [old_tun_mode]：校验 → 应用（失败回滚 .bak）
   local role=$1 prompt=${2:-0} oldmode=${3:-} svc cfg out was=0
   svc=$(role_svc "$role")
@@ -1382,6 +1454,7 @@ apply_cfg() { # role [prompt_start=0] [old_tun_mode]：校验 → 应用（失�
       ;;
   esac
   write_units
+  case $role in tun-server | server | middle) fw_allow_role "$role" ;; esac
   if [ $was = 1 ]; then
     if [ "$role" = tun-server ] && [ "$oldmode" = server ] && [ "$(tun_mode)" = server ]; then
       if tun_reload; then
@@ -1444,7 +1517,7 @@ apply_cfg() { # role [prompt_start=0] [old_tun_mode]：校验 → 应用（失�
 
 # ── 配置向导：tsubasa-tun 服务端 ──
 conf_tun_server() {
-  local listen tunaddr gw streams fec multi transport c2c maxrate usepeers looksite firewall pw
+  local listen tunaddr gw streams fec multi transport c2c maxrate usepeers looksite firewall pw control
   local oldmode cfg oldpw
   oldmode=$(tun_mode)
   cfg=$TUN_CFG
@@ -1496,6 +1569,12 @@ conf_tun_server() {
     if [ -z "$looksite" ] || valid_hostport_one "$looksite"; then break; fi
     bad "格式无效，例如 www.example.org:443"
   done
+  while :; do
+    ask control "本地控制接口（-control，unix:/run/tsubasa-control.sock 或 127.0.0.1:9301，- 清除）" "$(cget "$cfg" control 'unix:/run/tsubasa-control.sock')"
+    [ "$control" = "-" ] && control=""
+    valid_control "$control" && break
+    bad "格式无效：unix:/绝对路径 或 127.0.0.1:端口"
+  done
   [ "$(cbool "$cfg" firewall true)" = 1 ] && firewall=y || firewall=n
   yn "自动管理本机防火墙规则（-firewall）？" "$firewall" && firewall=1 || firewall=0
   if [ $usepeers = 1 ]; then
@@ -1519,6 +1598,7 @@ conf_tun_server() {
   set_bool "$cfg" client-to-client "$c2c"
   set_str "$cfg" max-rate "$maxrate"
   set_str "$cfg" look-site "$looksite"
+  set_str "$cfg" control "$control"
   set_bool "$cfg" firewall "$firewall"
   if [ $usepeers = 1 ]; then
     toml_set "$cfg" peers "$(tq "$PEERS_CFG")"
@@ -2263,34 +2343,73 @@ menu_peers() {
 }
 
 # ── 生成 yamabiko 链接 ──
-show_tun_links() { # [$1=1 强制带 -peers]
-  local host out extra=() srv
+show_tun_links() { # [$1=1 用 -peers 逐客户端生成]
+  local host out out6 srv extra=() portpart
   [ -f "$TUN_CFG" ] || {
-    err "尚未配置 tsubasa-tun"
+    err "尚未配置 tun.toml"
     return 1
   }
-  [ "$(tun_mode)" = server ] || {
-    err "仅服务端模式可生成 yamabiko 链接"
+  if [ "$(tun_mode)" != server ]; then
+    err "当前 tun.toml 不是服务端模式"
     return 1
-  }
-  if [ "${1:-0}" = 1 ] && [ -f "$PEERS_CFG" ]; then
-    extra=(-peers "$PEERS_CFG")
   fi
   get_ip
   srv=${IP4:-${IP6:-example.com}}
-  ask host "客户端访问服务端的地址（域名或 IP）" "$srv"
+  ask host "客户端访问服务端的地址（域名或 IP，用 -link 生成）" "$srv"
   [ -n "$host" ] || return 1
-  out=$("$BIN_DIR/tsubasa-tun" -config "$TUN_CFG" "${extra[@]}" -link "$host" 2>&1) || {
-    err "生成失败"
+  if [ "${1:-0}" = 1 ]; then extra=(-peers); fi
+  if ! out=$("$BIN_DIR/tsubasa-tun" -config "$TUN_CFG" "${extra[@]}" -link "$host" 2>&1); then
+    err "生成链接失败"
     printf '%s\n' "$out" | pipe_say
     return 1
-  }
+  fi
   rule
   printf '%s\n' "$out" | pipe_say
+  if [ "${1:-0}" = 0 ] && [ -n "$IP4" ] && [ -n "$IP6" ] && [ "$host" = "$IP4" ]; then
+    if out6=$("$BIN_DIR/tsubasa-tun" -config "$TUN_CFG" -link "$IP6" 2>&1); then
+      say "${D}IPv6 备用链接：${N}"
+      printf '%s\n' "$out6" | pipe_say
+    fi
+  fi
   rule
-  inf "把链接粘贴到 yamabiko 面板；链接含密码，请勿公开"
-  [ "$(cbool "$TUN_CFG" streams false)" = 1 ] || warn "服务端未启用 streams，yamabiko 的 TCP 将走包模式（较慢）"
-  return 0
+  [ "${1:-0}" = 0 ] || return 0
+  if [ -n "$(cget "$TUN_CFG" peers '')" ]; then
+    say "${D}已启用 peers 名单：每个客户端用自己的密码（上面逐条对应），无共享密码${N}"
+    return 0
+  fi
+  tun_show_yamabiko "$host"
+}
+
+tun_show_yamabiko() { # host：输出 yamabiko.toml 参考配置
+  local host=$1 pw transport paths look lookname obfs fec v6=0 listen portpart
+  pw=$(cget "$TUN_CFG" password '')
+  [ -n "$pw" ] || return 0
+  listen=$(cget "$TUN_CFG" listen ':15300')
+  portpart=${listen##*:}
+  transport=$(cget "$TUN_CFG" transport udp)
+  [ "$transport" = auto ] && transport=faketcp-auto
+  paths=$(cget "$TUN_CFG" paths 4)
+  look=$(cget "$TUN_CFG" look '')
+  lookname=$(cget "$TUN_CFG" look-name '')
+  obfs=$(cbool "$TUN_CFG" obfs false)
+  fec=$(cbool "$TUN_CFG" fec false)
+  case $(cget "$TUN_CFG" tun-addr '') in *:*) v6=1 ;; esac
+  say ""
+  say "${D}── yamabiko.toml 参考（手动配置 yamabiko 客户端时用）──${N}"
+  printf 'password = "%s"\n' "$pw" | pipe_say
+  printf 'exits = ["vps=%s:%s"]\n' "$host" "$portpart" | pipe_say
+  printf 'tun-addr = "10.9.0.2/24"\n' | pipe_say
+  printf 'transport = "%s"\n' "$transport" | pipe_say
+  printf 'paths = %s\n' "$paths" | pipe_say
+  if [ -n "$look" ]; then
+    printf 'look = "%s"\n' "$look" | pipe_say
+    [ -n "$lookname" ] && printf 'look-name = "%s"\n' "$lookname" | pipe_say
+  elif [ "$obfs" = 1 ]; then
+    printf '[obfs]\nenabled = true\n' | pipe_say
+  fi
+  [ "$fec" = 1 ] && printf '[fec]\nenabled = true\n' | pipe_say
+  [ "$v6" = 1 ] && printf '[route]\nipv6 = "tunnel"\n' | pipe_say
+  say "${D}提示：tun-addr 按服务端网段改成自己的地址（如 10.9.0.2/24）${N}"
 }
 
 # ── 查看 / 编辑配置 ──
@@ -2981,6 +3100,85 @@ edit_cfg_menu() { # role：逐项修改配置
 }
 
 # ── 角色菜单 ──
+menu_online() { # tun-server：通过 -control 查看在线客户端
+  local ctl out
+  if [ ! -f "$TUN_CFG" ] || [ "$(tun_mode)" != server ]; then
+    err "当前不是服务端模式"
+    return 1
+  fi
+  ctl=$(cget "$TUN_CFG" control '')
+  if [ -z "$ctl" ]; then
+    err "未配置 -control，无法查询在线客户端"
+    inf "可在「修改配置（逐项）→ 服务端选项 → 控制接口」中设置，如 unix:/run/tsubasa-control.sock"
+    return 1
+  fi
+  if ! is_up tsubasa-tun; then
+    err "服务未运行"
+    return 1
+  fi
+  screen "在线客户端（control）"
+  case $ctl in
+    unix:*) out=$(curl -s -m 3 --unix-socket "${ctl#unix:}" http://localhost/v1/users 2>&1) ;;
+    *) out=$(curl -s -m 3 "http://$ctl/v1/users" 2>&1) ;;
+  esac
+  if [ -z "$out" ]; then
+    err "查询失败（接口无响应，检查服务日志）"
+  else
+    printf '%s\n' "$out" | pipe_say
+  fi
+  say "${D}接口 $ctl：GET /v1/users、/v1/flows；POST /v1/reload 让服务重新读取 peers${N}"
+}
+
+menu_ipmode() { # tun-server：切换 IPv4 / 双栈
+  local l a portpart v4list v6list newl newa c
+  if [ ! -f "$TUN_CFG" ] || [ "$(tun_mode)" != server ]; then
+    err "请先配置出口服务端"
+    return 1
+  fi
+  l=$(cget "$TUN_CFG" listen ':15300')
+  a=$(cget "$TUN_CFG" tun-addr '10.9.0.1/24')
+  portpart=${l##*:}
+  v4list=''
+  v6list=''
+  local x
+  local IFS=,
+  for x in $a; do
+    case $x in *:*) v6list+="${v6list:+,}$x" ;; *) v4list+="${v4list:+,}$x" ;; esac
+  done
+  unset IFS
+  screen "IP 协议模式"
+  kv "当前监听" "$l"
+  kv "当前网段" "$a"
+  kv "当前模式" "$(ip_mode_text)"
+  item 1 "仅 IPv4（监听 0.0.0.0:${portpart}，网段 ${v4list:-10.9.0.1/24}）"
+  item 2 "双栈 IPv4 + IPv6（监听 :${portpart}，网段 ${v4list:-10.9.0.1/24}${v6list:+,$v6list}）"
+  sel c
+  case $c in
+    1)
+      newl="0.0.0.0:$portpart"
+      newa=${v4list:-10.9.0.1/24}
+      ;;
+    2)
+      newl=":$portpart"
+      newa=${v4list:-10.9.0.1/24}
+      [ -n "$v6list" ] && newa="$newa,$v6list" || newa="$newa,fd09::1/64"
+      ;;
+    *) return 0 ;;
+  esac
+  if [ "$newl" = "$l" ] && [ "$newa" = "$a" ]; then
+    inf "已是该模式，无需修改"
+    return 0
+  fi
+  kv "新监听" "$newl"
+  kv "新网段" "$newa"
+  yn "应用并重启服务？" y || return 0
+  cfg_backup "$TUN_CFG"
+  toml_set "$TUN_CFG" listen "$(tq "$newl")"
+  toml_set "$TUN_CFG" tun-addr "$(tq "$newa")"
+  apply_cfg tun-server 0 server || return 1
+  inf "客户端链接/peers 里的地址请按新网段核对"
+}
+
 role_menu() {
   local role=$1 svc c cfg
   svc=$(role_svc "$role")
@@ -3001,7 +3199,9 @@ role_menu() {
     if [ "$role" = tun-server ]; then
       item 5 "生成 yamabiko 链接"
       item 6 "客户端名单 peers"
-      item 7 "服务管理（启动/停止/重启/日志）"
+      item 7 "在线客户端（control）"
+      item 8 "IP 协议模式（IPv4 / 双栈）"
+      item 9 "服务管理（启动/停止/重启/日志）"
     else
       item 5 "服务管理（启动/停止/重启/日志）"
     fi
@@ -3043,7 +3243,19 @@ role_menu() {
       6)
         if [ "$role" = tun-server ]; then menu_peers; fi
         ;;
-      7) svc_menu "$svc" ;;
+      7)
+        if [ "$role" = tun-server ]; then
+          menu_online
+          pause
+        fi
+        ;;
+      8)
+        if [ "$role" = tun-server ]; then
+          menu_ipmode
+          pause
+        fi
+        ;;
+      9) svc_menu "$svc" ;;
       0) return ;;
       *) err "无效选择" ;;
     esac
@@ -3293,7 +3505,7 @@ menu_uninstall() {
         remove_units
         remove_bins
         rm -rf "$DIR"
-        rm -f /etc/sysctl.d/99-tsubasa.conf /var/log/tsubasa-*.log /run/tsubasa-*.pid 2>/dev/null || true
+        rm -f /etc/sysctl.d/99-tsubasa.conf /var/log/tsubasa-*.log /run/tsubasa-*.pid /run/tsubasa-control.sock 2>/dev/null || true
         ok "已完全卸载"
         pause
         ;;
@@ -3304,35 +3516,198 @@ menu_uninstall() {
 }
 
 # ── 系统优化 ──
+TUNE_CONF=/etc/sysctl.d/99-tsubasa.conf
+
+human_bytes() { awk -v b="${1:-0}" 'BEGIN{ if (b>=1048576) printf "%d MB", b/1048576; else if (b>=1024) printf "%d KB", b/1024; else print b+0 }'; }
+
+detect_wan_iface() {
+  local dev
+  dev=$(ip -4 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
+  [ -n "$dev" ] || dev=$(ip -6 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
+  [ -n "$dev" ] && [ "$dev" != lo ] && [ -d "/sys/class/net/$dev" ] && printf '%s' "$dev"
+}
+
+tune_buf_mb() { # 按内存推荐 UDP 缓冲档位（MB）
+  local m
+  m=$(awk '/MemTotal/{print int($2/1024)}' /proc/meminfo 2>/dev/null)
+  m=${m:-2048}
+  if [ "$m" -lt 1024 ]; then
+    printf '8'
+  elif [ "$m" -lt 4096 ]; then
+    printf '16'
+  elif [ "$m" -lt 16384 ]; then
+    printf '32'
+  else printf '64'; fi
+}
+
+tune_write() { # mb：生成 sysctl 配置
+  local mb=$1 bytes tmp
+  bytes=$((mb * 1024 * 1024))
+  tmp=$(mktemp) || return 1
+  {
+    printf '# tsubasa 网络调优（由 tsubasa.sh 生成；删除本文件并重启即可恢复系统默认）\n'
+    printf 'net.core.rmem_max = %s\nnet.core.wmem_max = %s\n' "$bytes" "$bytes"
+    if [ "$mb" -le 8 ]; then
+      printf 'net.core.rmem_default = 262144\nnet.core.wmem_default = 262144\n'
+      printf 'net.core.udp_rmem_min = 8192\nnet.core.udp_wmem_min = 8192\n'
+    else
+      printf 'net.core.rmem_default = 1048576\nnet.core.wmem_default = 1048576\n'
+      printf 'net.core.udp_rmem_min = 16384\nnet.core.udp_wmem_min = 16384\n'
+      printf 'net.core.netdev_max_backlog = 16384\nnet.core.netdev_budget = 600\n'
+      printf 'net.core.somaxconn = 8192\n'
+      printf 'net.ipv4.tcp_rmem = 4096 131072 33554432\nnet.ipv4.tcp_wmem = 4096 65536 33554432\n'
+      printf 'net.ipv4.tcp_mtu_probing = 1\nnet.ipv4.tcp_slow_start_after_idle = 0\n'
+      printf 'net.ipv4.tcp_fastopen = 3\nnet.ipv4.tcp_notsent_lowat = 131072\n'
+    fi
+    printf 'net.core.default_qdisc = fq\nnet.ipv4.tcp_congestion_control = bbr\n'
+    printf 'net.ipv4.ip_forward = 1\nnet.ipv6.conf.all.forwarding = 1\n'
+    printf 'net.ipv6.conf.all.accept_ra = 2\nnet.ipv6.conf.default.accept_ra = 2\n'
+    printf 'net.ipv4.tcp_syncookies = 1\nnet.ipv4.tcp_rfc1337 = 1\n'
+    printf 'net.ipv4.conf.all.accept_redirects = 0\nnet.ipv4.conf.default.accept_redirects = 0\n'
+    printf 'net.ipv4.conf.all.accept_source_route = 0\nnet.ipv4.conf.default.accept_source_route = 0\n'
+    printf 'net.ipv4.tcp_fin_timeout = 15\nfs.file-max = 1048576\n'
+    printf 'net.ipv4.ip_local_port_range = 32768 65535\n'
+    if [ -f /proc/sys/net/netfilter/nf_conntrack_max ]; then
+      printf 'net.netfilter.nf_conntrack_max = 262144\n'
+      printf 'net.netfilter.nf_conntrack_tcp_timeout_established = 3600\n'
+      printf 'net.netfilter.nf_conntrack_udp_timeout = 60\n'
+      printf 'net.netfilter.nf_conntrack_udp_timeout_stream = 180\n'
+    fi
+  } >"$tmp"
+  mkdir -p /etc/sysctl.d
+  install -m 644 "$tmp" "$TUNE_CONF" && rm -f "$tmp"
+}
+
+tune_apply() { # mb
+  local out
+  tune_write "$1" || {
+    err "写入 $TUNE_CONF 失败"
+    return 1
+  }
+  if command -v sysctl >/dev/null 2>&1; then
+    out=$(sysctl -p "$TUNE_CONF" 2>&1)
+    if printf '%s' "$out" | grep -qiE 'cannot stat|invalid|error'; then
+      warn "部分参数未被内核接受（已跳过）："
+      printf '%s\n' "$out" | grep -iE 'cannot stat|invalid|error' | head -n 5 | pipe_say
+    fi
+  else
+    warn "未找到 sysctl，配置已写入但未立即生效"
+  fi
+  ok "已应用网络调优（UDP 缓冲上限 ${1} MB，含 BBR/fq、转发、安全加固）"
+}
+
+tune_nic() { # 网卡加速：fq 队列 + offload
+  local iface
+  iface=$(detect_wan_iface)
+  if [ -z "$iface" ]; then
+    warn "未找到默认路由网卡，跳过网卡调优"
+    return 1
+  fi
+  kv "默认路由网卡" "$iface"
+  if command -v tc >/dev/null 2>&1; then
+    if tc qdisc replace dev "$iface" root fq >/dev/null 2>&1; then
+      ok "已设置 $iface 队列为 fq"
+    else
+      warn "tc 设置 fq 失败（内核可能未启用 sch_fq）"
+    fi
+  else
+    inf "未安装 tc（iproute2），跳过 fq 队列"
+  fi
+  if command -v ethtool >/dev/null 2>&1; then
+    ethtool -K "$iface" tx-udp-segmentation on rx-udp-gro-forwarding on tso on gso on gro on tx-checksumming on >/dev/null 2>&1 || true
+    ethtool -G "$iface" rx 4096 tx 4096 >/dev/null 2>&1 || true
+    ok "已开启 $iface 的 GSO/GRO/UDP GSO/GRO 与较大环形缓冲"
+  else
+    inf "未安装 ethtool，跳过网卡 offload（可安装 ethtool 后重试）"
+  fi
+}
+
+tune_summary() {
+  kv "UDP 缓冲上限" "$(human_bytes "$(cat /proc/sys/net/core/rmem_max 2>/dev/null || echo 0)") / $(human_bytes "$(cat /proc/sys/net/core/wmem_max 2>/dev/null || echo 0)")"
+  kv "拥塞控制 / 默认队列" "$(cat /proc/sys/net/ipv4/tcp_congestion_control 2>/dev/null || echo '?') / $(cat /proc/sys/net/core/default_qdisc 2>/dev/null || echo '?')"
+  kv "IPv4 转发" "$(cat /proc/sys/net/ipv4/ip_forward 2>/dev/null || echo '?')"
+  if [ -f "$TUNE_CONF" ]; then kv "配置文件" "$TUNE_CONF"; else kv "配置文件" "未写入（当前为系统默认）"; fi
+}
+
+tune_show() {
+  local k v
+  for k in net.core.rmem_max net.core.wmem_max net.core.rmem_default net.core.wmem_default \
+    net.core.udp_rmem_min net.core.udp_wmem_min net.core.netdev_max_backlog net.core.somaxconn \
+    net.ipv4.tcp_rmem net.ipv4.tcp_wmem net.ipv4.tcp_congestion_control net.core.default_qdisc \
+    net.ipv4.ip_forward net.ipv6.conf.all.forwarding net.ipv4.tcp_syncookies \
+    net.ipv4.ip_local_port_range fs.file-max net.netfilter.nf_conntrack_max; do
+    [ -f "/proc/sys/${k//.//}" ] || continue
+    v=$(cat "/proc/sys/${k//.//}" 2>/dev/null)
+    kv "$k" "$v"
+  done
+  if command -v tc >/dev/null 2>&1; then
+    local iface
+    iface=$(detect_wan_iface)
+    [ -n "$iface" ] && kv "网卡队列（$iface）" "$(tc qdisc show dev "$iface" 2>/dev/null | head -n 1)"
+  fi
+}
+
+tune_overrides() {
+  local f out=''
+  for f in /etc/sysctl.conf /etc/sysctl.d/*.conf; do
+    [ -f "$f" ] || continue
+    [ "$f" = "$TUNE_CONF" ] && continue
+    if grep -qE '^[[:space:]]*(net\.core\.(rmem_max|wmem_max|default_qdisc)|net\.ipv4\.tcp_congestion_control)[[:space:]]*=' "$f" 2>/dev/null; then
+      out+="$f "
+    fi
+  done
+  if [ -n "$out" ]; then
+    warn "以下文件也设置了相同参数，按加载顺序可能覆盖本配置：$out"
+  fi
+  return 0
+}
+
 menu_tune() {
-  local c rmem wmem conf=/etc/sysctl.d/99-tsubasa.conf
+  local c mb
   while :; do
-    screen "系统优化"
-    rmem=$(cat /proc/sys/net/core/rmem_max 2>/dev/null || echo "?")
-    wmem=$(cat /proc/sys/net/core/wmem_max 2>/dev/null || echo "?")
-    kv "net.core.rmem_max" "$rmem"
-    kv "net.core.wmem_max" "$wmem"
-    inf "丢包链路上建议 UDP 缓冲 4-8 MB；tsubasa 启动时也会给出提示"
-    item 1 "设置 UDP 缓冲为 8 MB（写入 $conf）"
-    item 2 "删除 tsubasa 的 sysctl 配置"
+    screen "系统优化（内核网络调优）"
+    tune_summary
+    item 1 "应用推荐调优（自动档 $(tune_buf_mb) MB：BBR/fq + 转发 + 安全加固）"
+    item 2 "自定义 UDP 缓冲大小（8 / 16 / 32 / 64 MB）"
+    item 3 "网卡加速（fq 队列 + GSO/GRO/UDP GSO/GRO）"
+    item 4 "查看当前生效值"
+    item 5 "移除调优配置"
     sel c
     case $c in
       1)
-        mkdir -p /etc/sysctl.d
-        printf 'net.core.rmem_max = 8388608\nnet.core.wmem_max = 8388608\n' >"$conf"
-        if sysctl -p "$conf" >/dev/null 2>&1 || { sysctl -w net.core.rmem_max=8388608 >/dev/null 2>&1 && sysctl -w net.core.wmem_max=8388608 >/dev/null 2>&1; }; then
-          ok "已设置为 8 MB"
-        else
-          err "sysctl 应用失败"
-        fi
+        tune_apply "$(tune_buf_mb)"
+        tune_nic
+        tune_overrides
         pause
         ;;
       2)
-        if [ -f "$conf" ]; then
-          rm -f "$conf"
-          ok "已删除 $conf（重启后恢复系统默认值）"
+        choose mb "选择 UDP 缓冲上限" "8 MB（小内存 / 低配）" "16 MB（默认）" "32 MB（较高带宽）" "64 MB（高带宽 / 多客户端）" || continue
+        case $mb in
+          1) mb=8 ;;
+          2) mb=16 ;;
+          3) mb=32 ;;
+          4) mb=64 ;;
+        esac
+        tune_apply "$mb"
+        tune_nic
+        tune_overrides
+        pause
+        ;;
+      3)
+        tune_nic
+        pause
+        ;;
+      4)
+        screen "当前生效值"
+        tune_show
+        pause
+        ;;
+      5)
+        if [ -f "$TUNE_CONF" ]; then
+          rm -f "$TUNE_CONF"
+          ok "已删除 $TUNE_CONF（重启后恢复系统默认；如需立即恢复可执行 sysctl --system）"
         else
-          inf "未找到 $conf"
+          inf "未找到 $TUNE_CONF"
         fi
         pause
         ;;
@@ -3371,6 +3746,109 @@ role_line() { # num role label
   printf ' %s%s\n' "$st" "${info:+ ${D}· $info${N}}"
 }
 
+ip_mode_text() { # 当前 IP 协议模式（tun-server / tun-client）
+  local addr listen host v6=0
+  [ -f "$TUN_CFG" ] || {
+    printf '未配置'
+    return 0
+  }
+  addr=$(cget "$TUN_CFG" tun-addr '')
+  listen=$(cget "$TUN_CFG" listen '')
+  host=${listen%:*}
+  [[ $addr == *:* ]] && v6=1
+  if [ "$(tun_mode)" = server ]; then
+    if [ "$host" = "[::]" ]; then
+      if [ $v6 = 1 ]; then printf '双栈（监听 [::]）'; else printf '仅 IPv6 监听'; fi
+    elif [ "$host" = "0.0.0.0" ]; then
+      printf '仅 IPv4（监听 0.0.0.0）'
+    else
+      if [ $v6 = 1 ]; then printf '双栈'; else printf '仅 IPv4'; fi
+    fi
+  else
+    if [ $v6 = 1 ]; then printf '双栈（含 IPv6 地址）'; else printf '仅 IPv4'; fi
+  fi
+}
+
+fw_status_text() {
+  if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q '^Status: active'; then
+    printf 'ufw 已启用'
+  elif command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
+    printf 'firewalld 运行中'
+  elif command -v nft >/dev/null 2>&1; then
+    printf 'nftables（无 ufw/firewalld）'
+  else
+    printf '未检测到'
+  fi
+}
+
+menu_status() {
+  local role svc st line r
+  screen "状态总览"
+  get_ip
+  kv "内核版本" "tsubasa $(core_version 2>/dev/null | sed 's/^$/未知/')"
+  kv "公网地址" "IPv4 ${IP4:-—} · IPv6 ${IP6:-—}"
+  kv "IP 协议模式" "$(ip_mode_text)"
+  hr
+  for role in tun-server tun-client server client middle; do
+    svc=$(role_svc "$role")
+    if role_configured "$role"; then
+      if is_up "$svc"; then st="${G}运行中${N}"; else st="${Y}已停止${N}"; fi
+      case $role in
+        tun-server) line="$(cget "$TUN_CFG" listen '') · $(cget "$TUN_CFG" transport udp)" ;;
+        tun-client) line="$(cget "$TUN_CFG" server '')$(cget "$TUN_CFG" via '')" ;;
+        server) line="$(cget "$SRV_CFG" listen '') → $(cget "$SRV_CFG" upstream '')" ;;
+        client) line="$(cget "$CLI_CFG" listen '') → $(cget "$CLI_CFG" server '')" ;;
+        middle) line="$(cget "$MID_CFG" listen '') → $(cget "$MID_CFG" next '')" ;;
+      esac
+      kv "$(role_name "$role")" "$st ${D}· $line${N}"
+    else
+      kv "$(role_name "$role")" "${D}未配置${N}"
+    fi
+  done
+  hr
+  kv "UDP 缓冲上限" "$(human_bytes "$(cat /proc/sys/net/core/rmem_max 2>/dev/null || echo 0)")"
+  kv "拥塞控制 / 队列" "$(cat /proc/sys/net/ipv4/tcp_congestion_control 2>/dev/null || echo '?') / $(cat /proc/sys/net/core/default_qdisc 2>/dev/null || echo '?')"
+  kv "防火墙" "$(fw_status_text)"
+  r=0
+  if command -v nft >/dev/null 2>&1; then r=$(nft list tables 2>/dev/null | grep -c tsubasa || true); fi
+  kv "nft 表（tsubasa）" "$r 个"
+  if [ -f "$TUNE_CONF" ]; then kv "调优配置" "$TUNE_CONF"; fi
+  pause
+}
+
+menu_selfupdate() {
+  local url=https://raw.githubusercontent.com/xpeb/tools/main/tsubasa.sh tmp
+  screen "更新脚本"
+  tmp=$(mktemp) || return 1
+  if ! curl -fsSL -m 30 "$url" -o "$tmp"; then
+    err "下载失败：$url"
+    rm -f "$tmp"
+    pause
+    return 1
+  fi
+  if ! bash -n "$tmp"; then
+    err "下载的脚本语法检查失败，已放弃"
+    rm -f "$tmp"
+    pause
+    return 1
+  fi
+  if cmp -s "$tmp" "${BASH_SOURCE[0]}" 2>/dev/null; then
+    ok "当前脚本已是最新版本"
+    rm -f "$tmp"
+    pause
+    return 0
+  fi
+  install -m 755 "$tmp" /usr/local/bin/tsubasa.sh 2>/dev/null || cp -f "$tmp" /usr/local/bin/tsubasa.sh
+  chmod 755 /usr/local/bin/tsubasa.sh 2>/dev/null || true
+  if [ -f "$0" ] && [ -w "$0" ] && [ "$0" != /usr/local/bin/tsubasa.sh ]; then
+    cp -f "$tmp" "$0" 2>/dev/null || true
+  fi
+  rm -f "$tmp"
+  ok "已更新到 /usr/local/bin/tsubasa.sh（$(wc -l </usr/local/bin/tsubasa.sh | tr -d ' ') 行）"
+  if yn "立即用新版本重新进入菜单？" y; then exec bash /usr/local/bin/tsubasa.sh; fi
+  pause
+}
+
 menu_main() {
   local c
   while :; do
@@ -3382,9 +3860,11 @@ menu_main() {
     role_line 5 middle "中继节点"
     hr
     item 6 "服务管理"
-    item 7 "更新内核 / 版本"
-    item 8 "系统优化（UDP 缓冲）"
-    item 9 "卸载" "$R"
+    item 7 "状态总览"
+    item 8 "更新内核 / 版本"
+    item 9 "系统优化（内核网络调优）"
+    item 10 "更新脚本"
+    item 11 "卸载" "$R"
     sel c 退出
     case $c in
       1) role_menu tun-server ;;
@@ -3393,9 +3873,11 @@ menu_main() {
       4) role_menu client ;;
       5) role_menu middle ;;
       6) menu_services ;;
-      7) menu_update ;;
-      8) menu_tune ;;
-      9) menu_uninstall ;;
+      7) menu_status ;;
+      8) menu_update ;;
+      9) menu_tune ;;
+      10) menu_selfupdate ;;
+      11) menu_uninstall ;;
       0) exit 0 ;;
       *) err "无效选择" ;;
     esac
