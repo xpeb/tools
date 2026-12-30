@@ -36,7 +36,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/xpeb/tools/main/vps.sh)     
 
 | 脚本 | 功能 |
 | :--- | :--- |
-| **tsubasa.sh** | tsubasa 抗丢包 UDP 隧道：出口服务端（yamabiko / VPN 服务端，`-streams`）· VPN 客户端（`tsubasa-tun`）· 单应用 UDP 转发（`tsubasa-server` / `tsubasa-client`）· 中继节点（`tsubasa-middle`）· 一键最佳配置（QUIC 伪装 / 多端口跳跃 / 标准预设，自动调优、链接与客户端链接导入）· 配置向导与逐项修改（全部参数）· yamabiko 链接（含 yamabiko.toml 参考）与客户端名单（peers.toml，可逐项编辑/改名）· 在线客户端（-control）· IP 协议模式切换 · 状态总览 · 系统调优（BBR/fq、TCP/UDP 大缓冲、协议栈与 conntrack、IPv6 转发与安全加固、网卡 offload，可移除）· 防火墙自动放行 · 发布签名校验 · 非 root 运行 · 内核/脚本更新与回滚 |
+| **tsubasa.sh** | tsubasa 抗丢包 UDP 隧道：出口服务端（yamabiko / VPN 服务端，`-streams`）· VPN 客户端（`tsubasa-tun`）· 单应用 UDP 转发（`tsubasa-server` / `tsubasa-client`）· 中继节点（`tsubasa-middle`）· 一键最佳配置（QUIC 伪装 / 多端口跳跃 / 标准 / Fake-TCP 预设，自动调优、链接与客户端链接导入）· look=quic/tls 伪装与 -server-ports 端口列表· 配置向导与逐项修改（全部参数）· yamabiko 链接（含 yamabiko.toml 参考）与客户端名单（peers.toml，可逐项编辑/改名）· 在线客户端（-control）· IP 协议模式切换 · 状态总览 · 系统调优（BBR/fq、TCP/UDP 大缓冲、协议栈与 conntrack、IPv6 转发与安全加固、网卡 offload、低内存 swap，可移除）· 防火墙自动放行 · 发布签名校验 · 非 root 运行 · 内核/脚本更新与回滚 |
 
 > `tsubasa-server` / `tsubasa-client` 只用于单个应用的 UDP（如 WireGuard、游戏），不做 TCP 加速；需要 TCP 走流模式时用 `tsubasa-tun`（服务端 `-streams`）+ yamabiko 客户端。
 >

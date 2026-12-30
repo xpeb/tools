@@ -641,10 +641,22 @@ valid_control() { # 校验控制接口：unix:/绝对路径 或 回环 host:port
 
 valid_duration() { [[ $1 =~ ^(0|[0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))$ ]]; } # 校验时长（0 或 30s/2m/1h）
 valid_domain() { [[ $1 =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]]; }    # 校验域名
-valid_ifname() { [[ $1 =~ ^[A-Za-z0-9_.-]{1,15}$ ]]; }                       # 校验网卡名
-valid_rate() { [[ $1 =~ ^[0-9]+[kKmMgG]?$ ]]; }                              # 校验速率（如 100M）
-valid_window() { [[ $1 =~ ^(auto|none|[0-9]+-[0-9]+)$ ]]; }                  # 校验丢包窗口（auto/none/LO-HI）
-valid_nospace() { [[ $1 != *[[:space:]]* ]]; }                               # 校验不含空白
+valid_domain_list() {                                                        # 校验逗号分隔的域名列表（-look-name 可多个）
+  local x parts
+  IFS=, read -ra parts <<<"$1"
+  [ ${#parts[@]} -ge 1 ] || return 1
+  for x in "${parts[@]}"; do valid_domain "$x" || return 1; done
+}
+valid_port_list() { # 校验逗号分隔的端口列表（如 443,8443）
+  local x parts
+  IFS=, read -ra parts <<<"$1"
+  [ ${#parts[@]} -ge 1 ] || return 1
+  for x in "${parts[@]}"; do [[ $x =~ ^[0-9]{1,5}$ ]] && [ "$x" -ge 1 ] && [ "$x" -le 65535 ] || return 1; done
+}
+valid_ifname() { [[ $1 =~ ^[A-Za-z0-9_.-]{1,15}$ ]]; }      # 校验网卡名
+valid_rate() { [[ $1 =~ ^[0-9]+[kKmMgG]?$ ]]; }             # 校验速率（如 100M）
+valid_window() { [[ $1 =~ ^(auto|none|[0-9]+-[0-9]+)$ ]]; } # 校验丢包窗口（auto/none/LO-HI）
+valid_nospace() { [[ $1 != *[[:space:]]* ]]; }              # 校验不含空白
 
 valid_host() { # 校验主机名或 IP
   local h=$1
@@ -1391,11 +1403,26 @@ ask_transport() { # 传输方式选择（参数：变量 提示 当前值）
   fi
 }
 
+warn_blocked_look_site() { # 伪装站点 SNI 提示（参数：host:port）
+  local host=${1%:*}
+  host=$(printf '%s' "$host" | tr '[:upper:]' '[:lower:]')
+  case $host in
+    www.google.com | google.com | www.youtube.com | youtube.com | www.facebook.com | facebook.com)
+      warn "伪装站点 $1 的 SNI 在部分审查网络会被直接丢弃并短时封锁端口，建议改用 www.fastly.com:443、developer.mozilla.org:443 或 www.bing.com:443"
+      ;;
+  esac
+}
+
 ask_look() { # 线路外观选择（参数：变量 提示 当前值）
   local _cur=${3:-} _c=1
   [ "$_cur" = quic ] && _c=2
-  if choose _c "$2" "无（仅 -obfs 混淆）" "quic（模拟浏览器 HTTP/3 连接）"; then
-    if [ "$_c" = 2 ]; then printf -v "$1" '%s' quic; else printf -v "$1" '%s' ""; fi
+  [ "$_cur" = tls ] && _c=3
+  if choose _c "$2" "无（仅 -obfs 混淆）" "quic（模拟浏览器 HTTP/3，UDP）" "tls（模拟 TLS 握手，需 Fake-TCP）"; then
+    case $_c in
+      2) printf -v "$1" '%s' quic ;;
+      3) printf -v "$1" '%s' tls ;;
+      *) printf -v "$1" '%s' "" ;;
+    esac
   else
     printf -v "$1" '%s' "$_cur"
   fi
@@ -1429,15 +1456,15 @@ ask_look_block() { # cfg look_var obfs_var lookname_var：look/obfs 互斥并询
   local _cfg=$1 _look _obfs _ln
   _obfs=${!3}
   ask_look _look "线路外观（-look）" "$(cget "$_cfg" look '')"
-  if [ "$_look" = quic ] && [ "$_obfs" = 1 ]; then
+  if [ -n "$_look" ] && [ "$_obfs" = 1 ]; then
     _obfs=0
-    inf "look=quic 取代 obfs，已自动关闭 -obfs"
+    inf "look=$_look 取代 obfs，已自动关闭 -obfs"
   fi
   _ln=$(cget "$_cfg" look-name '')
   if [ "$_look" = quic ]; then
     while :; do
-      ask _ln "QUIC 外观请求的域名（-look-name，留空自动选择）" "$_ln"
-      if [ -z "$_ln" ] || valid_domain "$_ln"; then break; fi
+      ask _ln "QUIC 外观请求的域名（-look-name，逗号分隔可多个，留空自动选择）" "$_ln"
+      if [ -z "$_ln" ] || valid_domain_list "$_ln"; then break; fi
       bad "域名格式无效"
     done
   else
@@ -1638,6 +1665,7 @@ conf_tun_server() { # 配置向导：tsubasa-tun 服务端
     usepeers=0
   fi
   ask_opt looksite "伪装站点（-look-site，look=quic 用）" "$(cget "$cfg" look-site '')" valid_hostport_one "格式无效，例如 www.example.org:443" "留空=自动，输入 - 清除"
+  warn_blocked_look_site "$looksite"
   ask_opt control "控制接口（-control，unix:/路径 或 127.0.0.1:端口）" "$(cget "$cfg" control 'unix:/run/tsubasa-control.sock')" valid_control "格式无效：unix:/路径 或 127.0.0.1:端口" "留空=默认，输入 - 清除"
   ask_firewall firewall "$cfg"
   if [ $usepeers = 1 ]; then
@@ -1711,6 +1739,10 @@ conf_tun_client() { # 配置向导：tsubasa-tun 客户端
   yn "混淆（-obfs）？" "$obfs" && obfs=1 || obfs=0
   ask_look_block "$cfg" look obfs lookname
   ask_transport transport "传输方式（-transport）" "$(cget "$cfg" transport udp)"
+  if [ "$look" = tls ] && [ "$transport" != faketcp ]; then
+    transport=faketcp
+    inf "look=tls 仅用于 Fake-TCP，已自动设置 transport=faketcp"
+  fi
   ask_int paths "路径数（-paths）" "$(cget "$cfg" paths 1)" 1 16
   ask_pw pw "连接密码（同服务端）" "$(cget "$cfg" password '')"
   cfg_backup_for "$cfg"
@@ -1946,10 +1978,11 @@ best_tun_server() { # 一键最佳配置：tsubasa-tun 出口服务端（QUIC �
   fi
   port_busy_by_other 443 udp && port443=1
   [ "$port443" = 1 ] && warn "443 端口已被占用，推荐「多端口跳跃」"
-  choose preset "部署预设（均开启 流模式 + FEC + 多客户端 + UDP/Fake-TCP 自动 + 防火墙）" \
+  choose preset "部署预设（均开启 流模式 + FEC + 多客户端 + 防火墙）" \
     "QUIC 伪装（推荐：:443，look=quic，陌生探测回落真实站点）" \
     "多端口跳跃（:15300-15307 端口段，抗单端口限速）" \
-    "标准（UDP :15300）" || {
+    "标准（:15300，UDP + Fake-TCP 自动）" \
+    "Fake-TCP（:443 走 TCP 头，UDP 被封锁的网络用）" || {
     cleanup_tmp
     return 1
   }
@@ -1963,7 +1996,15 @@ best_tun_server() { # 一键最佳配置：tsubasa-tun 出口服务端（QUIC �
       fi
       ;;
     2) listen=":15300-15307" ;;
-    *) listen=":15300" ;;
+    3) listen=":15300" ;;
+    4)
+      transport=faketcp
+      if port_busy_by_other 443 tcp; then
+        ask_listen listen "TCP 443 被占用，监听地址（推荐 :8443）" ":8443"
+      else
+        listen=":443"
+      fi
+      ;;
   esac
   get_ip
   if [ -n "$IP6" ]; then
@@ -1974,6 +2015,7 @@ best_tun_server() { # 一键最佳配置：tsubasa-tun 出口服务端（QUIC �
   pw=$(cget "$cfg" password '')
   [ -n "$pw" ] || pw=$(gen_secret)
   looksite=$(cget "$cfg" look-site '')
+  warn_blocked_look_site "$looksite"
   control=$(cget "$cfg" control 'unix:/run/tsubasa-control.sock')
   [ -n "$control" ] || control="unix:/run/tsubasa-control.sock"
   cfg_backup_for "$cfg"
@@ -1997,7 +2039,11 @@ best_tun_server() { # 一键最佳配置：tsubasa-tun 出口服务端（QUIC �
   best_start tun-server
   kv "监听" "$listen"
   kv "隧道网段" "$tunaddr"
-  kv "传输" "$transport（UDP + Fake-TCP 自动）"
+  case $transport in
+    auto) kv "传输" "auto（UDP + Fake-TCP 自动）" ;;
+    faketcp) kv "传输" "faketcp（TCP 头伪装）" ;;
+    *) kv "传输" "$transport" ;;
+  esac
   kv "密码" "$pw"
   [ -n "$look" ] && kv "伪装" "look=$look${looksite:+（回落 $looksite）}"
   get_ip
@@ -2048,20 +2094,30 @@ best_tun_client() { # 一键最佳配置：tsubasa-tun 客户端（可粘贴服�
   else
     ask_hostport server "服务端地址（host:port，多个逗号分隔）" "$(cget "$cfg" server '')" 1
     ask_pw pw "连接密码（同服务端）" "$(cget "$cfg" password '')"
-    choose mode "伪装方式" "QUIC 伪装（推荐，需服务端为 QUIC 预设）" "标准混淆（-obfs）" || {
+    choose mode "伪装方式" "QUIC 伪装（推荐，需服务端为 QUIC 预设）" "标准混淆（-obfs）" "Fake-TCP + TLS 外观（UDP 被封锁时）" || {
       cleanup_tmp
       return 1
     }
-    if [ "$mode" = 1 ]; then
-      look=quic
-      obfs=0
-    else
-      look=''
-      obfs=1
-      prefix=tls
-    fi
+    case $mode in
+      1)
+        look=quic
+        obfs=0
+        transport=auto
+        ;;
+      2)
+        look=''
+        obfs=1
+        prefix=tls
+        transport=auto
+        ;;
+      *)
+        look=tls
+        obfs=0
+        transport=faketcp
+        ;;
+    esac
     lookname=''
-    transport=auto
+
     tunaddr=$(cget "$cfg" tun-addr '10.9.0.2/24')
     [ -n "$tunaddr" ] || tunaddr="10.9.0.2/24"
   fi
@@ -2973,7 +3029,7 @@ sp_obfs() { # 客户端：obfs / look / look-name / obfs-prefix
   cat <<'EOF'
 obfs|混淆（-obfs）|bool|false
 look|线路外观（-look）|look|
-look-name|QUIC 外观域名（-look-name）|domain_opt|
+look-name|外观域名（-look-name，逗号分隔可多个）|domain_opt|
 obfs-prefix|混淆前缀（-obfs-prefix）|obfs-prefix|
 EOF
 }
@@ -3031,6 +3087,7 @@ EOF
     "tun-client/基础设置")
       cat <<'EOF'
 server|服务端地址（-server，逗号分隔可故障切换）|opt_hostportlist|
+server-ports|服务器端口列表（-server-ports，如 443,8443）|ports_opt|
 via|中继链首跳（-via，逗号分隔；与 -server 互斥）|opt_hostportlist|
 via-password|中继链密码（-via-password）|opt_pw|
 tun-addr|本机隧道地址（-tun-addr）|tunaddr|10.9.0.2/24
@@ -3135,7 +3192,7 @@ transport|下游传输方式（-transport）|transport|udp
 up-transport|上游传输方式（-up-transport）|up-transport|
 obfs|到下一跳的混淆（-obfs）|bool|false
 look|到下一跳的线路外观（-look）|look|
-look-name|QUIC 外观域名（-look-name）|domain_opt|
+look-name|外观域名（-look-name，逗号分隔可多个）|domain_opt|
 look-site|伪装站点 host:port（-look-site）|opt_hostport|
 obfs-prefix|混淆前缀（-obfs-prefix）|obfs-prefix|
 firewall|自动管理本机防火墙（-firewall）|bool|true
@@ -3342,7 +3399,11 @@ field_edit() { # 修改单个参数（参数：角色 键 名称 类型 默认�
         set_str "$cfg" "$key" "$new"
         ;;
       domain_opt)
-        ask_opt new "$label" "$cur" valid_domain "域名格式无效" "留空=自动，输入 - 清除"
+        ask_opt new "$label" "$cur" valid_domain_list "域名格式无效（可逗号分隔多个）" "留空=自动，输入 - 清除"
+        set_str "$cfg" "$key" "$new"
+        ;;
+      ports_opt)
+        ask_opt new "$label" "$cur" valid_port_list "格式无效，例如 443,8443" "留空=不使用，输入 - 清除"
         set_str "$cfg" "$key" "$new"
         ;;
       *)
@@ -3375,14 +3436,21 @@ field_edit() { # 修改单个参数（参数：角色 键 名称 类型 默认�
     toml_set "$cfg" obfs false
     inf "设置 look-name 需要 look=quic，已自动启用并关闭 -obfs"
   fi
-  if [ "$key" = look ] && [ "$(cget "$cfg" look '')" = quic ] && [ "$(cbool "$cfg" obfs false)" = 1 ]; then
+  if [ "$key" = look ] && [ -n "$(cget "$cfg" look '')" ] && [ "$(cbool "$cfg" obfs false)" = 1 ]; then
     toml_set "$cfg" obfs false
-    inf "look=quic 取代 obfs，已关闭 -obfs"
+    inf "look 取代 obfs，已关闭 -obfs"
   fi
-  if [ "$key" = obfs ] && [ "$(cbool "$cfg" obfs false)" = 1 ] && [ "$(cget "$cfg" look '')" = quic ]; then
+  if [ "$key" = obfs ] && [ "$(cbool "$cfg" obfs false)" = 1 ] && [ -n "$(cget "$cfg" look '')" ]; then
     toml_del "$cfg" look
     toml_del "$cfg" look-name
-    inf "已开启 -obfs，清除了 look=quic"
+    inf "已开启 -obfs，清除了 look"
+  fi
+  if [ "$(cget "$cfg" look '')" = tls ] && [ "$(cget "$cfg" transport udp)" != faketcp ]; then
+    toml_set "$cfg" transport '"faketcp"'
+    inf "look=tls 仅用于 Fake-TCP，已自动设置 transport=faketcp"
+  fi
+  if [ "$key" = look-site ] && [ -n "$(cget "$cfg" look-site '')" ]; then
+    warn_blocked_look_site "$(cget "$cfg" look-site '')"
   fi
   role_normalize "$role"
   apply_edit "$role"
@@ -4033,15 +4101,16 @@ tune_nic() { # 网卡加速：fq 队列 + GSO/GRO/UDP offload（不改 ring 大�
 }
 
 tune_summary() { # 调优状态摘要
-  local prof='' mem
+  local prof='' mem swap
   mem=$(awk '/MemTotal/{printf "%d MB", int($2/1024)}' /proc/meminfo 2>/dev/null)
+  swap=$(awk '/SwapTotal/{printf "%d MB", int($2/1024)}' /proc/meminfo 2>/dev/null)
   if [ -f "$TUNE_CONF" ]; then
     prof=$(sed -n 's/^# profile:[[:space:]]*//p' "$TUNE_CONF" | head -n 1)
     kv "配置文件" "$TUNE_CONF${prof:+（$prof）}"
   else
     kv "配置文件" "未写入（当前为系统默认）"
   fi
-  kv "系统内存" "${mem:-?}"
+  kv "系统内存" "${mem:-?} · swap ${swap:-?}"
   kv "UDP 缓冲上限" "$(human_bytes "$(cat /proc/sys/net/core/rmem_max 2>/dev/null || echo 0)") / $(human_bytes "$(cat /proc/sys/net/core/wmem_max 2>/dev/null || echo 0)")"
   kv "拥塞控制 / 默认队列" "$(cat /proc/sys/net/ipv4/tcp_congestion_control 2>/dev/null || echo '?') / $(cat /proc/sys/net/core/default_qdisc 2>/dev/null || echo '?')"
   kv "转发" "IPv4 $(cat /proc/sys/net/ipv4/ip_forward 2>/dev/null || echo '?') · IPv6 $(cat /proc/sys/net/ipv6/conf/all/forwarding 2>/dev/null || echo '?')"
@@ -4107,6 +4176,47 @@ tune_restore_defaults() { # 重新载入系统 sysctl，尽量立即恢复默认
   fi
   inf "重启后恢复默认（或手动执行 sysctl --system）"
 }
+menu_swap() { # 低内存优化：创建/移除 /swapfile（参考 yamabiko-slugger）
+  local mem swap_mb avail_mb
+  mem=$(awk '/MemTotal/{print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 0)
+  swap_mb=$(awk '/SwapTotal/{print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 0)
+  screen "低内存优化"
+  kv "物理内存" "${mem} MB"
+  kv "当前 swap" "${swap_mb} MB"
+  kv "根分区可用" "$(df -Pm / 2>/dev/null | awk 'NR==2{print $4 " MB"}')"
+  if grep -q '^/swapfile .*# tsubasa' /etc/fstab 2>/dev/null; then
+    kv "swapfile" "/swapfile（本脚本创建）"
+    if yn "移除 /swapfile 并恢复默认？" n; then
+      swapoff /swapfile 2>/dev/null || true
+      rm -f /swapfile /etc/sysctl.d/99-tsubasa-swap.conf
+      sed -i '\|^/swapfile .*# tsubasa|d' /etc/fstab
+      ok "已移除 /swapfile"
+    fi
+    return 0
+  fi
+  if [ "$swap_mb" -ge 512 ]; then
+    inf "已有 ${swap_mb} MB swap，无需额外创建"
+    return 0
+  fi
+  [ "$mem" -lt 1536 ] || inf "内存充足（≥1536 MB），一般不需要 swap"
+  yn "创建 1 GB /swapfile 作为低内存兜底（vm.swappiness=10）？" y || return 0
+  avail_mb=$(df -Pm / 2>/dev/null | awk 'NR==2{print $4}')
+  if [ "${avail_mb:-0}" -lt 2048 ]; then
+    err "磁盘可用空间不足 2 GB，已取消"
+    return 1
+  fi
+  if (umask 077 && (fallocate -l 1G /swapfile 2>/dev/null || dd if=/dev/zero of=/swapfile bs=1M count=1024 status=none)) && chmod 600 /swapfile && mkswap /swapfile >/dev/null 2>&1 && swapon /swapfile 2>/dev/null; then
+    echo '/swapfile none swap sw 0 0 # tsubasa' >>/etc/fstab
+    printf 'vm.swappiness = 10\nvm.page-cluster = 0\n' >/etc/sysctl.d/99-tsubasa-swap.conf
+    sysctl -p /etc/sysctl.d/99-tsubasa-swap.conf >/dev/null 2>&1 || true
+    ok "已创建并启用 /swapfile（1 GB），已写入 /etc/fstab"
+  else
+    rm -f /swapfile
+    err "创建 swap 失败"
+    return 1
+  fi
+}
+
 menu_tune() { # 系统调优菜单
   local c mb
   while :; do
@@ -4117,6 +4227,7 @@ menu_tune() { # 系统调优菜单
     item 3 "网卡加速（fq + offload）"
     item 4 "查看生效值"
     item 5 "移除调优"
+    item 6 "低内存优化（创建 swap）"
     sel c
     case $c in
       1)
@@ -4155,6 +4266,10 @@ menu_tune() { # 系统调优菜单
         else
           inf "未找到 $TUNE_CONF"
         fi
+        ;;
+      6)
+        menu_swap
+        pause
         ;;
       0) return ;;
       *) err "无效选择" ;;
@@ -4228,6 +4343,11 @@ uninstall_all() { # 完全卸载（服务 + 内核 + 配置 + 调优 + 日志）
   if [ "$INIT" = openrc ] && id tsubasa >/dev/null 2>&1; then
     deluser tsubasa >/dev/null 2>&1 || true
     delgroup tsubasa >/dev/null 2>&1 || true
+  fi
+  if grep -q '^/swapfile .*# tsubasa' /etc/fstab 2>/dev/null; then
+    swapoff /swapfile 2>/dev/null || true
+    rm -f /swapfile /etc/sysctl.d/99-tsubasa-swap.conf
+    sed -i '\|^/swapfile .*# tsubasa|d' /etc/fstab
   fi
 }
 
