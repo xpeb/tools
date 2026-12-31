@@ -163,6 +163,17 @@ choose() {
   done
 }
 
+choose_map() { # $1=输出变量 $2=标题 其余="显示名|值"
+  local __out=$1 __title=$2 __spec __c __labels=() __vals=()
+  shift 2
+  for __spec in "$@"; do
+    __labels+=("${__spec%%|*}")
+    __vals+=("${__spec#*|}")
+  done
+  choose __c "$__title" "${__labels[@]}" || return 1
+  printf -v "$__out" '%s' "${__vals[$((__c - 1))]}"
+}
+
 sel() {
   local __v
   item 0 "${2:-返回}"
@@ -758,6 +769,46 @@ gen_reality() {
 
 valid_name() { [[ $1 =~ ^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$ ]]; }
 
+clean_domain() {
+  local d=$1
+  d=${d#*://}
+  d=${d%%/*}
+  d=${d%%:*}
+  valid_name "$d" || return 1
+  printf '%s' "$d"
+}
+
+ask_clean_domain() { # $1=变量名 $2=提示 $3=默认值
+  local d
+  ask d "$2" "${3:-}"
+  [ "$d" = 0 ] && return 1
+  d=$(clean_domain "$d") || {
+    err "域名无效"
+    return 1
+  }
+  printf -v "$1" '%s' "$d"
+}
+
+ask_reality_site() {
+  local d
+  ask_clean_domain d "伪装域名${D}（TLS 1.3，0=返回）${N}" "addons.mozilla.org" || return 1
+  gen_reality || {
+    err "REALITY 密钥失败"
+    return 1
+  }
+  R_DOMAIN=$d
+  R_SID=$(openssl rand -hex 8)
+}
+
+ask_net_params() { # $1=传输方式 $2=路径变量 $3=gRPC 变量
+  case $1 in
+    ws) ask_ws_path "$2" || return 1 ;;
+    httpupgrade) ask_ws_path "$2" "HTTPUpgrade 路径" || return 1 ;;
+    xhttp) ask_ws_path "$2" "XHTTP 路径" || return 1 ;;
+    grpc) ask_grpc_name "$3" || return 1 ;;
+  esac
+}
+
 ask_domain() {
   local __d
   ask __d "域名${D}（0=返回）${N}" ""
@@ -1076,29 +1127,22 @@ edit_pw() {
 }
 
 # 入站字段：修改 Shadowsocks 加密方式（密码按新密钥长度重置）
-edit_method() {
-  local tag=$1 cur m n pw
-  cur=$(jq -r --arg t "$tag" "$JQ_IB"'cfg_list[]|select(it==$t)|ib_method // ""' "$CFG" 2>/dev/null)
-  choose m "加密方式" "2022-blake3-aes-128-gcm" "2022-blake3-aes-256-gcm" "2022-blake3-chacha20-poly1305" || return 1
-  case $m in
-    1)
-      m=2022-blake3-aes-128-gcm
-      n=16
-      ;;
-    2)
-      m=2022-blake3-aes-256-gcm
-      n=32
-      ;;
-    3)
-      m=2022-blake3-chacha20-poly1305
-      n=32
-      ;;
+ss_key_len() {
+  case $1 in
+    2022-blake3-aes-128-gcm) echo 16 ;;
+    *) echo 32 ;;
   esac
+}
+
+edit_method() {
+  local tag=$1 cur m pw
+  cur=$(jq -r --arg t "$tag" "$JQ_IB"'cfg_list[]|select(it==$t)|ib_method // ""' "$CFG" 2>/dev/null)
+  choose_map m "加密方式" "2022-blake3-aes-128-gcm|2022-blake3-aes-128-gcm" "2022-blake3-aes-256-gcm|2022-blake3-aes-256-gcm" "2022-blake3-chacha20-poly1305|2022-blake3-chacha20-poly1305" || return 1
   [ "$m" = "$cur" ] && {
     inf "未更改"
     return 1
   }
-  pw=$(openssl rand -base64 "$n")
+  pw=$(openssl rand -base64 "$(ss_key_len "$m")")
   jq_commit --arg t "$tag" --arg m "$m" --arg p "$pw" "$JQ_IB"'cfg_list |= map(if it==$t then ib_set_method($m) | ib_set_pw($p) else . end)' || return 1
   ok "加密方式已更新，密码已重置"
 }
@@ -1341,6 +1385,8 @@ menu_svc() {
   done
 }
 
+restore_bin() { [ -s "$1" ] && { mv -f "$1" "$BIN"; fix_perms || true; }; }
+
 menu_update() {
   local tag oldbin was_up=0
   screen "更新内核"
@@ -1366,20 +1412,14 @@ menu_update() {
     return
   fi
   if ! cfg_check_tmp "$CFG" >/dev/null 2>&1; then
-    [ -s "$oldbin" ] && {
-      mv -f "$oldbin" "$BIN"
-      fix_perms || true
-    }
+    restore_bin "$oldbin"
     err "新内核无法加载现有配置，已恢复原内核"
     return
   fi
   if svc_write && reload keep; then
     rm -f "$oldbin"
   else
-    [ -s "$oldbin" ] && {
-      mv -f "$oldbin" "$BIN"
-      fix_perms || true
-    }
+    restore_bin "$oldbin"
     if [ $was_up = 1 ]; then reload >/dev/null 2>&1 || warn "回退后旧内核恢复失败"; fi
     err "更新后应用失败，已恢复原内核"
   fi
@@ -2111,7 +2151,7 @@ CORE_INSTALL=core_install
 CORE_PKGS=(curl jq gzip openssl ca-certificates iproute2)
 CORE_CMDS=(curl jq openssl gzip)
 CORE_PUBKEY_RE='/^PublicKey/'
-PROTOS=(Shadowsocks:add_ss VMess:add_vmess VLESS:add_vless Trojan:add_trojan AnyTLS:add_anytls Snell:add_snell Mieru:add_mieru Sudoku:add_sudoku TrustTunnel:add_trusttunnel TUIC:add_tuic Hysteria2:add_hy2)
+PROTOS=(Shadowsocks:add_ss VMess:add_vmess VLESS:add_vless Trojan:add_trojan AnyTLS:add_anytls Snell:add_snell Mieru:add_mieru Sudoku:add_sudoku TrustTunnel:add_trusttunnel TUIC:add_tuic Hysteria2:add_hy2 SOCKS:add_socks)
 
 # ── jq 访问器：把 mihomo 配置结构收敛到 ib_*，通用部分只认 ib_* ──
 JQ_IB='
@@ -2127,7 +2167,8 @@ JQ_IB='
     elif .type=="mieru" then ((.transport // "TCP")|ascii_downcase) else "" end);
   def ib_sec: (if (.["reality-config"]["private-key"] // "") != "" then "reality"
     elif (.certificate // "") != "" then "tls" else "none" end);
-  def ib_desc: (if .type=="shadowsocks" then "Shadowsocks"
+  def ib_desc: (if .type=="socks" then "SOCKS5" + (if ib_sec=="tls" then "·TLS" else "·明文" end) + (if (.udp != false) then "·UDP" else "" end)
+    elif .type=="shadowsocks" then "Shadowsocks"
     elif .type=="vmess" then "VMess·" + (ib_net|ascii_upcase) + "·" + (if (.["reality-config"]["private-key"] // "") != "" then "REALITY" elif (.certificate // "") != "" then "TLS" else "NONE" end)
     elif .type=="vless" then "VLESS·" + (ib_net|ascii_upcase) + "·" + (if (.["reality-config"]["private-key"] // "") != "" then "REALITY" elif (.certificate // "") != "" then "TLS" else "NONE" end) + (if ((.decryption // "none") != "none") then "·ENC" else "" end)
     elif .type=="trojan" then "Trojan·" + (ib_net|ascii_upcase) + "·" + (if (.["reality-config"]["private-key"] // "") != "" then "REALITY" else "TLS" end)
@@ -2138,7 +2179,7 @@ JQ_IB='
     elif .type=="trusttunnel" then "TrustTunnel"
     elif .type=="tuic" then "TUIC v5"
     else "Hysteria2" + (if .obfs then "·" + (.obfs|ascii_upcase) else "" end) end);
-  def ib_port_kind: (if (.type=="hysteria2" or .type=="tuic") then "udp" elif .type=="shadowsocks" then "both" elif .type=="mieru" then ((.transport // "TCP")|ascii_downcase) else "tcp" end);
+  def ib_port_kind: (if (.type=="hysteria2" or .type=="tuic") then "udp" elif .type=="socks" then (if (.udp != false) then "both" else "tcp" end) elif .type=="shadowsocks" then "both" elif .type=="mieru" then ((.transport // "TCP")|ascii_downcase) else "tcp" end);
   def ib_port_disp: (if ib_port_kind == "both" then "tcp+udp" else ib_port_kind end);
   def ib_cert: (.certificate // "");
   def ib_set_cert($c;$k): .certificate=$c | .["private-key"]=$k;
@@ -2146,6 +2187,7 @@ JQ_IB='
   def ib_set_pw($v): (if .type=="shadowsocks" then .password=$v
     elif .type=="snell" then .psk=$v
     elif .type=="sudoku" then .key=$v
+    elif .type=="socks" then (if (.users|length)>0 then .users[0].password=$v else error("SOCKS 未启用认证") end)
     elif (.type=="trojan" or .type=="trusttunnel") then .users[0].password=$v
     elif (.type=="anytls" or .type=="hysteria2" or .type=="mieru" or .type=="tuic") then .users |= with_entries(.value = $v)
     else .users[0].uuid = $v end);
@@ -2162,7 +2204,7 @@ BT_RULES='["GEOSITE,category-public-tracker,REJECT","DOMAIN,router.bittorrent.co
 CFG_TIDY='
   def pick($ks): . as $o
     | reduce $ks[] as $k ({}; if ($o|has($k)) then . + {($k): $o[$k]} else . end);
-  def ib_order: ["name","type","port","listen","cipher","password","psk","version","mode","key","aead-method","transport","users","decryption","obfs","obfs-password","up","down","certificate","private-key","ws-path","grpc-service-name","xhttp-config","reality-config","network"];
+  def ib_order: ["name","type","port","listen","udp","cipher","password","psk","version","mode","key","aead-method","transport","users","decryption","obfs","obfs-password","up","down","certificate","private-key","ws-path","grpc-service-name","xhttp-config","reality-config","network"];
   def rule_rank: if (.|startswith("SRC-GEOIP")) then 0 elif (.|startswith("MATCH")) then 2 else 1 end;
   def cfg_tidy:
     (if .rules then .rules |= (to_entries | sort_by([(.value|rule_rank), .key]) | map(.value)) else . end)
@@ -2394,147 +2436,156 @@ egress_apply() {
 # ── 入站创建 ──
 cert_json() { jq -nc --arg c "$CERTS/$CERT_DOMAIN.crt" --arg k "$CERTS/$CERT_DOMAIN.key" '{certificate:$c,"private-key":$k}'; }
 
+valid_ws_path() { [[ $1 =~ ^/[A-Za-z0-9._~/-]*$ ]]; }
+
 ask_ws_path() { # $1=变量名  [$2=提示标签]
   local v lb=${2:-WebSocket 路径}
   ask v "$lb${D}（0=返回）${N}" "/$(openssl rand -hex 4)"
   [ "$v" = 0 ] && return 1
   [[ $v == /* ]] || v="/$v"
-  [[ $v =~ ^/[A-Za-z0-9._~/-]*$ ]] || {
+  valid_ws_path "$v" || {
     err "路径含非法字符"
     return 1
   }
   printf -v "$1" '%s' "$v"
 }
 
+valid_grpc_name() { [[ $1 =~ ^[A-Za-z0-9_-]+$ ]]; }
+
 ask_grpc_name() {
   local v
   ask v "gRPC 服务名${D}（0=返回）${N}" "$(openssl rand -hex 4)"
   [ "$v" = 0 ] && return 1
-  [[ $v =~ ^[A-Za-z0-9_-]+$ ]] || {
+  valid_grpc_name "$v" || {
     err "服务名含非法字符"
     return 1
   }
   printf -v "$1" '%s' "$v"
 }
 
+# SOCKS UDP 是独立的明文监听；原生实现不校验 users，也不绑定 TCP 认证会话。
+# 不能把 TCP 密码或 TLS 当作 UDP 的访问控制，因此仅显式确认后启用。
+socks_udp_confirm() {
+  warn "SOCKS UDP 不加密，且不受用户名/密码或 TLS 保护；可能成为开放 UDP 代理"
+  warn "请先在外部防火墙限制 UDP 来源；本脚本不会自动添加访问控制规则"
+  yn "确认已限制来源，仍要启用 UDP？" n
+}
+
+ask_socks_users() { # 返回 SOCKS_USERS；显式 [] 表示关闭认证，不继承全局设置
+  local auth_opt uname secret LC_ALL=C
+  SOCKS_USERS=
+  choose auth_opt "SOCKS 认证" "用户名/密码（推荐）" "无认证（危险）" || return 1
+  if [ "$auth_opt" = 2 ]; then
+    warn "无认证会对可达此端口的所有人开放代理；TLS 本身不限制访问者"
+    yn "确认仅用于可信网络或已用防火墙限制来源？" n || return 1
+    SOCKS_USERS='[]'
+    return 0
+  fi
+  while :; do
+    ask uname "用户名（1-64 位字母/数字/._-，0=返回）" user1
+    [ "$uname" = 0 ] && return 1
+    [[ $uname =~ ^[A-Za-z0-9._-]{1,64}$ ]] && break
+    bad "用户名格式无效"
+  done
+  while :; do
+    read -r -s -p "${C}›${N} 密码（8-255 位可打印 ASCII、无空格；留空随机，0=返回）: " secret || {
+      printf '\n%s已退出%s\n' "$D" "$N"
+      exit 130
+    }
+    printf '\n'
+    [ "$secret" = 0 ] && return 1
+    [ -n "$secret" ] || secret=$(openssl rand -hex 16) || return 1
+    if [ "${#secret}" -ge 8 ] && [ "${#secret}" -le 255 ] && [[ $secret =~ ^[!-~]+$ ]]; then break; fi
+    bad "密码需为 8-255 位可打印 ASCII，不能包含空格或控制字符"
+  done
+  SOCKS_USERS=$(jq -nc --arg u "$uname" --arg p "$secret" '[{username:$u,password:$p}]')
+}
+
+add_socks() {
+  local t tls=0 udp=false port tag ib kind=tcp
+  choose t "安全类型" "SOCKS over TLS（推荐）" "明文 SOCKS（仅可信网络）" || return 1
+  if [ "$t" = 1 ]; then
+    tls=1
+    pick_cert || return 1
+  else
+    warn "明文 SOCKS 不加密 TCP 数据和认证凭据，请仅在可信网络使用"
+  fi
+  choose t "传输协议" "仅 TCP（推荐）" "TCP + UDP（需外部来源限制）" || return 1
+  if [ "$t" = 2 ]; then
+    socks_udp_confirm || return 1
+    udp=true
+    kind=both
+  fi
+  ask_port port "$kind" 1080 || return 1
+  ask_socks_users || return 1
+  tag="socks-$port"
+  ib=$(jq -nc --arg tag "$tag" --argjson port "$port" --argjson udp "$udp" --argjson u "$SOCKS_USERS" \
+    '{name:$tag,type:"socks",port:$port,udp:$udp,users:$u}') || return 1
+  if [ "$tls" = 1 ]; then
+    ib=$(mh_tls "$ib") || return 1
+  fi
+  commit_inbound "$tag" "$ib" '{}'
+}
+
 add_ss() {
-  local t method n port pw tag ib
-  choose t "加密方式" "2022-blake3-aes-128-gcm" "2022-blake3-aes-256-gcm" "2022-blake3-chacha20-poly1305" || return
-  case $t in
-    1)
-      method=2022-blake3-aes-128-gcm
-      n=16
-      ;;
-    2)
-      method=2022-blake3-aes-256-gcm
-      n=32
-      ;;
-    3)
-      method=2022-blake3-chacha20-poly1305
-      n=32
-      ;;
-  esac
+  local method port pw tag ib
+  choose_map method "加密方式" "2022-blake3-aes-128-gcm|2022-blake3-aes-128-gcm" "2022-blake3-aes-256-gcm|2022-blake3-aes-256-gcm" "2022-blake3-chacha20-poly1305|2022-blake3-chacha20-poly1305" || return
   ask_port port both 8388 || return
-  pw=$(openssl rand -base64 "$n")
+  pw=$(openssl rand -base64 "$(ss_key_len "$method")")
   tag="ss-$port"
   ib=$(jq -nc --arg tag "$tag" --argjson port "$port" --arg m "$method" --arg p "$pw" \
     '{name:$tag,type:"shadowsocks",port:$port,cipher:$m,password:$p}')
   commit_inbound "$tag" "$ib" '{}'
 }
 
-add_vmess() {
-  local t net sec port id path="" gsvc="" d sid="" tag ib m='{}'
-  choose t "传输方式" "TCP" "WebSocket" "gRPC" || return
-  case $t in 1) net=tcp ;; 2) net=ws ;; 3) net=grpc ;; esac
-  if [ "$net" = ws ]; then
-    sec=tls
-  else
-    choose t "安全类型" "TLS" "REALITY" "无加密" || return
-    case $t in 1) sec=tls ;; 2) sec=reality ;; 3) sec=none ;; esac
-    if [ "$sec" = none ] && [ "$net" != tcp ]; then
-      err "无加密仅限 TCP"
-      return
-    fi
-  fi
-  case $sec in
-    tls)
-      pick_cert || return
-      ask_port port tcp 443 || return
-      ;;
-    reality)
-      ask_port port tcp 443 || return
-      [ "$port" != 443 ] && warn "建议使用 443 端口"
-      ask d "伪装域名${D}（TLS 1.3，0=返回）${N}" "addons.mozilla.org"
-      [ "$d" = 0 ] && return
-      d=${d#*://}
-      d=${d%%/*}
-      d=${d%%:*}
-      valid_name "$d" || {
-        err "域名无效"
-        return
-      }
-      gen_reality || {
-        err "REALITY 密钥失败"
-        return
-      }
-      sid=$(openssl rand -hex 8)
-      ;;
-    none)
-      warn "明文传输，建议仅内网使用"
-      ask_port port tcp 443 || return
-      ;;
+mh_transport() { # $1=JSON $2=net $3=path $4=serviceName
+  case $2 in
+    ws) jq -c --arg p "$3" '.["ws-path"]=$p' <<<"$1" ;;
+    grpc) jq -c --arg s "$4" '.["grpc-service-name"]=$s' <<<"$1" ;;
+    xhttp) jq -c --arg p "$3" '.["xhttp-config"]={path:$p}' <<<"$1" ;;
+    *) printf '%s\n' "$1" ;;
   esac
-  case $net in
-    ws) ask_ws_path path || return ;;
-    grpc) ask_grpc_name gsvc || return ;;
-  esac
-  id=$(cat /proc/sys/kernel/random/uuid)
-  tag="vmess-$net-$sec-$port"
-  ib=$(jq -nc --arg tag "$tag" --argjson port "$port" --arg id "$id" \
-    '{name:$tag,type:"vmess",port:$port,users:[{uuid:$id}]}')
-  [ "$net" = ws ] && ib=$(jq -c --arg p "$path" '.["ws-path"]=$p' <<<"$ib")
-  [ "$net" = grpc ] && ib=$(jq -c --arg s "$gsvc" '.["grpc-service-name"]=$s' <<<"$ib")
-  case $sec in
-    tls)
-      ib=$(jq -c --argjson t "$(cert_json)" '. + $t' <<<"$ib")
-      ;;
-    reality)
-      ib=$(jq -c --arg d "$d:443" --arg s "$d" --arg k "$RPRIV" --arg i "$sid" '
-        .["reality-config"]={dest:$d,"private-key":$k,"short-id":[$i],"server-names":[$s]}' <<<"$ib")
-      m=$(jq -nc --arg p "$RPUB" '{pbk:$p}')
-      ;;
-  esac
-  commit_inbound "$tag" "$ib" "$m"
 }
 
-add_vless() {
-  local t net sec port id flow="" d path="" gsvc="" tag sid="" ib m='{}'
-  choose t "传输方式" "TCP" "WebSocket" "gRPC" "XHTTP" || return
-  case $t in 1) net=tcp ;; 2) net=ws ;; 3) net=grpc ;; 4) net=xhttp ;; esac
-  if [ "$net" = ws ]; then
+mh_reality() {
+  jq -c --arg d "$R_DOMAIN:443" --arg s "$R_DOMAIN" --arg k "$RPRIV" --arg i "$R_SID" '
+    .["reality-config"]={dest:$d,"private-key":$k,"short-id":[$i],"server-names":[$s]}' <<<"$1"
+}
+
+mh_tls() { jq -c --argjson t "$(cert_json)" '. + $t' <<<"$1"; }
+
+mh_ask_transport() { # $1=net 变量 $2=是否允许 XHTTP
+  local specs=("TCP|tcp" "WebSocket|ws" "gRPC|grpc") net
+  [ "$2" = 1 ] && specs+=("XHTTP|xhttp")
+  choose_map net "传输方式" "${specs[@]}" || return 1
+  printf -v "$1" '%s' "$net"
+}
+
+add_stream_proxy() { # $1=vless|vmess|trojan
+  local proto=$1 net sec port id pw flow="" path="" gsvc="" tag ib m='{}' t allow_xhttp=0
+  [ "$proto" = vless ] && allow_xhttp=1
+  mh_ask_transport net "$allow_xhttp" || return
+  if [ "$proto" = trojan ]; then
+    choose_map sec "安全类型" "TLS|tls" "REALITY|reality" || return
+  elif [ "$net" = ws ]; then
     sec=tls
   else
-    choose t "安全类型" "REALITY" "TLS" "Encryption" "TLS + Encryption" || return
-    case $t in 1) sec=reality ;; 2) sec=tls ;; 3) sec=enc ;; 4) sec=tlsenc ;; esac
+    case $proto in
+      vmess)
+        choose_map sec "安全类型" "TLS|tls" "REALITY|reality" "无加密|none" || return
+        if [ "$sec" = none ] && [ "$net" != tcp ]; then
+          err "无加密仅限 TCP"
+          return
+        fi
+        ;;
+      vless) choose_map sec "安全类型" "REALITY|reality" "TLS|tls" "Encryption|enc" "TLS + Encryption|tlsenc" || return ;;
+    esac
   fi
   case $sec in
     reality)
       ask_port port tcp 443 || return
-      [ "$port" != 443 ] && warn "建议使用 443 端口"
-      ask d "伪装域名${D}（TLS 1.3，0=返回）${N}" "addons.mozilla.org"
-      [ "$d" = 0 ] && return
-      d=${d#*://}
-      d=${d%%/*}
-      d=${d%%:*}
-      valid_name "$d" || {
-        err "域名无效"
-        return
-      }
-      gen_reality || {
-        err "REALITY 密钥失败"
-        return
-      }
-      sid=$(openssl rand -hex 8)
+      [ "$port" = 443 ] || warn "建议使用 443 端口"
+      ask_reality_site || return
       ;;
     tls)
       pick_cert || return
@@ -2542,98 +2593,66 @@ add_vless() {
       ;;
     enc | tlsenc)
       [ "$sec" = tlsenc ] && { pick_cert || return; }
-      choose t "认证方式" "X25519" "ML-KEM-768" || return
+      choose_map t "认证方式" "X25519|1" "ML-KEM-768|2" || return
       gen_vless_enc "$t" || {
         err "生成加密密钥失败"
         return
       }
       ask_port port tcp 443 || return
       ;;
+    none)
+      warn "明文传输，建议仅内网使用"
+      ask_port port tcp 443 || return
+      ;;
   esac
-  case $net in
-    ws) ask_ws_path path || return ;;
-    xhttp) ask_ws_path path "XHTTP 路径" || return ;;
-    grpc) ask_grpc_name gsvc || return ;;
+  ask_net_params "$net" path gsvc || return
+  if [ "$proto" = vless ] && { [ "$net" = tcp ] || { [ "$net" = xhttp ] && { [ "$sec" = enc ] || [ "$sec" = tlsenc ]; }; }; }; then
+    flow=xtls-rprx-vision
+  fi
+  case $proto in
+    vless)
+      id=$(cat /proc/sys/kernel/random/uuid)
+      tag="vless-$net-$sec-$port"
+      ib=$(jq -nc --arg tag "$tag" --argjson port "$port" --arg id "$id" --arg flow "$flow" '
+        {name:$tag,type:"vless",port:$port,
+         users:[({uuid:$id} + (if $flow!="" then {flow:$flow} else {} end))]}')
+      ;;
+    vmess)
+      id=$(cat /proc/sys/kernel/random/uuid)
+      tag="vmess-$net-$sec-$port"
+      ib=$(jq -nc --arg tag "$tag" --argjson port "$port" --arg id "$id" \
+        '{name:$tag,type:"vmess",port:$port,users:[{uuid:$id}]}')
+      ;;
+    trojan)
+      pw=$(openssl rand -hex 16)
+      tag="trojan-$net-$sec-$port"
+      ib=$(jq -nc --arg tag "$tag" --argjson port "$port" --arg pw "$pw" \
+        '{name:$tag,type:"trojan",port:$port,users:[{password:$pw}]}')
+      ;;
   esac
-  if [ "$net" = tcp ] || { [ "$net" = xhttp ] && { [ "$sec" = enc ] || [ "$sec" = tlsenc ]; }; }; then flow=xtls-rprx-vision; fi
-  id=$(cat /proc/sys/kernel/random/uuid)
-  tag="vless-$net-$sec-$port"
-  ib=$(jq -nc --arg tag "$tag" --argjson port "$port" --arg id "$id" --arg flow "$flow" '
-    {name:$tag,type:"vless",port:$port,
-     users:[({uuid:$id} + (if $flow!="" then {flow:$flow} else {} end))]}')
-  [ "$net" = ws ] && ib=$(jq -c --arg p "$path" '.["ws-path"]=$p' <<<"$ib")
-  [ "$net" = grpc ] && ib=$(jq -c --arg s "$gsvc" '.["grpc-service-name"]=$s' <<<"$ib")
-  [ "$net" = xhttp ] && ib=$(jq -c --arg p "$path" '.["xhttp-config"]={path:$p}' <<<"$ib")
+  ib=$(mh_transport "$ib" "$net" "$path" "$gsvc")
   case $sec in
     reality)
-      ib=$(jq -c --arg d "$d:443" --arg s "$d" --arg k "$RPRIV" --arg i "$sid" '
-        .["reality-config"]={dest:$d,"private-key":$k,"short-id":[$i],"server-names":[$s]}' <<<"$ib")
+      ib=$(mh_reality "$ib")
       m=$(jq -nc --arg p "$RPUB" '{pbk:$p}')
       ;;
     tls)
-      ib=$(jq -c --argjson t "$(cert_json)" '. + $t' <<<"$ib")
+      ib=$(mh_tls "$ib")
       ;;
-    enc)
+    enc | tlsenc)
       ib=$(jq -c --arg d "$DEC" '.decryption=$d' <<<"$ib")
-      m=$(jq -nc --arg e "$ENC" '{enc:$e}')
-      ;;
-    tlsenc)
-      ib=$(jq -c --arg d "$DEC" --argjson t "$(cert_json)" '.decryption=$d | . + $t' <<<"$ib")
+      [ "$sec" = tlsenc ] && ib=$(mh_tls "$ib")
       m=$(jq -nc --arg e "$ENC" '{enc:$e}')
       ;;
   esac
   commit_inbound "$tag" "$ib" "$m"
 }
 
-add_trojan() {
-  local t net sec port pw tag ib path="" gsvc="" d sid="" m='{}'
-  choose t "传输方式" "TCP" "WebSocket" "gRPC" || return
-  case $t in 1) net=tcp ;; 2) net=ws ;; 3) net=grpc ;; esac
-  choose t "安全类型" "TLS" "REALITY" || return
-  case $t in 1) sec=tls ;; 2) sec=reality ;; esac
-  case $sec in
-    tls)
-      pick_cert || return
-      ask_port port tcp 443 || return
-      ;;
-    reality)
-      ask_port port tcp 443 || return
-      [ "$port" != 443 ] && warn "建议使用 443 端口"
-      ask d "伪装域名${D}（TLS 1.3，0=返回）${N}" "addons.mozilla.org"
-      [ "$d" = 0 ] && return
-      d=${d#*://}
-      d=${d%%/*}
-      d=${d%%:*}
-      valid_name "$d" || {
-        err "域名无效"
-        return
-      }
-      gen_reality || {
-        err "REALITY 密钥失败"
-        return
-      }
-      sid=$(openssl rand -hex 8)
-      ;;
-  esac
-  case $net in
-    ws) ask_ws_path path || return ;;
-    grpc) ask_grpc_name gsvc || return ;;
-  esac
-  pw=$(openssl rand -hex 16)
-  tag="trojan-$net-$sec-$port"
-  ib=$(jq -nc --arg tag "$tag" --argjson port "$port" --arg pw "$pw" \
-    '{name:$tag,type:"trojan",port:$port,users:[{password:$pw}]}')
-  [ "$net" = ws ] && ib=$(jq -c --arg p "$path" '.["ws-path"]=$p' <<<"$ib")
-  [ "$net" = grpc ] && ib=$(jq -c --arg s "$gsvc" '.["grpc-service-name"]=$s' <<<"$ib")
-  if [ "$sec" = reality ]; then
-    ib=$(jq -c --arg d "$d:443" --arg s "$d" --arg k "$RPRIV" --arg i "$sid" '
-      .["reality-config"]={dest:$d,"private-key":$k,"short-id":[$i],"server-names":[$s]}' <<<"$ib")
-    m=$(jq -nc --arg p "$RPUB" '{pbk:$p}')
-  else
-    ib=$(jq -c --argjson t "$(cert_json)" '. + $t' <<<"$ib")
-  fi
-  commit_inbound "$tag" "$ib" "$m"
-}
+add_vmess() { add_stream_proxy vmess; }
+
+add_vless() { add_stream_proxy vless; }
+
+add_trojan() { add_stream_proxy trojan; }
 
 add_anytls() {
   local port pw tag ib
@@ -2643,14 +2662,13 @@ add_anytls() {
   tag="anytls-$port"
   ib=$(jq -nc --arg tag "$tag" --argjson port "$port" --arg p "$pw" \
     '{name:$tag,type:"anytls",port:$port,users:{user1:$p}}')
-  ib=$(jq -c --argjson t "$(cert_json)" '. + $t' <<<"$ib")
+  ib=$(mh_tls "$ib")
   commit_inbound "$tag" "$ib" '{}'
 }
 
 add_snell() {
-  local o port psk tag ib mode=""
-  choose o "加密模式" "default（混淆 + AES）" "unshaped（仅 AES）" "unsafe-raw（明文）" || return
-  case $o in 1) mode="" ;; 2) mode=unshaped ;; 3) mode=unsafe-raw ;; esac
+  local port psk tag ib mode=""
+  choose_map mode "加密模式" "default（混淆 + AES）|" "unshaped（仅 AES）|unshaped" "unsafe-raw（明文）|unsafe-raw" || return
   ask_port port tcp 6160 || return
   psk=$(openssl rand -hex 16)
   tag="snell-$port"
@@ -2661,9 +2679,8 @@ add_snell() {
 }
 
 add_mieru() {
-  local t tr port pw tag ib
-  choose t "传输协议" "TCP" "UDP" || return
-  case $t in 1) tr=TCP ;; 2) tr=UDP ;; esac
+  local tr port pw tag ib
+  choose_map tr "传输协议" "TCP|TCP" "UDP|UDP" || return
   ask_port port "${tr,,}" 2090 || return
   pw=$(openssl rand -hex 16)
   tag="mieru-${tr,,}-$port"
@@ -2673,9 +2690,8 @@ add_mieru() {
 }
 
 add_sudoku() {
-  local t m port key tag ib
-  choose t "AEAD 加密" "chacha20-poly1305" "aes-128-gcm" || return
-  case $t in 1) m=chacha20-poly1305 ;; 2) m=aes-128-gcm ;; esac
+  local m port key tag ib
+  choose_map m "AEAD 加密" "chacha20-poly1305|chacha20-poly1305" "aes-128-gcm|aes-128-gcm" || return
   ask_port port tcp 8443 || return
   key=$(cat /proc/sys/kernel/random/uuid)
   tag="sudoku-$port"
@@ -2692,7 +2708,7 @@ add_trusttunnel() {
   tag="trusttunnel-$port"
   ib=$(jq -nc --arg tag "$tag" --argjson port "$port" --arg p "$pw" \
     '{name:$tag,type:"trusttunnel",port:$port,users:[{username:"user1",password:$p}],network:["tcp","udp"]}')
-  ib=$(jq -c --argjson t "$(cert_json)" '. + $t' <<<"$ib")
+  ib=$(mh_tls "$ib")
   commit_inbound "$tag" "$ib" '{}'
 }
 
@@ -2705,20 +2721,15 @@ add_tuic() {
   tag="tuic-$port"
   ib=$(jq -nc --arg tag "$tag" --argjson port "$port" --arg id "$id" --arg p "$pw" \
     '{name:$tag,type:"tuic",port:$port,users:{($id):$p}}')
-  ib=$(jq -c --argjson t "$(cert_json)" '. + $t' <<<"$ib")
+  ib=$(mh_tls "$ib")
   commit_inbound "$tag" "$ib" '{}'
 }
 
 add_hy2() {
-  local port pw tag ib oc otype="" opw="" up down
+  local port pw tag ib otype opw="" up down
   pick_cert || return
   ask_port port udp 443 || return
-  choose oc "混淆方式" "关闭" "Salamander" "Gecko" || return
-  case $oc in
-    2) otype=salamander ;;
-    3) otype=gecko ;;
-    *) otype="" ;;
-  esac
+  choose_map otype "混淆方式" "关闭|" "Salamander|salamander" "Gecko|gecko" || return
   if [ -n "$otype" ]; then
     opw=$(openssl rand -hex 16)
     ask opw "混淆密码${D}（回车随机，0=返回）${N}" "$opw"
@@ -2743,7 +2754,7 @@ add_hy2() {
   tag="hy2-$port"
   ib=$(jq -nc --arg tag "$tag" --argjson port "$port" --arg p "$pw" \
     '{name:$tag,type:"hysteria2",port:$port,users:{user1:$p}}')
-  ib=$(jq -c --argjson t "$(cert_json)" '. + $t' <<<"$ib")
+  ib=$(mh_tls "$ib")
   if [ -n "$otype" ]; then
     ib=$(jq -c --arg t "$otype" --arg p "$opw" '.obfs=$t | .["obfs-password"]=$p' <<<"$ib")
   fi
@@ -2754,6 +2765,13 @@ add_hy2() {
 }
 
 # ── 分享链接 ──
+mh_yaml_stream() { # $1=net $2=ws path $3=service_name
+  case $1 in
+    grpc) printf '    network: grpc\n    grpc-opts:\n      grpc-service-name: %s\n' "$3" ;;
+    ws) printf '    network: ws\n    ws-opts:\n      path: %s\n' "$2" ;;
+  esac
+}
+
 link_of() {
   local tag=$1 host=$2 sfx=${3:-}
   local ty port cred flow net sec sni sid pbk obfs obfs_pw key cipher user tr mh wsp gsvc aead hop xpath enc q pin name uh vj su
@@ -2800,17 +2818,29 @@ link_of() {
   uh=$host
   [[ $host == *:* ]] && uh="[$host]"
   case $ty in
+    socks)
+      pin=
+      if [ "$sec" = tls ] && [ -n "$mh" ] && is_self "$CERTS/$mh.crt"; then
+        pin=$(cert_pin "$CERTS/$mh.crt")
+        [ -n "$pin" ] || { bad "读取自签证书指纹失败"; return 1; }
+      fi
+      # 输出可直接合并的官方 socks5 客户端节点；JSON 引用避免凭据破坏 YAML。
+      jq -r --arg t "$tag" --arg n "$tag$sfx" --arg h "$host" --arg s "$sni" --arg pin "$pin" "$YAML_DEF"'
+        .listeners[] | select(.name==$t) | . as $i
+        | {proxies:[{name:$n,type:"socks5",server:$h,port:$i.port,udp:($i.udp != false)}
+            + (if ($i.users|length)>0 then {username:$i.users[0].username,password:$i.users[0].password} else {} end)
+            + (if ($i.certificate // "") != "" then {tls:true,"name-cert-verify":$s}
+                + (if $pin != "" then {fingerprint:$pin} else {} end) else {} end)]}
+        | yq("")' "$CFG"
+      ;;
     shadowsocks)
       su=$(printf '%s:%s' "$cipher" "$cred" | base64 | tr -d '\n=' | tr '+/' '-_')
       echo "ss://$su@$uh:$port#$name"
       ;;
     vmess)
       if [ "$sec" = reality ]; then
-        local sn=""
-        case $net in
-          grpc) sn=$(printf '    network: grpc\n    grpc-opts:\n      grpc-service-name: %s\n' "$gsvc") ;;
-          ws) sn=$(printf '    network: ws\n    ws-opts:\n      path: %s\n' "$wsp") ;;
-        esac
+        local sn
+        sn=$(mh_yaml_stream "$net" "$wsp" "$gsvc")
         printf '  - name: %s\n    type: vmess\n    server: %s\n    port: %s\n    uuid: %s\n    cipher: auto\n    tls: true\n    servername: %s\n    client-fingerprint: chrome\n    reality-opts:\n      public-key: %s\n      short-id: %s\n%s' \
           "$tag$sfx" "$host" "$port" "$cred" "$sni" "$pbk" "$sid" "$sn"
       else
@@ -2852,11 +2882,8 @@ link_of() {
       ;;
     trojan)
       if [ "$sec" = reality ]; then
-        local sn=""
-        case $net in
-          grpc) sn=$(printf '    network: grpc\n    grpc-opts:\n      grpc-service-name: %s\n' "$gsvc") ;;
-          ws) sn=$(printf '    network: ws\n    ws-opts:\n      path: %s\n' "$wsp") ;;
-        esac
+        local sn
+        sn=$(mh_yaml_stream "$net" "$wsp" "$gsvc")
         printf '  - name: %s\n    type: trojan\n    server: %s\n    port: %s\n    password: %s\n    sni: %s\n    client-fingerprint: chrome\n    reality-opts:\n      public-key: %s\n      short-id: %s\n%s' \
           "$tag$sfx" "$host" "$port" "$cred" "$sni" "$pbk" "$sid" "$sn"
       else
@@ -2941,6 +2968,7 @@ show_link() {
   fi
   [ "$ty" = snell ] && inf "Surge 节点配置"
   case $ty in
+    socks) inf "mihomo SOCKS5 客户端配置（含认证凭据，请妥善保管）" ;;
     mieru | sudoku | trusttunnel) inf "mihomo 客户端配置" ;;
     trojan | vmess) [ "$sec" = reality ] && inf "mihomo 客户端配置" ;;
   esac
@@ -2956,6 +2984,12 @@ show_link() {
   done
   if [ -n "$mh" ] && is_self "$CERTS/$mh.crt"; then
     warn "自签证书（$mh）：已附指纹或不安全选项，旧客户端不支持时请手动信任证书"
+  fi
+  if [ "$ty" = socks ]; then
+    [ "$sec" = none ] && warn "明文 SOCKS 的 TCP 数据和用户名/密码均不加密"
+    if jq -e --arg t "$tag" '.listeners[]|select(.name==$t)|.udp != false' "$CFG" >/dev/null; then
+      warn "UDP 不加密且不受认证/TLS 保护，请用外部防火墙限制来源"
+    fi
   fi
   inf "请确保防火墙已放行对应端口"
 }
@@ -3033,6 +3067,10 @@ edit_summary() { # $1=tag：打印当前摘要（screen 之后调用）
       (if ((.["grpc-service-name"] // "") != "") then ["gRPC 服务名", .["grpc-service-name"]] else empty end),
       (if ((.["reality-config"]["server-names"][0] // "") != "") then ["伪装域名", .["reality-config"]["server-names"][0]]
        elif ((.certificate // "") != "") then ["证书", ((.certificate | split("/") | last) | sub("\\.crt$"; ""))] else empty end),
+      (if .type=="socks" then
+         ["认证", (if (.users|length)>0 then "用户名/密码" else "无认证" end)],
+         ["UDP", (if .udp != false then "开启（明文，需外部来源限制）" else "关闭" end)]
+       else empty end),
       (if .type=="shadowsocks" then ["加密方式", .cipher] else empty end),
       (if .type=="sudoku" then ["AEAD 加密", (.["aead-method"] // "")] else empty end),
       (if .type=="snell" then ["加密模式", (.mode // "default")] else empty end),
@@ -3048,152 +3086,135 @@ edit_summary() { # $1=tag：打印当前摘要（screen 之后调用）
   return 0
 }
 
+edit_opt() {
+  EDIT_OPTS+=("$1")
+  EDIT_ACTS+=("$2")
+}
+
+add_net_edit_opts() {
+  case $1 in
+    ws) edit_opt "修改 WebSocket 路径" path ;;
+    xhttp) edit_opt "修改 XHTTP 路径" path ;;
+    grpc) edit_opt "修改 gRPC 服务名" gsvc ;;
+  esac
+}
+
+add_sec_edit_opts() {
+  case $1 in
+    reality) edit_opt "修改伪装域名" sni ;;
+    tls) edit_opt "更换证书" cert ;;
+  esac
+}
+
 edit_options() { # $1=tag：填充 EDIT_OPTS / EDIT_ACTS
   local tag=$1 proto sec net dec
   IFS='|' read -r proto sec net dec < <(jq -r --arg t "$tag" "$JQ_IB"'.listeners[]|select(.name==$t)|"\(ib_type)|\(ib_sec)|\(ib_net)|\(.decryption // "none")"' "$CFG")
   [ -n "$proto" ] || return 1
-  EDIT_OPTS=("修改端口")
-  EDIT_ACTS=(port)
+  edit_opt "修改端口" port
   case $proto in
+    socks)
+      EDIT_OPTS+=("设置用户名/密码或关闭认证" "切换 UDP（需外部来源限制）" "切换 TLS")
+      EDIT_ACTS+=(socks_auth socks_udp socks_tls)
+      if jq -e --arg t "$tag" '.listeners[]|select(.name==$t)|(.users|length)>0' "$CFG" >/dev/null; then
+        edit_opt "重置密码" pw
+      fi
+      [ "$sec" = tls ] && edit_opt "更换证书" cert
+      ;;
     vless)
-      [ "$net" = ws ] && {
-        EDIT_OPTS+=("修改 WebSocket 路径")
-        EDIT_ACTS+=(path)
-      }
-      [ "$net" = xhttp ] && {
-        EDIT_OPTS+=("修改 XHTTP 路径")
-        EDIT_ACTS+=(path)
-      }
-      [ "$net" = grpc ] && {
-        EDIT_OPTS+=("修改 gRPC 服务名")
-        EDIT_ACTS+=(gsvc)
-      }
-      [ "$sec" = reality ] && {
-        EDIT_OPTS+=("修改伪装域名")
-        EDIT_ACTS+=(sni)
-      }
-      [ "$sec" = tls ] && {
-        EDIT_OPTS+=("更换证书")
-        EDIT_ACTS+=(cert)
-      }
-      [ "$dec" != none ] && {
-        EDIT_OPTS+=("重置加密密钥")
-        EDIT_ACTS+=(enc)
-      }
-      EDIT_OPTS+=("重置 UUID")
-      EDIT_ACTS+=(uuid)
+      add_net_edit_opts "$net"
+      add_sec_edit_opts "$sec"
+      [ "$dec" != none ] && edit_opt "重置加密密钥" enc
+      edit_opt "重置 UUID" uuid
       ;;
     vmess)
-      [ "$net" = ws ] && {
-        EDIT_OPTS+=("修改 WebSocket 路径")
-        EDIT_ACTS+=(path)
-      }
-      [ "$net" = grpc ] && {
-        EDIT_OPTS+=("修改 gRPC 服务名")
-        EDIT_ACTS+=(gsvc)
-      }
-      [ "$sec" = reality ] && {
-        EDIT_OPTS+=("修改伪装域名")
-        EDIT_ACTS+=(sni)
-      }
-      [ "$sec" = tls ] && {
-        EDIT_OPTS+=("更换证书")
-        EDIT_ACTS+=(cert)
-      }
-      EDIT_OPTS+=("重置 UUID")
-      EDIT_ACTS+=(uuid)
+      add_net_edit_opts "$net"
+      add_sec_edit_opts "$sec"
+      edit_opt "重置 UUID" uuid
       ;;
     trojan)
-      [ "$net" = ws ] && {
-        EDIT_OPTS+=("修改 WebSocket 路径")
-        EDIT_ACTS+=(path)
-      }
-      [ "$net" = grpc ] && {
-        EDIT_OPTS+=("修改 gRPC 服务名")
-        EDIT_ACTS+=(gsvc)
-      }
-      if [ "$sec" = reality ]; then
-        EDIT_OPTS+=("修改伪装域名")
-        EDIT_ACTS+=(sni)
-      else
-        EDIT_OPTS+=("更换证书")
-        EDIT_ACTS+=(cert)
-      fi
-      EDIT_OPTS+=("重置密码")
-      EDIT_ACTS+=(pw)
+      add_net_edit_opts "$net"
+      add_sec_edit_opts "$sec"
+      edit_opt "重置密码" pw
       ;;
     shadowsocks)
-      EDIT_OPTS+=("修改加密方式")
-      EDIT_ACTS+=(method)
-      EDIT_OPTS+=("重置密码")
-      EDIT_ACTS+=(pw)
+      edit_opt "修改加密方式" method
+      edit_opt "重置密码" pw
       ;;
-    anytls)
-      EDIT_OPTS+=("更换证书")
-      EDIT_ACTS+=(cert)
-      EDIT_OPTS+=("重置密码")
-      EDIT_ACTS+=(pw)
+    anytls | trusttunnel)
+      edit_opt "更换证书" cert
+      edit_opt "重置密码" pw
       ;;
     snell)
-      EDIT_OPTS+=("重置 PSK")
-      EDIT_ACTS+=(pw)
-      EDIT_OPTS+=("修改加密模式")
-      EDIT_ACTS+=(mode)
+      edit_opt "重置 PSK" pw
+      edit_opt "修改加密模式" mode
       ;;
     mieru)
-      EDIT_OPTS+=("修改传输协议")
-      EDIT_ACTS+=(transport)
-      EDIT_OPTS+=("重置密码")
-      EDIT_ACTS+=(pw)
+      edit_opt "修改传输协议" transport
+      edit_opt "重置密码" pw
       ;;
     sudoku)
-      EDIT_OPTS+=("修改 AEAD 加密")
-      EDIT_ACTS+=(aead)
-      EDIT_OPTS+=("重置密钥")
-      EDIT_ACTS+=(pw)
-      ;;
-    trusttunnel)
-      EDIT_OPTS+=("更换证书")
-      EDIT_ACTS+=(cert)
-      EDIT_OPTS+=("重置密码")
-      EDIT_ACTS+=(pw)
+      edit_opt "修改 AEAD 加密" aead
+      edit_opt "重置密钥" pw
       ;;
     tuic)
-      EDIT_OPTS+=("更换证书")
-      EDIT_ACTS+=(cert)
-      EDIT_OPTS+=("重置 UUID")
-      EDIT_ACTS+=(uuid)
-      EDIT_OPTS+=("重置密码")
-      EDIT_ACTS+=(pw)
+      edit_opt "更换证书" cert
+      edit_opt "重置 UUID" uuid
+      edit_opt "重置密码" pw
       ;;
     hysteria2)
-      EDIT_OPTS+=("更换证书")
-      EDIT_ACTS+=(cert)
-      EDIT_OPTS+=("重置密码")
-      EDIT_ACTS+=(pw)
-      EDIT_OPTS+=("修改混淆")
-      EDIT_ACTS+=(obfs)
-      EDIT_OPTS+=("带宽设置")
-      EDIT_ACTS+=(bw)
-      EDIT_OPTS+=("端口跳跃")
-      EDIT_ACTS+=(hop)
+      edit_opt "更换证书" cert
+      edit_opt "重置密码" pw
+      edit_opt "修改混淆" obfs
+      edit_opt "带宽设置" bw
+      edit_opt "端口跳跃" hop
       ;;
   esac
   return 0
 }
 
+edit_socks_auth() {
+  local tag=$1
+  ask_socks_users || return 1
+  jq_commit --arg t "$tag" --argjson u "$SOCKS_USERS" \
+    '.listeners |= map(if .name==$t then .users=$u else . end)' || return 1
+  ok "SOCKS 认证已更新，旧认证信息失效"
+}
+
+edit_socks_udp() {
+  local tag=$1 port udp=false
+  if jq -e --arg t "$tag" '.listeners[]|select(.name==$t)|.udp != false' "$CFG" >/dev/null; then
+    yn "确认关闭 SOCKS UDP？" n || return 1
+  else
+    socks_udp_confirm || return 1
+    port=$(jq -r --arg t "$tag" '.listeners[]|select(.name==$t)|.port' "$CFG") || return 1
+    # 只新增 UDP 占用；检查 TCP 会把当前 SOCKS 自己误判为冲突。
+    port_switch_free "$tag" "$port" udp || return 1
+    udp=true
+  fi
+  jq_commit --arg t "$tag" --argjson u "$udp" \
+    '.listeners |= map(if .name==$t then .udp=$u else . end)' || return 1
+  ok "SOCKS UDP：$udp"
+}
+
+edit_socks_tls() {
+  local tag=$1 sec
+  sec=$(jq -r --arg t "$tag" "$JQ_IB"'.listeners[]|select(.name==$t)|ib_sec' "$CFG") || return 1
+  if [ "$sec" = tls ]; then
+    warn "关闭 TLS 后，TCP 数据和用户名/密码均为明文"
+    yn "确认关闭 TLS？" n || return 1
+    jq_commit --arg t "$tag" \
+      '.listeners |= map(if .name==$t then del(.certificate,.["private-key"]) else . end)' || return 1
+  else
+    inf "TLS 仅加密 TCP；不会保护独立的 SOCKS UDP 监听"
+    edit_cert "$tag" || return 1
+  fi
+  ok "SOCKS TLS 已更新，请重新导入客户端配置"
+}
+
 edit_sni() {
   local tag=$1 cur d
   cur=$(jq -r --arg t "$tag" "$JQ_IB"'.listeners[]|select(.name==$t)|.["reality-config"]["server-names"][0] // ""' "$CFG")
-  ask d "伪装域名${D}（0=返回）${N}" "$cur"
-  [ "$d" = 0 ] && return 1
-  d=${d#*://}
-  d=${d%%/*}
-  d=${d%%:*}
-  valid_name "$d" || {
-    err "域名无效"
-    return 1
-  }
+  ask_clean_domain d "伪装域名${D}（0=返回）${N}" "$cur" || return 1
   jq_commit --arg t "$tag" --arg d "$d" '
     .listeners |= map(if .name==$t then
       (.["reality-config"].dest // "") as $tg
@@ -3206,7 +3227,7 @@ edit_sni() {
 edit_enc() {
   local tag=$1 t
   yn "确认重置加密密钥？旧密钥将立即失效" n || return 1
-  choose t "认证方式" "X25519" "ML-KEM-768" || return 1
+  choose_map t "认证方式" "X25519|1" "ML-KEM-768|2" || return 1
   gen_vless_enc "$t" || {
     err "生成加密密钥失败"
     return 1
@@ -3219,8 +3240,7 @@ edit_enc() {
 edit_aead() {
   local tag=$1 cur m
   cur=$(jq -r --arg t "$tag" "$JQ_IB"'.listeners[]|select(.name==$t)|.["aead-method"] // ""' "$CFG")
-  choose m "AEAD 加密" "chacha20-poly1305" "aes-128-gcm" || return 1
-  case $m in 1) m=chacha20-poly1305 ;; 2) m=aes-128-gcm ;; esac
+  choose_map m "AEAD 加密" "chacha20-poly1305|chacha20-poly1305" "aes-128-gcm|aes-128-gcm" || return 1
   [ "$m" = "$cur" ] && {
     inf "未更改"
     return 1
@@ -3232,8 +3252,7 @@ edit_aead() {
 edit_mode() {
   local tag=$1 cur m
   cur=$(jq -r --arg t "$tag" "$JQ_IB"'.listeners[]|select(.name==$t)|.mode // "default"' "$CFG")
-  choose m "Snell 加密模式" "default（混淆 + AES）" "unshaped（仅 AES）" "unsafe-raw（明文）" || return 1
-  case $m in 1) m=default ;; 2) m=unshaped ;; 3) m=unsafe-raw ;; esac
+  choose_map m "Snell 加密模式" "default（混淆 + AES）|default" "unshaped（仅 AES）|unshaped" "unsafe-raw（明文）|unsafe-raw" || return 1
   [ "$m" = "$cur" ] && {
     inf "未更改"
     return 1
@@ -3252,7 +3271,7 @@ edit_path() {
   ask p "${label}${D}（0=返回）${N}" "$cur"
   [ "$p" = 0 ] && return 1
   [[ $p == /* ]] || p="/$p"
-  [[ $p =~ ^/[A-Za-z0-9._~/-]*$ ]] || {
+  valid_ws_path "$p" || {
     err "路径含非法字符"
     return 1
   }
@@ -3269,7 +3288,7 @@ edit_gsvc() {
   cur=$(jq -r --arg t "$tag" "$JQ_IB"'.listeners[]|select(.name==$t)|.["grpc-service-name"] // ""' "$CFG")
   ask g "gRPC 服务名${D}（0=返回）${N}" "$cur"
   [ "$g" = 0 ] && return 1
-  [[ $g =~ ^[A-Za-z0-9_-]+$ ]] || {
+  valid_grpc_name "$g" || {
     err "服务名含非法字符"
     return 1
   }
@@ -3280,8 +3299,7 @@ edit_gsvc() {
 edit_transport() { # Mieru：切换 TCP / UDP（端口随之改变占用类型）
   local tag=$1 cur t port newtag
   cur=$(jq -r --arg t "$tag" "$JQ_IB"'.listeners[]|select(.name==$t)|.transport // "TCP"' "$CFG")
-  choose t "传输协议" "TCP" "UDP" || return 1
-  case $t in 1) t=TCP ;; 2) t=UDP ;; esac
+  choose_map t "传输协议" "TCP|TCP" "UDP|UDP" || return 1
   [ "$t" = "$cur" ] && {
     inf "未更改"
     return 1
@@ -3303,7 +3321,7 @@ edit_transport() { # Mieru：切换 TCP / UDP（端口随之改变占用类型�
 
 edit_obfs() {
   local tag=$1 oc otype opw
-  choose oc "混淆方式" "关闭" "Salamander" "Gecko" || return 1
+  choose_map oc "混淆方式" "关闭|1" "Salamander|2" "Gecko|3" || return 1
   if [ "$oc" = 1 ]; then
     jq_commit --arg t "$tag" '.listeners |= map(if .name==$t then del(.obfs, .["obfs-password"]) else . end)' || return 1
   else

@@ -163,6 +163,17 @@ choose() {
   done
 }
 
+choose_map() { # $1=输出变量 $2=标题 其余="显示名|值"
+  local __out=$1 __title=$2 __spec __c __labels=() __vals=()
+  shift 2
+  for __spec in "$@"; do
+    __labels+=("${__spec%%|*}")
+    __vals+=("${__spec#*|}")
+  done
+  choose __c "$__title" "${__labels[@]}" || return 1
+  printf -v "$__out" '%s' "${__vals[$((__c - 1))]}"
+}
+
 sel() {
   local __v
   item 0 "${2:-返回}"
@@ -758,6 +769,46 @@ gen_reality() {
 
 valid_name() { [[ $1 =~ ^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$ ]]; }
 
+clean_domain() {
+  local d=$1
+  d=${d#*://}
+  d=${d%%/*}
+  d=${d%%:*}
+  valid_name "$d" || return 1
+  printf '%s' "$d"
+}
+
+ask_clean_domain() { # $1=变量名 $2=提示 $3=默认值
+  local d
+  ask d "$2" "${3:-}"
+  [ "$d" = 0 ] && return 1
+  d=$(clean_domain "$d") || {
+    err "域名无效"
+    return 1
+  }
+  printf -v "$1" '%s' "$d"
+}
+
+ask_reality_site() {
+  local d
+  ask_clean_domain d "伪装域名${D}（TLS 1.3，0=返回）${N}" "addons.mozilla.org" || return 1
+  gen_reality || {
+    err "REALITY 密钥失败"
+    return 1
+  }
+  R_DOMAIN=$d
+  R_SID=$(openssl rand -hex 8)
+}
+
+ask_net_params() { # $1=传输方式 $2=路径变量 $3=gRPC 变量
+  case $1 in
+    ws) ask_ws_path "$2" || return 1 ;;
+    httpupgrade) ask_ws_path "$2" "HTTPUpgrade 路径" || return 1 ;;
+    xhttp) ask_ws_path "$2" "XHTTP 路径" || return 1 ;;
+    grpc) ask_grpc_name "$3" || return 1 ;;
+  esac
+}
+
 ask_domain() {
   local __d
   ask __d "域名${D}（0=返回）${N}" ""
@@ -980,7 +1031,8 @@ set_listen() {
     return 1
   fi
   prep_listen "$1" || return 1
-  jq_commit "$JQ_IB""cfg_list |= map($(listen_jq "$1"))" || return 1
+  jq_commit "$JQ_IB""cfg_map($(listen_jq "$1"))" || return 1
+  jq -e 'any(.endpoints[]?; .type=="wireguard")' "$CFG" >/dev/null 2>&1 && warn "WireGuard endpoint 由内核独立监听 UDP 双栈，不受此选项约束；请用防火墙限制地址族"
   [ "$(hop_count)" -gt 0 ] && { relay_apply_rules >/dev/null 2>&1 || warn "端口跳跃规则更新失败"; }
   ok "监听：$(listen_label "$1")"
   [ "$1" = v6 ] && listen_v6_note
@@ -1028,7 +1080,8 @@ edit_port() {
     return 1
   fi
   jq_commit --arg old "$tag" --arg new "$newtag" --argjson np "$newport" "$JQ_IB"'
-    cfg_list |= map(if it==$old then it=$new | ib_set_port($np) else . end)' || return 1
+    cfg_map(if it==$old then it=$new | ib_set_port($np) else . end)
+    | if .route.rules then .route.rules |= map(if (.inbound|type)=="array" then .inbound |= map(if .==$old then $new else . end) elif .inbound==$old then .inbound=$new else . end) else . end' || return 1
   [ "$newtag" != "$tag" ] && meta_move "$tag" "$newtag"
   PICKED=$newtag
   if [ -n "$(jq -r --arg t "$newtag" '.[$t].hop // empty' "$META" 2>/dev/null)" ]; then
@@ -1042,7 +1095,7 @@ edit_cert() {
   local tag=$1
   pick_cert || return 1
   jq_commit --arg t "$tag" --arg c "$CERTS/$CERT_DOMAIN.crt" --arg k "$CERTS/$CERT_DOMAIN.key" "$JQ_IB"'
-    cfg_list |= map(if it==$t then ib_set_cert($c;$k) else . end)' || return 1
+    cfg_map(if it==$t then ib_set_cert($c;$k) else . end)' || return 1
   ok "证书已更换"
 }
 
@@ -1051,7 +1104,7 @@ edit_uuid() {
   local tag=$1 id
   yn "确认重置 UUID？旧 UUID 将立即失效" n || return 1
   id=$(cat /proc/sys/kernel/random/uuid)
-  jq_commit --arg t "$tag" --arg v "$id" "$JQ_IB"'cfg_list |= map(if it==$t then ib_set_uuid($v) else . end)' || return 1
+  jq_commit --arg t "$tag" --arg v "$id" "$JQ_IB"'cfg_map(if it==$t then ib_set_uuid($v) else . end)' || return 1
   ok "UUID 已重置"
 }
 
@@ -1071,35 +1124,31 @@ edit_pw() {
       pw=$(openssl rand -hex 16)
     fi
   fi
-  jq_commit --arg t "$tag" --arg p "$pw" "$JQ_IB"'cfg_list |= map(if it==$t then ib_set_pw($p) else . end)' || return 1
+  jq_commit --arg t "$tag" --arg p "$pw" "$JQ_IB"'cfg_map(if it==$t then ib_set_pw($p) else . end)' || return 1
   ok "认证信息已重置"
 }
 
 # 入站字段：修改 Shadowsocks 加密方式（密码按新密钥长度重置）
-edit_method() {
-  local tag=$1 cur m n pw
-  cur=$(jq -r --arg t "$tag" "$JQ_IB"'cfg_list[]|select(it==$t)|ib_method // ""' "$CFG" 2>/dev/null)
-  choose m "加密方式" "2022-blake3-aes-128-gcm" "2022-blake3-aes-256-gcm" "2022-blake3-chacha20-poly1305" || return 1
-  case $m in
-    1)
-      m=2022-blake3-aes-128-gcm
-      n=16
-      ;;
-    2)
-      m=2022-blake3-aes-256-gcm
-      n=32
-      ;;
-    3)
-      m=2022-blake3-chacha20-poly1305
-      n=32
-      ;;
+ss_key_len() {
+  case $1 in
+    2022-blake3-aes-128-gcm) echo 16 ;;
+    *) echo 32 ;;
   esac
+}
+
+edit_method() {
+  local tag=$1 cur m pw
+  cur=$(jq -r --arg t "$tag" "$JQ_IB"'cfg_list[]|select(it==$t)|ib_method // ""' "$CFG" 2>/dev/null)
+  choose_map m "加密方式" \
+    "2022-blake3-aes-128-gcm|2022-blake3-aes-128-gcm" \
+    "2022-blake3-aes-256-gcm|2022-blake3-aes-256-gcm" \
+    "2022-blake3-chacha20-poly1305|2022-blake3-chacha20-poly1305" || return 1
   [ "$m" = "$cur" ] && {
     inf "未更改"
     return 1
   }
-  pw=$(openssl rand -base64 "$n")
-  jq_commit --arg t "$tag" --arg m "$m" --arg p "$pw" "$JQ_IB"'cfg_list |= map(if it==$t then ib_set_method($m) | ib_set_pw($p) else . end)' || return 1
+  pw=$(openssl rand -base64 "$(ss_key_len "$m")")
+  jq_commit --arg t "$tag" --arg m "$m" --arg p "$pw" "$JQ_IB"'cfg_map(if it==$t then ib_set_method($m) | ib_set_pw($p) else . end)' || return 1
   ok "加密方式已更新，密码已重置"
 }
 
@@ -1167,17 +1216,25 @@ menu_net() {
 
 # ── 入站管理菜单 ──
 commit_inbound() {
-  local new mode
+  local new mode oldmeta
   mode=$(cur_listen)
   prep_listen "$mode" || return 1
-  new=$(jq --argjson i "$2" "$JQ_IB"'cfg_list += [$i | '"$(listen_jq "$mode")"']' "$CFG") || {
+  new=$(jq --argjson i "$2" "$JQ_IB"'cfg_add($i | '"$(listen_jq "$mode")"')' "$CFG") || {
     err "配置生成失败"
     return 1
   }
-  new=$(inb_after_add "$new") || return 1
-  cfg_commit "$new" || return 1
+  new=$(inb_after_add "$new" "$1") || return 1
+  # WireGuard 客户端私钥只能保存于 root-only META；与配置提交一起回滚。
+  if [ "$3" != '{}' ]; then
+    oldmeta=$(cat "$META") || return 1
+    meta_set "$1" "$3" || { err "保存客户端元数据失败，未应用配置"; return 1; }
+    chmod 600 "$META"
+  fi
+  if ! cfg_commit "$new"; then
+    [ "$3" = '{}' ] || meta_edit --argjson m "$oldmeta" '$m'
+    return 1
+  fi
   is_up || reload start
-  [ "$3" = '{}' ] || meta_set "$1" "$3"
   show_link "$1" new
 }
 
@@ -1240,7 +1297,8 @@ menu_inbound() { # $1=tag：单入站操作
         ;;
       3)
         yn "确认删除 $tag？" n || continue
-        jq_commit --arg t "$tag" "$JQ_IB"'del(cfg_list[]|select(it==$t))' || continue
+        jq_commit --arg t "$tag" "$JQ_IB"'cfg_map(select(it!=$t))
+          | if .route.rules then .route.rules |= map(if (.inbound|type)=="array" and (.inbound|index($t))!=null then .inbound -= [$t] | select(.inbound|length>0) elif .inbound==$t then empty else . end) else . end' || continue
         meta_del "$tag"
         relay_apply_rules >/dev/null 2>&1 || true
         ok "已删除"
@@ -1341,6 +1399,8 @@ menu_svc() {
   done
 }
 
+restore_bin() { [ -s "$1" ] && { mv -f "$1" "$BIN"; fix_perms || true; }; }
+
 menu_update() {
   local tag oldbin was_up=0
   screen "更新内核"
@@ -1366,20 +1426,14 @@ menu_update() {
     return
   fi
   if ! cfg_check_tmp "$CFG" >/dev/null 2>&1; then
-    [ -s "$oldbin" ] && {
-      mv -f "$oldbin" "$BIN"
-      fix_perms || true
-    }
+    restore_bin "$oldbin"
     err "新内核无法加载现有配置，已恢复原内核"
     return
   fi
   if svc_write && reload keep; then
     rm -f "$oldbin"
   else
-    [ -s "$oldbin" ] && {
-      mv -f "$oldbin" "$BIN"
-      fix_perms || true
-    }
+    restore_bin "$oldbin"
     if [ $was_up = 1 ]; then reload >/dev/null 2>&1 || warn "回退后旧内核恢复失败"; fi
     err "更新后应用失败，已恢复原内核"
   fi
@@ -2111,11 +2165,16 @@ CORE_INSTALL=core_install
 CORE_PKGS=(curl jq tar openssl ca-certificates iproute2)
 CORE_CMDS=(curl jq tar openssl)
 CORE_PUBKEY_RE='/^PublicKey/'
-PROTOS=(VLESS:add_vless VMess:add_vmess Trojan:add_trojan Shadowsocks:add_ss Hysteria2:add_hy2 TUIC:add_tuic AnyTLS:add_anytls Naive:add_naive Snell:add_snell)
+PROTOS=(VLESS:add_vless VMess:add_vmess Trojan:add_trojan Shadowsocks:add_ss Hysteria2:add_hy2 TUIC:add_tuic AnyTLS:add_anytls Naive:add_naive Snell:add_snell Socks:add_socks WireGuard:add_wireguard)
 
 # ── jq 访问器：把 sing-box 配置结构收敛到 ib_*，通用部分只认 ib_* ──
 JQ_IB='
-  def cfg_list: .inbounds;
+  # cfg_list 只读；跨 inbounds/endpoints 的写入必须使用 cfg_map / cfg_add。
+  def cfg_list: ((.inbounds // []) + [(.endpoints // [])[] | select(.type=="wireguard")]);
+  def cfg_map(f): .inbounds = ((.inbounds // []) | map(f))
+    | if has("endpoints") then .endpoints |= map(if .type=="wireguard" then f else . end) else . end;
+  def cfg_add($i): if $i.type=="wireguard" then .endpoints = ((.endpoints // []) + [$i])
+    else .inbounds = ((.inbounds // []) + [$i]) end;
   def it: .tag;
   def ib_type: .type;
   def ib_kind: .type;
@@ -2133,8 +2192,10 @@ JQ_IB='
     elif .type=="tuic" then "TUIC v5"
     elif .type=="anytls" then "AnyTLS"
     elif .type=="naive" then "Naive·" + (if (.network // "tcp") == "udp" then "QUIC" else "HTTPS" end)
+    elif .type=="socks" then "Socks5·" + (if (.users // [] | length)>0 then "认证" else "无认证" end)
+    elif .type=="wireguard" then "WireGuard·endpoint"
     else "Snell" + (if ((.mode // "default") != "default") then "·" + (.mode|ascii_upcase) else "" end) end);
-  def ib_port_kind: (if (.type=="hysteria2" or .type=="tuic") then "udp" elif .type=="shadowsocks" then "both" elif .type=="naive" then ((.network // "tcp")|ascii_downcase) else "tcp" end);
+  def ib_port_kind: (if (.type=="hysteria2" or .type=="tuic" or .type=="wireguard") then "udp" elif (.type=="shadowsocks" or .type=="socks") then "both" elif .type=="naive" then ((.network // "tcp")|ascii_downcase) else "tcp" end);
   def ib_port_disp: (if ib_port_kind == "both" then "tcp+udp" else ib_port_kind end);
   def ib_cert: (.tls.certificate_path // "");
   def ib_set_cert($c;$k): .tls.certificate_path = $c | .tls.key_path = $k;
@@ -2154,7 +2215,8 @@ ROUTE_DEF='def route_clean: (if (.rules // []) == [] then del(.rules) else . end
 # ── 配置字段顺序：cfg_commit 时统一整理（顶层 / dns / route / 入站 / tls）──
 CFG_TIDY='
   def pick($ks): . as $o
-    | reduce $ks[] as $k ({}; if ($o|has($k)) then . + {($k): $o[$k]} else . end);
+    | (reduce $ks[] as $k ({}; if ($o|has($k)) then . + {($k): $o[$k]} else . end))
+      + ($o | with_entries(select(.key as $k | $ks | index($k) | not)));
   def ib_order: ["type","tag","listen","listen_port","users","network","version","psk","mode","method","password","obfs","up_mbps","down_mbps","tls","transport"];
   def tls_order: ["enabled","server_name","alpn","min_version","certificate_path","key_path","reality"];
   def rule_rank: if (.action // "") == "sniff" then 0
@@ -2165,12 +2227,13 @@ CFG_TIDY='
     | (if .route then .route |= pick(["rules","rule_set"]) else . end)
     | (if .dns then .dns |= pick(["strategy"]) else . end)
     | (if .inbounds then .inbounds |= map((if .tls then .tls |= pick(tls_order) else . end) | pick(ib_order)) else . end)
-    | pick(["log","dns","inbounds","route"]);
+    | (if .endpoints then .endpoints |= map(pick(["type","tag","system","name","mtu","address","private_key","listen_port","peers"])) else . end)
+    | pick(["log","dns","inbounds","endpoints","outbounds","route"]);
 '
 CERT_REFS_JQ='[.inbounds[].tls.certificate_path?]'
 
 L6=
-LMODE_DEF='def lmode: .listen as $l | if $l == "::" then "dual" elif ($l|test(":")) then "v6" else "v4" end; '
+LMODE_DEF='def lmode: if .type=="wireguard" then "dual" else .listen as $l | if $l == "::" then "dual" elif (($l // "")|test(":")) then "v6" else "v4" end end; '
 CN_UA_CHROME='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36'
 CN_UA_IPHONE='Mozilla/5.0 (iPhone; CPU iPhone OS 27_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.0 Mobile/15E148 Safari/604.1'
 
@@ -2273,152 +2336,275 @@ prep_listen() {
 
 listen_jq() {
   case $1 in
-    v4) echo '.listen="0.0.0.0"' ;;
-    v6) echo ".listen=\"$L6\"" ;;
-    *) echo '.listen="::"' ;;
+    v4) echo 'if .type=="wireguard" then . else .listen="0.0.0.0" end' ;;
+    v6) echo "if .type==\"wireguard\" then . else .listen=\"$L6\" end" ;;
+    *) echo 'if .type=="wireguard" then . else .listen="::" end' ;;
   esac
 }
 
 # ── 入站创建 ──
+# ── Socks / WireGuard（原生 endpoint） ──
+# SOCKS 用户名/密码认证没有加密；不提供公网无认证代理开关。
+ask_socks_user() { # $1=变量名 $2=提示
+  local u
+  ask u "$2" user
+  [ "$u" = 0 ] && return 1
+  [[ $u =~ ^[A-Za-z0-9._~-]{1,64}$ ]] || { err "用户名格式无效"; return 1; }
+  printf -v "$1" '%s' "$u"
+}
+
+ask_socks_password() { # $1=变量名 $2=提示
+  local p
+  read -r -s -p "$2" p || return 1
+  printf '\n'
+  [ "$p" = 0 ] && return 1
+  [ -n "$p" ] || p=$(openssl rand -hex 16) || return 1
+  [ "$(LC_ALL=C; printf '%s' "$p" | wc -c)" -le 255 ] || { err "SOCKS5 密码最多 255 字节"; return 1; }
+  printf -v "$1" '%s' "$p"
+}
+
+add_socks() {
+  local port tag username password ib
+  warn "SOCKS 认证及流量不加密；仅用于可信网络或加密隧道，并用防火墙限制来源"
+  ask_port port tcp 1080 || return 1
+  ask_socks_user username "用户名（1-64 位字母/数字/._~-，0=返回）" || return 1
+  ask_socks_password password "密码（回车随机生成，0=返回）: " || return 1
+  tag="socks-$port"
+  ib=$(jq -nc --arg t "$tag" --argjson p "$port" --arg u "$username" --arg w "$password" \
+    '{type:"socks",tag:$t,listen_port:$p,users:[{username:$u,password:$w}]}') || return 1
+  commit_inbound "$tag" "$ib" '{}'
+}
+
+edit_socks_auth() {
+  local tag=$1 username password
+  warn "将替换此入站的全部 SOCKS 用户；不允许关闭认证"
+  ask_socks_user username "新用户名（0=返回）" || return 1
+  ask_socks_password password "新密码（回车随机生成，0=返回）: " || return 1
+  jq_commit --arg t "$tag" --arg u "$username" --arg p "$password" "$JQ_IB"'
+    cfg_map(if it==$t then .users=[{username:$u,password:$p}] else . end)' || return 1
+  ok "SOCKS 认证已更新"
+}
+
+wg_keypair() {
+  local out key value
+  WG_PRIVATE='' WG_PUBLIC=''
+  out=$("$BIN" generate wg-keypair 2>/dev/null) || { err "内核不支持生成 WireGuard 密钥，请升级官方完整版"; return 1; }
+  while read -r key value; do
+    case $key in PrivateKey:) WG_PRIVATE=$value ;; PublicKey:) WG_PUBLIC=$value ;; esac
+  done <<<"$out"
+  [[ $WG_PRIVATE =~ ^[A-Za-z0-9+/]{43}=$ && $WG_PUBLIC =~ ^[A-Za-z0-9+/]{43}=$ ]]
+}
+
+wg_ready() {
+  local v major minor
+  v=$(core_version)
+  IFS=. read -r major minor _ <<<"$v"
+  [[ $major =~ ^[0-9]+$ && $minor =~ ^[0-9]+$ ]] || { err "无法识别内核版本"; return 1; }
+  if [ "$major" -ne 1 ] || [ "$minor" -lt 11 ] || [ "$minor" -ge 17 ]; then
+    err "此 endpoint 配置适用于 sing-box 1.11-1.16；请升级内核或按官方迁移指南调整"
+    return 1
+  fi
+  case $("$BIN" version 2>/dev/null) in *with_wireguard*) ;; *) err "此内核未编译 with_wireguard，不能提供 WireGuard 服务"; return 1 ;; esac
+}
+
+wg_ask_addresses() { # $1=输出 JSON 数组变量 $2=提示 $3=默认 $4=host 时仅 /32 /128
+  local value entry ip prefix max out='[]'
+  ask value "$2（逗号分隔 CIDR，0=返回）" "$3"
+  [ "$value" = 0 ] && return 1
+  local -a entries=()
+  IFS=, read -r -a entries <<<"$value"
+  [ ${#entries[@]} -gt 0 ] && [[ $value != *, ]] || { err "地址不能为空"; return 1; }
+  for entry in "${entries[@]}"; do
+    ip=${entry%/*}; prefix=${entry##*/}
+    [[ $entry == */* && $prefix =~ ^[0-9]{1,3}$ ]] || { err "地址必须带 CIDR 前缀"; return 1; }
+    if valid_ipv4 "$ip"; then
+      max=32
+      # 禁止非标准前导零，避免同一地址重复分配。
+      [[ $ip =~ (^|\.)0[0-9] ]] && { err "IPv4 不允许前导零"; return 1; }
+    elif valid_ipv6 "$ip"; then max=128
+    else err "无效 IP 地址"; return 1; fi
+    prefix=$((10#$prefix))
+    [ "$prefix" -gt 0 ] && [ "$prefix" -le "$max" ] || { err "CIDR 前缀无效"; return 1; }
+    [ "${4:-}" != host ] || [ "$prefix" -eq "$max" ] || { err "客户端仅允许 /32 或 /128，防止越权使用其他隧道地址"; return 1; }
+    entry="${ip,,}/$prefix"
+    out=$(jq -c --arg a "$entry" '. + [$a] | unique' <<<"$out") || return 1
+  done
+  printf -v "$1" '%s' "$out"
+}
+
+wg_peer_input() { # 输出 WG_PEER / WG_CLIENT；客户端私钥只进入 META
+  local addresses=$1 choice public private='' psk
+  choose choice "客户端密钥" "生成新客户端密钥（私钥保存于 root-only meta.json）" "使用已有客户端公钥（私钥留在客户端）" || return 1
+  if [ "$choice" = 1 ]; then
+    wg_keypair || return 1
+    public=$WG_PUBLIC; private=$WG_PRIVATE
+  else
+    ask public "客户端公钥（base64，0=返回）"
+    [ "$public" = 0 ] && return 1
+    [[ $public =~ ^[A-Za-z0-9+/]{43}=$ ]] || { err "公钥需为 32 字节 base64"; return 1; }
+  fi
+  psk=$(openssl rand -base64 32) || return 1
+  WG_PEER=$(jq -nc --arg k "$public" --arg s "$psk" --argjson a "$addresses" \
+    '{public_key:$k,pre_shared_key:$s,allowed_ips:$a}') || return 1
+  WG_CLIENT=$(jq -nc --arg k "$public" --arg p "$private" \
+    '{wg_clients:{($k):{private_key:$p}}}')
+  WG_PRIVATE='' WG_PUBLIC=''
+}
+
+add_wireguard() {
+  local port tag addresses client_addresses server_private ib metadata subnet
+  wg_ready || return 1
+  warn "WireGuard 使用用户态 endpoint（system=false），不创建系统网卡、不修改 IP 转发或防火墙"
+  warn "内核独立监听 UDP 双栈；全局监听模式不限制 WireGuard，请用防火墙限制公网来源/地址族"
+  ask_port port udp 51820 || return 1
+  tag="wireguard-$port"
+  subnet="10.77.$((port % 253 + 1))"
+  wg_ask_addresses addresses "服务端隧道地址" "$subnet.1/24" || return 1
+  wg_ask_addresses client_addresses "首个客户端隧道地址（每客户端唯一）" "$subnet.2/32" host || return 1
+  wg_keypair || return 1
+  server_private=$WG_PRIVATE
+  wg_peer_input "$client_addresses" || return 1
+  ib=$(jq -nc --arg t "$tag" --argjson p "$port" --arg k "$server_private" \
+    --argjson a "$addresses" --argjson peer "$WG_PEER" \
+    '{type:"wireguard",tag:$t,system:false,mtu:1408,address:$a,private_key:$k,listen_port:$p,peers:[$peer]}') || return 1
+  metadata=$WG_CLIENT
+  WG_PRIVATE='' WG_PUBLIC='' WG_PEER='' WG_CLIENT=''
+  commit_inbound "$tag" "$ib" "$metadata"
+}
+
+wg_commit() { # $1=tag $2=完整配置 $3=该 tag 的新 META；失败同时恢复密钥元数据
+  local oldmeta
+  oldmeta=$(cat "$META") || return 1
+  meta_set "$1" "$3" || return 1
+  chmod 600 "$META"
+  if ! cfg_commit "$2"; then
+    meta_edit --argjson m "$oldmeta" '$m' || err "元数据恢复失败，请检查 meta.json"
+    return 1
+  fi
+}
+
+edit_wg_peer() {
+  local tag=$1 choice idx key addresses n m peer clients
+  choose choice "WireGuard 客户端" "添加客户端" "删除客户端" "更换客户端密钥 / PSK" || return 1
+  if [ "$choice" != 1 ]; then
+    local -a opts=() keys=()
+    while IFS=$'\t' read -r key addresses; do
+      [ -n "$key" ] || continue
+      keys+=("$key"); opts+=("$addresses（${key:0:8}…）")
+    done < <(jq -r --arg t "$tag" '.endpoints[]|select(.tag==$t)|.peers[]|[.public_key,(.allowed_ips|if type=="array" then join(", ") else . end)]|@tsv' "$CFG")
+    [ ${#keys[@]} -gt 0 ] || { err "没有客户端"; return 1; }
+    choose idx "选择客户端" "${opts[@]}" || return 1
+    key=${keys[$((idx-1))]}
+    if [ "$choice" = 2 ]; then
+      yn "确认移除此客户端？旧客户端将立即失效" n || return 1
+      n=$(jq --arg t "$tag" --arg k "$key" '.endpoints |= map(if .tag==$t then .peers |= map(select(.public_key!=$k)) else . end)' "$CFG") || return 1
+      m=$(jq -c --arg t "$tag" --arg k "$key" '.[$t] // {} | del(.wg_clients[$k])' "$META") || return 1
+      wg_commit "$tag" "$n" "$m" || return 1
+      ok "客户端已删除"
+      return 0
+    fi
+    yn "确认更换客户端密钥？旧密钥及 PSK 将立即失效" n || return 1
+    addresses=$(jq -c --arg t "$tag" --arg k "$key" '.endpoints[]|select(.tag==$t)|.peers[]|select(.public_key==$k)|.allowed_ips|if type=="array" then . else [.] end' "$CFG")
+  else
+    wg_ask_addresses addresses "新客户端隧道地址（每客户端唯一，如 10.77.1.3/32）" '' host || return 1
+  fi
+  wg_peer_input "$addresses" || return 1
+  peer=$WG_PEER; clients=$WG_CLIENT
+  # 不允许新客户端窃取已有客户端地址；密钥轮换仅替换所选 peer。
+  if jq -e --arg t "$tag" --arg k "${key:-}" --argjson p "$peer" '
+    .endpoints[]|select(.tag==$t)|any(.peers[]; .public_key!=$k and
+      (.public_key==$p.public_key or ((.allowed_ips|if type=="array" then . else [.] end) as $a | any($p.allowed_ips[]; . as $ip | $a|index($ip)))))' "$CFG" >/dev/null; then
+    err "公钥或隧道地址已被其他客户端使用"; return 1
+  fi
+  n=$(jq --arg t "$tag" --arg k "${key:-}" --argjson p "$peer" '.endpoints |= map(if .tag==$t then .peers = ((.peers // [] | map(select(.public_key!=$k))) + [$p]) else . end)' "$CFG") || return 1
+  m=$(jq -c --arg t "$tag" --arg k "${key:-}" --argjson c "$clients" '(.[$t] // {}) | del(.wg_clients[$k]) | .wg_clients = ((.wg_clients // {}) + $c.wg_clients)' "$META") || return 1
+  WG_PEER='' WG_CLIENT=''
+  wg_commit "$tag" "$n" "$m" || return 1
+  ok "客户端已保存；请重新导出对应的 WireGuard 配置"
+}
+
+edit_wg_key() {
+  local tag=$1 n
+  yn "确认轮换服务端私钥？所有客户端都必须更新服务端公钥" n || return 1
+  wg_keypair || return 1
+  n=$(jq --arg t "$tag" --arg k "$WG_PRIVATE" '.endpoints |= map(if .tag==$t then .private_key=$k else . end)' "$CFG") || return 1
+  WG_PRIVATE='' WG_PUBLIC=''
+  cfg_commit "$n" || return 1
+  ok "服务端密钥已轮换；请重新导出全部客户端配置"
+}
+
+edit_wg_address() {
+  local tag=$1 addresses cur
+  cur=$(jq -r --arg t "$tag" '.endpoints[]|select(.tag==$t)|.address|if type=="array" then join(",") else . end' "$CFG") || return 1
+  wg_ask_addresses addresses "服务端隧道地址（请同步规划客户端地址）" "$cur" || return 1
+  jq_commit --arg t "$tag" --argjson a "$addresses" '.endpoints |= map(if .tag==$t then .address=$a else . end)' || return 1
+  ok "服务端隧道地址已更新"
+}
+
 add_ss() {
-  local t method n port pw tag ib
-  choose t "加密方式" "2022-blake3-aes-128-gcm" "2022-blake3-aes-256-gcm" "2022-blake3-chacha20-poly1305" || return
-  case $t in
-    1)
-      method=2022-blake3-aes-128-gcm
-      n=16
-      ;;
-    2)
-      method=2022-blake3-aes-256-gcm
-      n=32
-      ;;
-    3)
-      method=2022-blake3-chacha20-poly1305
-      n=32
-      ;;
-  esac
+  local method port pw tag ib
+  choose_map method "加密方式" \
+    "2022-blake3-aes-128-gcm|2022-blake3-aes-128-gcm" \
+    "2022-blake3-aes-256-gcm|2022-blake3-aes-256-gcm" \
+    "2022-blake3-chacha20-poly1305|2022-blake3-chacha20-poly1305" || return
   ask_port port both 8388 || return
-  pw=$(openssl rand -base64 "$n")
+  pw=$(openssl rand -base64 "$(ss_key_len "$method")")
   tag="ss-$port"
   ib=$(jq -nc --arg tag "$tag" --argjson port "$port" --arg m "$method" --arg p "$pw" \
     '{type:"shadowsocks",tag:$tag,listen_port:$port,method:$m,password:$p}')
   commit_inbound "$tag" "$ib" '{}'
 }
 
-add_vless() {
-  local t net sec port id flow="" d path="" gsvc="" ib m tag sid="" alpn='[]'
-  choose t "传输方式" "TCP" "WebSocket" "gRPC" "HTTPUpgrade" || return
-  case $t in 1) net=tcp ;; 2) net=ws ;; 3) net=grpc ;; 4) net=httpupgrade ;; esac
-  case $net in
-    ws | httpupgrade) alpn='["http/1.1"]' ;;
-    grpc) alpn='["h2"]' ;;
+sb_transport() { # $1=JSON $2=net $3=path $4=service_name
+  case $2 in
+    ws) jq -c --arg p "$3" '.transport={type:"ws",path:$p}' <<<"$1" ;;
+    httpupgrade) jq -c --arg p "$3" '.transport={type:"httpupgrade",path:$p}' <<<"$1" ;;
+    grpc) jq -c --arg s "$4" '.transport={type:"grpc",service_name:$s}' <<<"$1" ;;
+    *) printf '%s\n' "$1" ;;
   esac
-  if [ "$net" = ws ] || [ "$net" = httpupgrade ]; then
+}
+
+sb_reality_tls() {
+  jq -c --arg s "$R_DOMAIN" --arg k "$RPRIV" --arg i "$R_SID" '
+    .tls={enabled:true,server_name:$s,
+          reality:{enabled:true,handshake:{server:$s,server_port:443},private_key:$k,short_id:[$i]}}' <<<"$1"
+}
+
+sb_tls() { # $1=JSON $2=alpn $3=最低版本
+  jq -c --argjson t "$(tls_json "$2" "$3")" '.tls=$t' <<<"$1"
+}
+
+sb_ask_transport() { # $1=net 变量 $2=alpn 变量 $3=是否允许 HTTPUpgrade
+  local specs=("TCP|tcp" "WebSocket|ws" "gRPC|grpc") net
+  [ "$3" = 1 ] && specs+=("HTTPUpgrade|httpupgrade")
+  choose_map net "传输方式" "${specs[@]}" || return 1
+  printf -v "$1" '%s' "$net"
+  case $net in
+    ws | httpupgrade) printf -v "$2" '%s' '["http/1.1"]' ;;
+    grpc) printf -v "$2" '%s' '["h2"]' ;;
+    *) printf -v "$2" '%s' '[]' ;;
+  esac
+}
+
+add_stream_proxy() { # $1=vless|vmess|trojan
+  local proto=$1 net sec port id pw flow="" path="" gsvc="" ib m='{}' tag alpn='[]' tlsmin=""
+  local allow_upgrade=1
+  [ "$proto" = trojan ] && allow_upgrade=0
+  sb_ask_transport net alpn "$allow_upgrade" || return
+  if [[ $net == ws || $net == httpupgrade ]]; then
     sec=tls
   else
-    choose t "安全类型" "REALITY" "TLS" || return
-    case $t in 1) sec=reality ;; 2) sec=tls ;; esac
-  fi
-
-  case $sec in
-    reality)
-      ask_port port tcp 443 || return
-      [ "$port" != 443 ] && warn "建议使用 443 端口"
-      ask d "伪装域名${D}（TLS 1.3，0=返回）${N}" "addons.mozilla.org"
-      [ "$d" = 0 ] && return
-      d=${d#*://}
-      d=${d%%/*}
-      d=${d%%:*}
-      valid_name "$d" || {
-        err "域名无效"
-        return
-      }
-      gen_reality || {
-        err "REALITY 密钥失败"
-        return
-      }
-      sid=$(openssl rand -hex 8)
-      ;;
-    tls)
-      pick_cert || return
-      ask_port port tcp 443 || return
-      ;;
-  esac
-
-  case $net in
-    ws) ask_ws_path path || return ;;
-    httpupgrade) ask_ws_path path "HTTPUpgrade 路径" || return ;;
-    grpc) ask_grpc_name gsvc || return ;;
-  esac
-  [ "$net" = tcp ] && flow=xtls-rprx-vision
-
-  id=$(cat /proc/sys/kernel/random/uuid)
-  tag="vless-$net-$sec-$port"
-
-  ib=$(jq -nc --arg tag "$tag" --argjson port "$port" --arg id "$id" --arg flow "$flow" '
-    {type:"vless",tag:$tag,listen_port:$port,
-     users:[({uuid:$id} + (if $flow!="" then {flow:$flow} else {} end))]}')
-  case $net in
-    ws) ib=$(jq -c --arg p "$path" '.transport={type:"ws",path:$p}' <<<"$ib") ;;
-    httpupgrade) ib=$(jq -c --arg p "$path" '.transport={type:"httpupgrade",path:$p}' <<<"$ib") ;;
-    grpc) ib=$(jq -c --arg s "$gsvc" '.transport={type:"grpc",service_name:$s}' <<<"$ib") ;;
-  esac
-
-  case $sec in
-    reality)
-      ib=$(jq -c --arg s "$d" --arg k "$RPRIV" --arg i "$sid" '
-        .tls={enabled:true,server_name:$s,
-              reality:{enabled:true,handshake:{server:$s,server_port:443},private_key:$k,short_id:[$i]}}' <<<"$ib")
-      m=$(jq -nc --arg p "$RPUB" '{pbk:$p}')
-      ;;
-    tls)
-      ib=$(jq -c --argjson t "$(tls_json "$alpn" "$([ "$net" = tcp ] && echo 1.3 || echo 1.2)")" '.tls=$t' <<<"$ib")
-      m='{}'
-      ;;
-  esac
-  commit_inbound "$tag" "$ib" "$m"
-}
-
-ask_ws_path() { # $1=变量名  [$2=提示标签]
-  local v lb=${2:-WebSocket 路径}
-  ask v "$lb${D}（0=返回）${N}" "/$(openssl rand -hex 4)"
-  [ "$v" = 0 ] && return 1
-  [[ $v == /* ]] || v="/$v"
-  [[ $v =~ ^/[A-Za-z0-9._~/-]*$ ]] || {
-    err "路径含非法字符"
-    return 1
-  }
-  printf -v "$1" '%s' "$v"
-}
-
-ask_grpc_name() {
-  local v
-  ask v "gRPC 服务名${D}（0=返回）${N}" "$(openssl rand -hex 4)"
-  [ "$v" = 0 ] && return 1
-  [[ $v =~ ^[A-Za-z0-9_-]+$ ]] || {
-    err "服务名含非法字符"
-    return 1
-  }
-  printf -v "$1" '%s' "$v"
-}
-
-add_vmess() {
-  local t net sec port id tag ib path="" gsvc="" d sid="" alpn='[]' m='{}'
-  choose t "传输方式" "TCP" "WebSocket" "gRPC" "HTTPUpgrade" || return
-  case $t in 1) net=tcp ;; 2) net=ws ;; 3) net=grpc ;; 4) net=httpupgrade ;; esac
-  case $net in
-    ws | httpupgrade) alpn='["http/1.1"]' ;;
-    grpc) alpn='["h2"]' ;;
-  esac
-  if [ "$net" = ws ] || [ "$net" = httpupgrade ]; then
-    sec=tls
-  else
-    choose t "安全类型" "TLS" "REALITY" "无加密" || return
-    case $t in 1) sec=tls ;; 2) sec=reality ;; 3) sec=none ;; esac
-    if [ "$sec" = none ] && [ "$net" != tcp ]; then
-      err "gRPC 需要 TLS"
-      return
-    fi
+    case $proto in
+      vless) choose_map sec "安全类型" "REALITY|reality" "TLS|tls" || return ;;
+      vmess)
+        choose_map sec "安全类型" "TLS|tls" "REALITY|reality" "无加密|none" || return
+        if [ "$sec" = none ] && [ "$net" != tcp ]; then
+          err "gRPC 需要 TLS"
+          return
+        fi
+        ;;
+      trojan) choose_map sec "安全类型" "TLS|tls" "REALITY|reality" || return ;;
+    esac
   fi
   case $sec in
     tls)
@@ -2427,118 +2613,81 @@ add_vmess() {
       ;;
     reality)
       ask_port port tcp 443 || return
-      [ "$port" != 443 ] && warn "建议使用 443 端口"
-      ask d "伪装域名${D}（TLS 1.3，0=返回）${N}" "addons.mozilla.org"
-      [ "$d" = 0 ] && return
-      d=${d#*://}
-      d=${d%%/*}
-      d=${d%%:*}
-      valid_name "$d" || {
-        err "域名无效"
-        return
-      }
-      gen_reality || {
-        err "REALITY 密钥失败"
-        return
-      }
-      sid=$(openssl rand -hex 8)
+      [ "$port" = 443 ] || warn "建议使用 443 端口"
+      ask_reality_site || return
       ;;
     none)
       warn "明文传输，建议仅内网使用"
       ask_port port tcp 443 || return
       ;;
   esac
-  case $net in
-    ws) ask_ws_path path || return ;;
-    httpupgrade) ask_ws_path path "HTTPUpgrade 路径" || return ;;
-    grpc) ask_grpc_name gsvc || return ;;
-  esac
-  id=$(cat /proc/sys/kernel/random/uuid)
-  tag="vmess-$net-$sec-$port"
-  ib=$(jq -nc --arg tag "$tag" --argjson port "$port" --arg id "$id" \
-    '{type:"vmess",tag:$tag,listen_port:$port,users:[{uuid:$id}]}')
-  case $net in
-    ws) ib=$(jq -c --arg p "$path" '.transport={type:"ws",path:$p}' <<<"$ib") ;;
-    httpupgrade) ib=$(jq -c --arg p "$path" '.transport={type:"httpupgrade",path:$p}' <<<"$ib") ;;
-    grpc) ib=$(jq -c --arg s "$gsvc" '.transport={type:"grpc",service_name:$s}' <<<"$ib") ;;
-  esac
-  case $sec in
-    tls)
-      ib=$(jq -c --argjson t "$(tls_json "$alpn" "")" '.tls=$t' <<<"$ib")
+  ask_net_params "$net" path gsvc || return
+  case $proto in
+    vless)
+      [ "$net" = tcp ] && flow=xtls-rprx-vision
+      [ "$net" = tcp ] && tlsmin=1.3 || tlsmin=1.2
+      id=$(cat /proc/sys/kernel/random/uuid)
+      tag="vless-$net-$sec-$port"
+      ib=$(jq -nc --arg tag "$tag" --argjson port "$port" --arg id "$id" --arg flow "$flow" '
+        {type:"vless",tag:$tag,listen_port:$port,
+         users:[({uuid:$id} + (if $flow!="" then {flow:$flow} else {} end))]}')
       ;;
+    vmess)
+      id=$(cat /proc/sys/kernel/random/uuid)
+      tag="vmess-$net-$sec-$port"
+      ib=$(jq -nc --arg tag "$tag" --argjson port "$port" --arg id "$id" \
+        '{type:"vmess",tag:$tag,listen_port:$port,users:[{uuid:$id}]}')
+      ;;
+    trojan)
+      pw=$(openssl rand -hex 16)
+      tag="trojan-$net-$sec-$port"
+      ib=$(jq -nc --arg tag "$tag" --argjson port "$port" --arg pw "$pw" \
+        '{type:"trojan",tag:$tag,listen_port:$port,users:[{password:$pw}]}')
+      ;;
+  esac
+  ib=$(sb_transport "$ib" "$net" "$path" "$gsvc")
+  case $sec in
     reality)
-      ib=$(jq -c --arg s "$d" --arg k "$RPRIV" --arg i "$sid" '
-        .tls={enabled:true,server_name:$s,
-              reality:{enabled:true,handshake:{server:$s,server_port:443},private_key:$k,short_id:[$i]}}' <<<"$ib")
+      ib=$(sb_reality_tls "$ib")
       m=$(jq -nc --arg p "$RPUB" '{pbk:$p}')
       ;;
+    tls) ib=$(sb_tls "$ib" "$alpn" "$tlsmin") ;;
   esac
   commit_inbound "$tag" "$ib" "$m"
 }
 
-add_trojan() {
-  local t net sec port pw tag ib path="" gsvc="" d sid="" alpn='[]' m='{}'
-  choose t "传输方式" "TCP" "WebSocket" "gRPC" || return
-  case $t in 1) net=tcp ;; 2) net=ws ;; 3) net=grpc ;; esac
-  case $net in
-    ws) alpn='["http/1.1"]' ;;
-    grpc) alpn='["h2"]' ;;
-  esac
-  if [ "$net" = ws ]; then
-    sec=tls
-  else
-    choose t "安全类型" "TLS" "REALITY" || return
-    case $t in 1) sec=tls ;; 2) sec=reality ;; esac
-  fi
-  case $sec in
-    tls)
-      pick_cert || return
-      ask_port port tcp 443 || return
-      ;;
-    reality)
-      ask_port port tcp 443 || return
-      [ "$port" != 443 ] && warn "建议使用 443 端口"
-      ask d "伪装域名${D}（TLS 1.3，0=返回）${N}" "addons.mozilla.org"
-      [ "$d" = 0 ] && return
-      d=${d#*://}
-      d=${d%%/*}
-      d=${d%%:*}
-      valid_name "$d" || {
-        err "域名无效"
-        return
-      }
-      gen_reality || {
-        err "REALITY 密钥失败"
-        return
-      }
-      sid=$(openssl rand -hex 8)
-      ;;
-  esac
-  case $net in
-    ws) ask_ws_path path || return ;;
-    grpc) ask_grpc_name gsvc || return ;;
-  esac
-  pw=$(openssl rand -hex 16)
-  tag="trojan-$net-$sec-$port"
-  ib=$(jq -nc --arg tag "$tag" --argjson port "$port" --arg pw "$pw" \
-    '{type:"trojan",tag:$tag,listen_port:$port,users:[{password:$pw}]}')
-  case $net in
-    ws) ib=$(jq -c --arg p "$path" '.transport={type:"ws",path:$p}' <<<"$ib") ;;
-    grpc) ib=$(jq -c --arg s "$gsvc" '.transport={type:"grpc",service_name:$s}' <<<"$ib") ;;
-  esac
-  case $sec in
-    tls)
-      ib=$(jq -c --argjson t "$(tls_json "$alpn" "")" '.tls=$t' <<<"$ib")
-      ;;
-    reality)
-      ib=$(jq -c --arg s "$d" --arg k "$RPRIV" --arg i "$sid" '
-        .tls={enabled:true,server_name:$s,
-              reality:{enabled:true,handshake:{server:$s,server_port:443},private_key:$k,short_id:[$i]}}' <<<"$ib")
-      m=$(jq -nc --arg p "$RPUB" '{pbk:$p}')
-      ;;
-  esac
-  commit_inbound "$tag" "$ib" "$m"
+add_vless() { add_stream_proxy vless; }
+
+valid_ws_path() { [[ $1 =~ ^/[A-Za-z0-9._~/-]*$ ]]; }
+
+ask_ws_path() { # $1=变量名  [$2=提示标签]
+  local v lb=${2:-WebSocket 路径}
+  ask v "$lb${D}（0=返回）${N}" "/$(openssl rand -hex 4)"
+  [ "$v" = 0 ] && return 1
+  [[ $v == /* ]] || v="/$v"
+  valid_ws_path "$v" || {
+    err "路径含非法字符"
+    return 1
+  }
+  printf -v "$1" '%s' "$v"
 }
+
+valid_grpc_name() { [[ $1 =~ ^[A-Za-z0-9_-]+$ ]]; }
+
+ask_grpc_name() {
+  local v
+  ask v "gRPC 服务名${D}（0=返回）${N}" "$(openssl rand -hex 4)"
+  [ "$v" = 0 ] && return 1
+  valid_grpc_name "$v" || {
+    err "服务名含非法字符"
+    return 1
+  }
+  printf -v "$1" '%s' "$v"
+}
+
+add_vmess() { add_stream_proxy vmess; }
+
+add_trojan() { add_stream_proxy trojan; }
 
 add_tuic() {
   local port id pw tag ib
@@ -2553,17 +2702,9 @@ add_tuic() {
 }
 
 add_naive() {
-  local t net port pw tag ib alpn
-  choose t "传输方式" "HTTPS（TCP）" "QUIC（UDP）" || return
-  case $t in 1)
-    net=tcp
-    alpn='["h2"]'
-    ;;
-  2)
-    net=udp
-    alpn='["h3"]'
-    ;;
-  esac
+  local net port pw tag ib alpn
+  choose_map net "传输方式" "HTTPS（TCP）|tcp" "QUIC（UDP）|udp" || return
+  [ "$net" = tcp ] && alpn='["h2"]' || alpn='["h3"]'
   pick_cert || return
   ask_port port "$net" 443 || return
   pw=$(openssl rand -hex 16)
@@ -2586,15 +2727,10 @@ add_tls_pw() {
 }
 
 add_hy2() {
-  local port pw tag ib oc otype="" opw="" up down
+  local port pw tag ib otype opw="" up down
   pick_cert || return
   ask_port port udp 443 || return
-  choose oc "混淆方式" "关闭" "Salamander" "Gecko" || return
-  case $oc in
-    2) otype=salamander ;;
-    3) otype=gecko ;;
-    *) otype="" ;;
-  esac
+  choose_map otype "混淆方式" "关闭|" "Salamander|salamander" "Gecko|gecko" || return
   if [ -n "$otype" ]; then
     opw=$(openssl rand -hex 16)
     ask opw "混淆密码${D}（回车随机，0=返回）${N}" "$opw"
@@ -2631,9 +2767,8 @@ add_hy2() {
 add_anytls() { add_tls_pw anytls anytls tcp; }
 
 add_snell() {
-  local o port psk tag ib mode=""
-  choose o "加密模式" "default（混淆 + AES）" "unshaped（仅 AES）" "unsafe-raw（明文）" || return
-  case $o in 1) mode="" ;; 2) mode=unshaped ;; 3) mode=unsafe-raw ;; esac
+  local port psk tag ib mode=""
+  choose_map mode "加密模式" "default（混淆 + AES）|" "unshaped（仅 AES）|unshaped" "unsafe-raw（明文）|unsafe-raw" || return
   ask_port port tcp 6160 || return
   psk=$(openssl rand -hex 16)
   tag="snell-$port"
@@ -2644,7 +2779,54 @@ add_snell() {
 }
 
 # ── 分享链接 ──
+wg_public_key() { # 从 X25519 私钥导出公钥，不把服务端私钥写入客户端配置
+  local private=$1 public
+  public=$({ printf '\060\056\002\001\000\060\005\006\003\053\145\156\004\042\004\040';
+    printf '%s' "$private" | openssl base64 -d -A; } \
+    | openssl pkey -inform DER -pubout -outform DER 2>/dev/null | tail -c 32 | openssl base64 -A) || return 1
+  [[ $public =~ ^[A-Za-z0-9+/]{43}=$ ]] || return 1
+  printf '%s' "$public"
+}
+
+wg_client_config() {
+  local tag=$1 host=$2 port private public peer key client psk addresses routes dns idx=0
+  port=$(jq -r --arg t "$tag" '.endpoints[]|select(.tag==$t)|.listen_port' "$CFG") || return 1
+  private=$(jq -r --arg t "$tag" '.endpoints[]|select(.tag==$t)|.private_key' "$CFG") || return 1
+  public=$(wg_public_key "$private") || { err "无法导出服务端公钥"; return 1; }
+  private=
+  [[ $host != *:* ]] || host="[$host]"
+  while IFS= read -r peer; do
+    idx=$((idx+1))
+    key=$(jq -r '.public_key' <<<"$peer")
+    client=$(jq -r --arg t "$tag" --arg k "$key" '.[$t].wg_clients[$k].private_key // ""' "$META") || return 1
+    [ -n "$client" ] || client='<CLIENT_PRIVATE_KEY>'
+    psk=$(jq -r '.pre_shared_key // ""' <<<"$peer")
+    addresses=$(jq -r '.allowed_ips | if type=="array" then . else [.] end | join(", ")' <<<"$peer")
+    routes='' dns=''
+    [[ $addresses != *.* ]] || { routes='0.0.0.0/0'; dns=1.1.1.1; }
+    if [[ $addresses == *:* ]]; then routes+="${routes:+, }::/0"; [ -n "$dns" ] || dns='2606:4700:4700::1111'; fi
+    printf '# %s — client %s (%s…)\n[Interface]\nPrivateKey = %s\nAddress = %s\nMTU = 1408\n' "$tag" "$idx" "${key:0:8}" "$client" "$addresses"
+    [ -z "$dns" ] || printf 'DNS = %s\n' "$dns"
+    printf '\n[Peer]\nPublicKey = %s\n' "$public"
+    [ -z "$psk" ] || printf 'PresharedKey = %s\n' "$psk"
+    printf 'Endpoint = %s:%s\nAllowedIPs = %s\nPersistentKeepalive = 25\n\n' "$host" "$port" "$routes"
+  done < <(jq -c --arg t "$tag" '.endpoints[]|select(.tag==$t)|.peers[]?' "$CFG")
+  [ "$idx" -gt 0 ] || inf "暂无客户端；请在修改配置中添加客户端"
+}
+
+sb_yaml_stream() { # $1=net $2=path $3=service_name
+  case $1 in
+    grpc) printf '    network: grpc\n    grpc-opts:\n      grpc-service-name: %s\n' "$3" ;;
+    ws) printf '    network: ws\n    ws-opts:\n      path: %s\n' "$2" ;;
+    httpupgrade) printf '    network: ws\n    ws-opts:\n      path: %s\n      v2ray-http-upgrade: true\n' "$2" ;;
+  esac
+}
+
 link_of() {
+  if jq -e --arg t "$1" 'any(.endpoints[]?; .type=="wireguard" and .tag==$t)' "$CFG" >/dev/null 2>&1; then
+    wg_client_config "$1" "$2"
+    return $?
+  fi
   local tag=$1 host=$2 sfx=${3:-} proto port cred flow net path gsvc sec sni sid pbk ssm ssp psk q pin name uh vj obfs_type obfs_pw hop uname upass netw sn su
   {
     read -r proto
@@ -2667,8 +2849,8 @@ link_of() {
     read -r uname
     read -r upass
     read -r netw
-  } < <(jq -rs --arg t "$tag" '
-    (.[0].inbounds[]|select(.tag==$t)) as $i | (.[1][$t] // {}) as $x
+  } < <(jq -rs --arg t "$tag" "$JQ_IB"'
+    ((.[0]|cfg_list)[]|select(.tag==$t)) as $i | (.[1][$t] // {}) as $x
     | $i.users[0] as $u | $i.tls as $s | $i.transport as $r
     | [ $i.type, ($i.listen_port|tostring),
         ($u.uuid // $u.password // ""), ($u.flow // ""),
@@ -2685,6 +2867,11 @@ link_of() {
   uh=$host
   [[ $host == *:* ]] && uh="[$host]"
   case $proto in
+    socks)
+      if [ -n "$uname" ]; then
+        echo "socks5://$(urlenc "$uname"):$(urlenc "$upass")@$uh:$port#$name"
+      else echo "socks5://$uh:$port#$name"; fi
+      ;;
     vless)
       q="encryption=none&security=$sec&sni=$(urlenc "$sni")&fp=chrome"
       if [ "$sec" = reality ]; then
@@ -2704,12 +2891,7 @@ link_of() {
       ;;
     vmess)
       if [ "$sec" = reality ]; then
-        sn=""
-        case $net in
-          grpc) sn=$(printf '    network: grpc\n    grpc-opts:\n      grpc-service-name: %s\n' "$gsvc") ;;
-          ws) sn=$(printf '    network: ws\n    ws-opts:\n      path: %s\n' "$path") ;;
-          httpupgrade) sn=$(printf '    network: ws\n    ws-opts:\n      path: %s\n      v2ray-http-upgrade: true\n' "$path") ;;
-        esac
+        sn=$(sb_yaml_stream "$net" "$path" "$gsvc")
         printf '  - name: %s\n    type: vmess\n    server: %s\n    port: %s\n    uuid: %s\n    cipher: auto\n    tls: true\n    servername: %s\n    client-fingerprint: chrome\n    reality-opts:\n      public-key: %s\n      short-id: %s\n%s' \
           "$tag$sfx" "$host" "$port" "$cred" "$sni" "$pbk" "$sid" "$sn"
       else
@@ -2730,12 +2912,7 @@ link_of() {
       ;;
     trojan)
       if [ "$sec" = reality ]; then
-        sn=""
-        case $net in
-          grpc) sn=$(printf '    network: grpc\n    grpc-opts:\n      grpc-service-name: %s\n' "$gsvc") ;;
-          ws) sn=$(printf '    network: ws\n    ws-opts:\n      path: %s\n' "$path") ;;
-          httpupgrade) sn=$(printf '    network: ws\n    ws-opts:\n      path: %s\n      v2ray-http-upgrade: true\n' "$path") ;;
-        esac
+        sn=$(sb_yaml_stream "$net" "$path" "$gsvc")
         printf '  - name: %s\n    type: trojan\n    server: %s\n    port: %s\n    password: %s\n    sni: %s\n    client-fingerprint: chrome\n    reality-opts:\n      public-key: %s\n      short-id: %s\n%s' \
           "$tag$sfx" "$host" "$port" "$cred" "$sni" "$pbk" "$sid" "$sn"
       else
@@ -2791,7 +2968,7 @@ link_of() {
 show_link() {
   local tag=$1 mode ty desc port mh hop sec h hs=() sfx
   IFS=$'\x1f' read -r mode ty desc port mh hop sec < <(jq -rs --arg t "$tag" "$JQ_IB$LMODE_DEF"'
-    (.[1] // {}) as $m | .[0].inbounds[]|select(.tag==$t) |
+    (.[1] // {}) as $m | (.[0]|cfg_list)[]|select(.tag==$t) |
     [ lmode, ib_kind, ib_desc, "\(ib_port)/\(ib_port_disp)",
       (if ib_sec == "reality" then "" else (ib_cert | split("/") | last // "" | sub("\\.crt$"; "")) end),
       ($m[$t].hop // ""), ib_sec ] | join("\u001f")' "$CFG" "$META")
@@ -2923,7 +3100,15 @@ core_version() { "$BIN" version 2>/dev/null | head -1 | awk '{print $3}'; }
 
 core_gen_keypair() { "$BIN" generate reality-keypair; }
 
-inb_after_add() { printf '%s\n' "$1"; }
+inb_after_add() {
+  # endpoint 也属于出口；显式创建 direct，避免仅有 WG 时将流量路由回隧道。
+  jq --arg t "${2:-}" '
+    if any(.endpoints[]?; .type=="wireguard" and .tag==$t) then
+      if any(.outbounds[]?; .tag=="sb-wg-direct" and .type!="direct") then error("sb-wg-direct 标签被其他出口使用")
+      else .outbounds = ((.outbounds // []) | if any(.tag=="sb-wg-direct") then . else . + [{type:"direct",tag:"sb-wg-direct"}] end)
+        | .route.rules = ((.route.rules // []) + [{inbound:[$t],action:"route",outbound:"sb-wg-direct"}]) end
+    else . end' <<<"$1"
+}
 
 listen_v6_note() { inf "已绑定 $L6（变更需重设）"; }
 
@@ -2965,20 +3150,23 @@ egress_apply() {
 # ── 修改入站字段 ──
 edit_summary() { # $1=tag：打印当前摘要（screen 之后调用）
   local tag=$1 ty desc port portk l v
-  IFS='|' read -r ty desc port portk < <(jq -r --arg t "$tag" "$JQ_IB"'.inbounds[]|select(.tag==$t)|"\(ib_kind)|\(ib_desc)|\(ib_port)|\(ib_port_disp)"' "$CFG")
+  IFS='|' read -r ty desc port portk < <(jq -r --arg t "$tag" "$JQ_IB"'cfg_list[]|select(.tag==$t)|"\(ib_kind)|\(ib_desc)|\(ib_port)|\(ib_port_disp)"' "$CFG")
   [ -n "$ty" ] || return 1
   row 类型 "$desc"
   row 端口 "$port/$portk"
   while IFS=$'\t' read -r l v; do
     [ -n "$l" ] && row "$l" "$v"
-  done < <(jq -rs --arg t "$tag" '
+  done < <(jq -rs --arg t "$tag" "$JQ_IB"'
     (.[1][$t] // {}) as $m
-    | .[0].inbounds[] | select(.tag==$t)
+    | (.[0]|cfg_list)[] | select(.tag==$t)
     | (if (.transport.path // "") != "" then ["路径", .transport.path] else empty end),
       (if (.transport.service_name // "") != "" then ["gRPC 服务名", .transport.service_name] else empty end),
       (if .tls.reality.enabled == true then ["伪装域名", (.tls.reality.handshake.server // "")]
        elif (.tls.certificate_path // "") != "" then ["证书", ((.tls.certificate_path | split("/") | last) | sub("\\.crt$"; ""))] else empty end),
       (if .type=="shadowsocks" then ["加密方式", .method] else empty end),
+      (if .type=="socks" then ["用户名", (.users[0].username // "无")] else empty end),
+      (if .type=="wireguard" then ["服务端地址", (.address | if type=="array" then join(", ") else . end)],
+         ["客户端数", ((.peers // []) | length | tostring)], ["MTU", (.mtu // 1408 | tostring)] else empty end),
       (if .type=="naive" then ["传输方式", (if (.network // "tcp")=="udp" then "QUIC（UDP）" else "HTTPS（TCP）" end)] else empty end),
       (if .type=="snell" then ["加密模式", (.mode // "default")] else empty end),
       (if .type=="hysteria2" then
@@ -2991,125 +3179,84 @@ edit_summary() { # $1=tag：打印当前摘要（screen 之后调用）
   return 0
 }
 
+edit_opt() {
+  EDIT_OPTS+=("$1")
+  EDIT_ACTS+=("$2")
+}
+
+add_net_edit_opts() {
+  case $1 in
+    ws) edit_opt "修改 WebSocket 路径" path ;;
+    httpupgrade) edit_opt "修改 HTTPUpgrade 路径" path ;;
+    xhttp) edit_opt "修改 XHTTP 路径" path ;;
+    grpc) edit_opt "修改 gRPC 服务名" gsvc ;;
+  esac
+}
+
+add_sec_edit_opts() {
+  case $1 in
+    reality) edit_opt "修改伪装域名" sni ;;
+    tls) edit_opt "更换证书" cert ;;
+  esac
+}
+
 edit_options() { # $1=tag：填充 EDIT_OPTS / EDIT_ACTS
   local tag=$1 proto sec net
-  IFS='|' read -r proto sec net < <(jq -r --arg t "$tag" "$JQ_IB"'.inbounds[]|select(.tag==$t)|"\(ib_type)|\(ib_sec)|\(ib_net)"' "$CFG")
+  IFS='|' read -r proto sec net < <(jq -r --arg t "$tag" "$JQ_IB"'cfg_list[]|select(.tag==$t)|"\(ib_type)|\(ib_sec)|\(ib_net)"' "$CFG")
   [ -n "$proto" ] || return 1
-  EDIT_OPTS=("修改端口")
-  EDIT_ACTS=(port)
+  edit_opt "修改端口" port
   case $proto in
-    vless)
-      [ "$net" = ws ] && {
-        EDIT_OPTS+=("修改 WebSocket 路径")
-        EDIT_ACTS+=(path)
-      }
-      [ "$net" = httpupgrade ] && {
-        EDIT_OPTS+=("修改 HTTPUpgrade 路径")
-        EDIT_ACTS+=(path)
-      }
-      [ "$net" = grpc ] && {
-        EDIT_OPTS+=("修改 gRPC 服务名")
-        EDIT_ACTS+=(gsvc)
-      }
-      [ "$sec" = reality ] && {
-        EDIT_OPTS+=("修改伪装域名")
-        EDIT_ACTS+=(sni)
-      }
-      [ "$sec" = tls ] && {
-        EDIT_OPTS+=("更换证书")
-        EDIT_ACTS+=(cert)
-      }
-      EDIT_OPTS+=("重置 UUID")
-      EDIT_ACTS+=(uuid)
+    socks)
+      edit_opt "修改认证" socks_auth
+      edit_opt "重置密码" pw
+      ;;
+    wireguard)
+      edit_opt "管理客户端" wg_peer
+      edit_opt "轮换服务端密钥" wg_key
+      edit_opt "修改服务端隧道地址" wg_address
+      ;;
+    vless | vmess)
+      add_net_edit_opts "$net"
+      add_sec_edit_opts "$sec"
+      edit_opt "重置 UUID" uuid
       ;;
     shadowsocks)
-      EDIT_OPTS+=("修改加密方式")
-      EDIT_ACTS+=(method)
-      EDIT_OPTS+=("重置密码")
-      EDIT_ACTS+=(pw)
-      ;;
-    vmess)
-      [ "$net" = ws ] && {
-        EDIT_OPTS+=("修改 WebSocket 路径")
-        EDIT_ACTS+=(path)
-      }
-      [ "$net" = httpupgrade ] && {
-        EDIT_OPTS+=("修改 HTTPUpgrade 路径")
-        EDIT_ACTS+=(path)
-      }
-      [ "$net" = grpc ] && {
-        EDIT_OPTS+=("修改 gRPC 服务名")
-        EDIT_ACTS+=(gsvc)
-      }
-      [ "$sec" = reality ] && {
-        EDIT_OPTS+=("修改伪装域名")
-        EDIT_ACTS+=(sni)
-      }
-      [ "$sec" = tls ] && {
-        EDIT_OPTS+=("更换证书")
-        EDIT_ACTS+=(cert)
-      }
-      EDIT_OPTS+=("重置 UUID")
-      EDIT_ACTS+=(uuid)
+      edit_opt "修改加密方式" method
+      edit_opt "重置密码" pw
       ;;
     trojan)
-      [ "$net" = ws ] && {
-        EDIT_OPTS+=("修改 WebSocket 路径")
-        EDIT_ACTS+=(path)
-      }
-      [ "$net" = grpc ] && {
-        EDIT_OPTS+=("修改 gRPC 服务名")
-        EDIT_ACTS+=(gsvc)
-      }
+      add_net_edit_opts "$net"
       if [ "$sec" = reality ]; then
-        EDIT_OPTS+=("修改伪装域名")
-        EDIT_ACTS+=(sni)
+        edit_opt "修改伪装域名" sni
       else
-        EDIT_OPTS+=("更换证书")
-        EDIT_ACTS+=(cert)
+        edit_opt "更换证书" cert
       fi
-      EDIT_OPTS+=("重置密码")
-      EDIT_ACTS+=(pw)
+      edit_opt "重置密码" pw
       ;;
     tuic)
-      EDIT_OPTS+=("更换证书")
-      EDIT_ACTS+=(cert)
-      EDIT_OPTS+=("重置 UUID")
-      EDIT_ACTS+=(uuid)
-      EDIT_OPTS+=("重置密码")
-      EDIT_ACTS+=(pw)
+      edit_opt "更换证书" cert
+      edit_opt "重置 UUID" uuid
+      edit_opt "重置密码" pw
       ;;
     naive)
-      EDIT_OPTS+=("更换证书")
-      EDIT_ACTS+=(cert)
-      EDIT_OPTS+=("修改传输方式")
-      EDIT_ACTS+=(net)
-      EDIT_OPTS+=("重置密码")
-      EDIT_ACTS+=(pw)
+      edit_opt "更换证书" cert
+      edit_opt "修改传输方式" net
+      edit_opt "重置密码" pw
       ;;
     hysteria2)
-      EDIT_OPTS+=("更换证书")
-      EDIT_ACTS+=(cert)
-      EDIT_OPTS+=("重置密码")
-      EDIT_ACTS+=(pw)
-      EDIT_OPTS+=("修改混淆")
-      EDIT_ACTS+=(obfs)
-      EDIT_OPTS+=("带宽设置")
-      EDIT_ACTS+=(bw)
-      EDIT_OPTS+=("端口跳跃")
-      EDIT_ACTS+=(hop)
+      edit_opt "更换证书" cert
+      edit_opt "重置密码" pw
+      edit_opt "修改混淆" obfs
+      edit_opt "带宽设置" bw
+      edit_opt "端口跳跃" hop
       ;;
     anytls)
-      EDIT_OPTS+=("更换证书")
-      EDIT_ACTS+=(cert)
-      EDIT_OPTS+=("重置密码")
-      EDIT_ACTS+=(pw)
+      edit_opt "更换证书" cert
+      edit_opt "重置密码" pw
       ;;
     snell)
-      EDIT_OPTS+=("重置 PSK")
-      EDIT_ACTS+=(pw)
-      EDIT_OPTS+=("修改加密模式")
-      EDIT_ACTS+=(mode)
+      edit_opt "重置 PSK" pw
+      edit_opt "修改加密模式" mode
       ;;
   esac
   return 0
@@ -3117,25 +3264,16 @@ edit_options() { # $1=tag：填充 EDIT_OPTS / EDIT_ACTS
 
 edit_sni() {
   local tag=$1 cur d
-  cur=$(jq -r --arg t "$tag" "$JQ_IB"'.inbounds[]|select(.tag==$t)|.tls.reality.handshake.server // ""' "$CFG")
-  ask d "伪装域名${D}（0=返回）${N}" "$cur"
-  [ "$d" = 0 ] && return 1
-  d=${d#*://}
-  d=${d%%/*}
-  d=${d%%:*}
-  valid_name "$d" || {
-    err "域名无效"
-    return 1
-  }
+  cur=$(jq -r --arg t "$tag" "$JQ_IB"'cfg_list[]|select(.tag==$t)|.tls.reality.handshake.server // ""' "$CFG")
+  ask_clean_domain d "伪装域名${D}（0=返回）${N}" "$cur" || return 1
   jq_commit --arg t "$tag" --arg d "$d" '.inbounds |= map(if .tag==$t then .tls.server_name=$d | .tls.reality.handshake.server=$d else . end)' || return 1
   ok "伪装域名已更新"
 }
 
 edit_mode() {
   local tag=$1 cur m
-  cur=$(jq -r --arg t "$tag" "$JQ_IB"'.inbounds[]|select(.tag==$t)|.mode // "default"' "$CFG")
-  choose m "Snell 加密模式" "default（混淆 + AES）" "unshaped（仅 AES）" "unsafe-raw（明文）" || return 1
-  case $m in 1) m=default ;; 2) m=unshaped ;; 3) m=unsafe-raw ;; esac
+  cur=$(jq -r --arg t "$tag" "$JQ_IB"'cfg_list[]|select(.tag==$t)|.mode // "default"' "$CFG")
+  choose_map m "Snell 加密模式" "default（混淆 + AES）|default" "unshaped（仅 AES）|unshaped" "unsafe-raw（明文）|unsafe-raw" || return 1
   [ "$m" = "$cur" ] && {
     inf "未更改"
     return 1
@@ -3150,11 +3288,11 @@ edit_mode() {
 
 edit_path() {
   local tag=$1 cur p lb
-  IFS='|' read -r cur lb < <(jq -r --arg t "$tag" "$JQ_IB"'.inbounds[]|select(.tag==$t)|"\(.transport.path // "")|\(if .transport.type=="httpupgrade" then "HTTPUpgrade 路径" else "WebSocket 路径" end)"' "$CFG")
+  IFS='|' read -r cur lb < <(jq -r --arg t "$tag" "$JQ_IB"'cfg_list[]|select(.tag==$t)|"\(.transport.path // "")|\(if .transport.type=="httpupgrade" then "HTTPUpgrade 路径" else "WebSocket 路径" end)"' "$CFG")
   ask p "${lb}${D}（0=返回）${N}" "$cur"
   [ "$p" = 0 ] && return 1
   [[ $p == /* ]] || p="/$p"
-  [[ $p =~ ^/[A-Za-z0-9._~/-]*$ ]] || {
+  valid_ws_path "$p" || {
     err "路径含非法字符"
     return 1
   }
@@ -3164,10 +3302,10 @@ edit_path() {
 
 edit_gsvc() {
   local tag=$1 cur g
-  cur=$(jq -r --arg t "$tag" "$JQ_IB"'.inbounds[]|select(.tag==$t)|.transport.service_name // ""' "$CFG")
+  cur=$(jq -r --arg t "$tag" "$JQ_IB"'cfg_list[]|select(.tag==$t)|.transport.service_name // ""' "$CFG")
   ask g "gRPC 服务名${D}（0=返回）${N}" "$cur"
   [ "$g" = 0 ] && return 1
-  [[ $g =~ ^[A-Za-z0-9_-]+$ ]] || {
+  valid_grpc_name "$g" || {
     err "服务名含非法字符"
     return 1
   }
@@ -3176,24 +3314,15 @@ edit_gsvc() {
 }
 
 edit_net() { # Naive：切换 HTTPS（TCP）/ QUIC（UDP）
-  local tag=$1 cur t port net alpn newtag
-  cur=$(jq -r --arg t "$tag" "$JQ_IB"'.inbounds[]|select(.tag==$t)|.network // "tcp"' "$CFG")
-  choose t "传输方式" "HTTPS（TCP）" "QUIC（UDP）" || return 1
-  case $t in
-    1)
-      net=tcp
-      alpn='["h2"]'
-      ;;
-    2)
-      net=udp
-      alpn='["h3"]'
-      ;;
-  esac
+  local tag=$1 cur port net alpn newtag
+  cur=$(jq -r --arg t "$tag" "$JQ_IB"'cfg_list[]|select(.tag==$t)|.network // "tcp"' "$CFG")
+  choose_map net "传输方式" "HTTPS（TCP）|tcp" "QUIC（UDP）|udp" || return 1
+  [ "$net" = tcp ] && alpn='["h2"]' || alpn='["h3"]'
   [ "$net" = "$cur" ] && {
     inf "未更改"
     return 1
   }
-  port=$(jq -r --arg t "$tag" "$JQ_IB"'.inbounds[]|select(.tag==$t)|ib_port' "$CFG")
+  port=$(jq -r --arg t "$tag" "$JQ_IB"'cfg_list[]|select(.tag==$t)|ib_port' "$CFG")
   port_switch_free "$tag" "$port" "$net" || return 1
   newtag=$tag
   case $tag in naive-*) newtag="naive-$net-$port" ;; esac
@@ -3202,7 +3331,7 @@ edit_net() { # Naive：切换 HTTPS（TCP）/ QUIC（UDP）
     return 1
   fi
   jq_commit --arg old "$tag" --arg new "$newtag" --arg n "$net" --argjson a "$alpn" "$JQ_IB"'
-    cfg_list |= map(if it==$old then it=$new | .network=$n | .tls.alpn=$a else . end)' || return 1
+    cfg_map(if it==$old then it=$new | .network=$n | .tls.alpn=$a else . end)' || return 1
   [ "$newtag" != "$tag" ] && meta_move "$tag" "$newtag"
   PICKED=$newtag
   ok "传输方式已更新"
@@ -3210,7 +3339,7 @@ edit_net() { # Naive：切换 HTTPS（TCP）/ QUIC（UDP）
 
 edit_obfs() {
   local tag=$1 oc otype opw
-  choose oc "混淆方式" "关闭" "Salamander" "Gecko" || return 1
+  choose_map oc "混淆方式" "关闭|1" "Salamander|2" "Gecko|3" || return 1
   if [ "$oc" = 1 ]; then
     jq_commit --arg t "$tag" '.inbounds |= map(if .tag==$t then del(.obfs) else . end)' || return 1
   else
