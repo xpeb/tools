@@ -550,11 +550,13 @@ set_bool() { # 写布尔键（参数：文件 键 1/0）
 }
 
 # ── 输入校验 ──────────────────────────────────────────────────────────────
-valid_listen() { # 校验监听地址（:15300 / HOST:15300 / :15300-15307）
-  local s=$1 host port a b
+valid_listen() { # 校验监听地址（:15300 / HOST:15300 / 范围 :15300-15307 / 列表 :443,8443，最多 64 个端口）
+  local s=$1 host ports item a b p n=0 seen=' '
+  local IFS=,
   [[ $s == *:* ]] || return 1
   host=${s%:*}
-  port=${s##*:}
+  ports=${s##*:}
+  [ -n "$ports" ] || return 1
   if [ -n "$host" ]; then
     if [[ $host == \[*\] ]]; then
       host=${host#\[}
@@ -564,17 +566,26 @@ valid_listen() { # 校验监听地址（:15300 / HOST:15300 / :15300-15307）
       valid_host "$host" || return 1
     fi
   fi
-  if [[ $port =~ ^[0-9]{1,5}$ ]]; then
-    [ "$((10#$port))" -ge 1 ] && [ "$((10#$port))" -le 65535 ]
-    return
-  fi
-  if [[ $port =~ ^([0-9]{1,5})-([0-9]{1,5})$ ]]; then
-    a=$((10#${BASH_REMATCH[1]}))
-    b=$((10#${BASH_REMATCH[2]}))
-    [ "$a" -ge 1 ] && [ "$b" -le 65535 ] && [ "$a" -lt "$b" ] && [ $((b - a)) -lt 64 ]
-    return
-  fi
-  return 1
+  for item in $ports; do
+    if [[ $item =~ ^([0-9]{1,5})-([0-9]{1,5})$ ]]; then
+      a=$((10#${BASH_REMATCH[1]}))
+      b=$((10#${BASH_REMATCH[2]}))
+      [ "$a" -ge 1 ] && [ "$b" -le 65535 ] && [ "$a" -le "$b" ] || return 1
+    elif [[ $item =~ ^[0-9]{1,5}$ ]]; then
+      a=$((10#$item))
+      b=$a
+      [ "$a" -ge 1 ] && [ "$b" -le 65535 ] || return 1
+    else
+      return 1
+    fi
+    for ((p = a; p <= b; p++)); do
+      n=$((n + 1))
+      [ "$n" -le 64 ] || return 1
+      case $seen in *" $p "*) return 1 ;; esac
+      seen+="$p "
+    done
+  done
+  return 0
 }
 
 valid_hostport_one() { # 校验单个 host:port
@@ -1239,6 +1250,31 @@ port_hint() { # 端口放行提示（参数：监听地址 传输方式）
   inf "请在云安全组 / 本机防火墙放行 $proto 端口 $r"
 }
 
+listen_port_specs() { # 监听地址 → 端口项（每行一个：443、8443、15300-15307）
+  local ports=${1##*:} item
+  local IFS=,
+  for item in $ports; do
+    [ -n "$item" ] && printf '%s\n' "$item"
+  done
+}
+
+listen_ports() { # 监听地址 → 所有端口（每行一个，范围展开）
+  local item a b p
+  while IFS= read -r item; do
+    case $item in
+      *-*)
+        a=${item%-*}
+        b=${item#*-}
+        [[ $a =~ ^[0-9]+$ && $b =~ ^[0-9]+$ ]] || continue
+        for ((p = 10#$a; p <= 10#$b; p++)); do printf '%s\n' "$p"; done
+        ;;
+      *)
+        [[ $item =~ ^[0-9]+$ ]] && printf '%s\n' "$((10#$item))"
+        ;;
+    esac
+  done < <(listen_port_specs "$1")
+}
+
 # ── 配置校验 / 应用 ───────────────────────────────────────────────────────
 tun_check() { # tsubasa-tun -check 离线校验（参数：配置文件）
   local out
@@ -1310,7 +1346,7 @@ ask_opt() { # 可清除字段的输入：留空或 - 清除（参数：变量 �
 }
 
 ask_listen() { # 监听地址输入（参数：变量 提示 默认值）
-  ask_valid "$1" "$2" "$3" valid_listen "格式无效：:端口 或 HOST:端口，可范围 :15300-15307"
+  ask_valid "$1" "$2" "$3" valid_listen "格式无效：:端口 或 HOST:端口，可范围 :15300-15307 或列表 :443,8443"
 }
 
 ask_hostport() { # 主机:端口输入（参数：变量 提示 默认值 [是否允许列表]）
@@ -1434,6 +1470,12 @@ ask_firewall() { # 询问是否自动管理防火墙，1/0 写入变量（参数
   if yn "自动管理本机防火墙规则（-firewall）？" "$_d"; then printf -v "$1" 1; else printf -v "$1" 0; fi
 }
 
+ask_knock() { # 询问服务端代发连接（-knock），1/0 写入变量（参数：变量 配置文件 提示）
+  local _d=n
+  [ "$(cbool "$2" knock true)" = 1 ] && _d=y
+  if yn "$3" "$_d"; then printf -v "$1" 1; else printf -v "$1" 0; fi
+}
+
 onoff() { # 1/0 转 开/关
   [ "$1" = 1 ] && echo 开 || echo 关
 }
@@ -1476,7 +1518,7 @@ ask_look_block() { # cfg look_var obfs_var lookname_var：look/obfs 互斥并询
 }
 
 fw_allow_role() { # ufw / firewalld 自动放行监听端口，幂等（参数：角色）
-  local role=$1 cfg listen portpart protos p spec out msg='' fw_reload=0
+  local role=$1 cfg listen item protos p spec out msg='' fw_reload=0
   case $role in
     tun-server) cfg=$TUN_CFG ;;
     server) cfg=$SRV_CFG ;;
@@ -1486,29 +1528,27 @@ fw_allow_role() { # ufw / firewalld 自动放行监听端口，幂等（参数�
   [ -f "$cfg" ] || return 0
   listen=$(cget "$cfg" listen '')
   [ -n "$listen" ] || return 0
-  portpart=${listen##*:}
-  case $portpart in
-    *-*) ;;
-    *) [[ $portpart =~ ^[0-9]+$ ]] || return 0 ;;
-  esac
   protos=udp
   case $(cget "$cfg" transport udp) in
     auto | faketcp) protos="udp tcp" ;;
   esac
   if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q '^Status: active'; then
-    for p in $protos; do
-      spec=$portpart
-      case $portpart in *-*) spec=${portpart/-/:} ;; esac
-      out=$(ufw allow "$spec/$p" 2>&1) || continue
-      if ! printf '%s' "$out" | grep -qi 'skipping'; then msg+="ufw $spec/$p；"; fi
-    done
+    while IFS= read -r item; do
+      spec=${item/-/:}
+      for p in $protos; do
+        out=$(ufw allow "$spec/$p" 2>&1) || continue
+        if ! printf '%s' "$out" | grep -qi 'skipping'; then msg+="ufw $spec/$p；"; fi
+      done
+    done < <(listen_port_specs "$listen")
   elif command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
-    for p in $protos; do
-      firewall-cmd --quiet --query-port="$portpart/$p" >/dev/null 2>&1 && continue
-      firewall-cmd --quiet --add-port="$portpart/$p" >/dev/null 2>&1 && fw_reload=1
-      firewall-cmd --quiet --permanent --add-port="$portpart/$p" >/dev/null 2>&1
-      msg+="firewalld $portpart/$p；"
-    done
+    while IFS= read -r item; do
+      for p in $protos; do
+        firewall-cmd --quiet --query-port="$item/$p" >/dev/null 2>&1 && continue
+        firewall-cmd --quiet --add-port="$item/$p" >/dev/null 2>&1 && fw_reload=1
+        firewall-cmd --quiet --permanent --add-port="$item/$p" >/dev/null 2>&1
+        msg+="firewalld $item/$p；"
+      done
+    done < <(listen_port_specs "$listen")
     if [ $fw_reload = 1 ]; then firewall-cmd --quiet --reload >/dev/null 2>&1 || true; fi
   fi
   if [ -n "$msg" ]; then ok "防火墙已自动放行：$msg"; fi
@@ -1516,7 +1556,7 @@ fw_allow_role() { # ufw / firewalld 自动放行监听端口，幂等（参数�
 }
 
 fw_remove_role() { # 撤销 fw_allow_role 添加的放行规则（参数：角色）
-  local role=$1 cfg listen portpart protos p spec msg='' fw_reload=0
+  local role=$1 cfg listen item protos p spec msg='' fw_reload=0
   case $role in
     tun-server) cfg=$TUN_CFG ;;
     server) cfg=$SRV_CFG ;;
@@ -1526,29 +1566,27 @@ fw_remove_role() { # 撤销 fw_allow_role 添加的放行规则（参数：角�
   [ -f "$cfg" ] || return 0
   listen=$(cget "$cfg" listen '')
   [ -n "$listen" ] || return 0
-  portpart=${listen##*:}
-  case $portpart in
-    *-*) ;;
-    *) [[ $portpart =~ ^[0-9]+$ ]] || return 0 ;;
-  esac
   protos=udp
   case $(cget "$cfg" transport udp) in
     auto | faketcp) protos="udp tcp" ;;
   esac
   if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q '^Status: active'; then
-    for p in $protos; do
-      spec=$portpart
-      case $portpart in *-*) spec=${portpart/-/:} ;; esac
-      ufw status 2>/dev/null | grep -qF "$spec/$p" || continue
-      ufw --force delete allow "$spec/$p" >/dev/null 2>&1 && msg+="ufw $spec/$p；"
-    done
+    while IFS= read -r item; do
+      spec=${item/-/:}
+      for p in $protos; do
+        ufw status 2>/dev/null | grep -qF "$spec/$p" || continue
+        ufw --force delete allow "$spec/$p" >/dev/null 2>&1 && msg+="ufw $spec/$p；"
+      done
+    done < <(listen_port_specs "$listen")
   elif command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
-    for p in $protos; do
-      if firewall-cmd --quiet --permanent --query-port="$portpart/$p" >/dev/null 2>&1; then
-        firewall-cmd --quiet --permanent --remove-port="$portpart/$p" >/dev/null 2>&1 && fw_reload=1
-        msg+="firewalld $portpart/$p；"
-      fi
-    done
+    while IFS= read -r item; do
+      for p in $protos; do
+        if firewall-cmd --quiet --permanent --query-port="$item/$p" >/dev/null 2>&1; then
+          firewall-cmd --quiet --permanent --remove-port="$item/$p" >/dev/null 2>&1 && fw_reload=1
+          msg+="firewalld $item/$p；"
+        fi
+      done
+    done < <(listen_port_specs "$listen")
     if [ $fw_reload = 1 ]; then firewall-cmd --quiet --reload >/dev/null 2>&1 || true; fi
   fi
   if [ -n "$msg" ]; then ok "已移除防火墙放行：$msg"; fi
@@ -1683,7 +1721,7 @@ apply_cfg() { # 校验 → 应用，失败回滚 .bak（参数：角色 [提示�
 
 # ── 配置向导：tsubasa-tun 服务端 ──────────────────────────────────────────
 conf_tun_server() { # 配置向导：tsubasa-tun 服务端
-  local listen tunaddr gw streams fec multi transport c2c maxrate usepeers looksite firewall pw control
+  local listen tunaddr gw streams fec multi transport c2c maxrate usepeers looksite firewall pw control knock
   local oldmode cfg
   oldmode=$(tun_mode)
   cfg=$TUN_CFG
@@ -1694,7 +1732,7 @@ conf_tun_server() { # 配置向导：tsubasa-tun 服务端
     tun_cfg_temp_init
   fi
   [ -e /dev/net/tun ] || warn "未找到 /dev/net/tun（TUN/TAP），tsubasa-tun 可能无法启动"
-  ask_listen listen "监听地址（:15300 或 :15300-15307）" "$(cget "$cfg" listen ':15300')"
+  ask_listen listen "监听地址（:15300、:15300-15307 或 :443,8443）" "$(cget "$cfg" listen ':15300')"
   ask_valid tunaddr "隧道网段（10.9.0.1/24[,fd09::1/64]）" "$(cget "$cfg" tun-addr '10.9.0.1/24')" valid_tun_addr "格式无效，例如 10.9.0.1/24"
   [ "$(cbool "$cfg" gateway true)" = 1 ] && gw=y || gw=n
   yn "网关模式（-gateway，NAT 转发）？" "$gw" && gw=1 || gw=0
@@ -1720,6 +1758,7 @@ conf_tun_server() { # 配置向导：tsubasa-tun 服务端
   ask_opt looksite "伪装站点（-look-site，look=quic 用）" "$(cget "$cfg" look-site '')" valid_hostport_one "格式无效，例如 www.example.org:443" "留空=自动，输入 - 清除"
   warn_blocked_look_site "$looksite"
   ask_opt control "控制接口（-control，unix:/路径 或 127.0.0.1:端口）" "$(cget "$cfg" control 'unix:/run/tsubasa-control.sock')" valid_control "格式无效：unix:/路径 或 127.0.0.1:端口" "留空=默认，输入 - 清除"
+  ask_knock knock "$cfg" "服务端代发连接（-knock，look 时有效，需两端新）？"
   ask_firewall firewall "$cfg"
   if [ $usepeers = 1 ]; then
     ask_pw pw "共享密码（可留空，仅服务名单内客户端）" "$(cget "$cfg" password '')" 1
@@ -1739,6 +1778,7 @@ conf_tun_server() { # 配置向导：tsubasa-tun 服务端
   set_str "$cfg" max-rate "$maxrate"
   set_str "$cfg" look-site "$looksite"
   set_str "$cfg" control "$control"
+  set_bool "$cfg" knock "$knock"
   set_bool "$cfg" firewall "$firewall"
   if [ $usepeers = 1 ]; then
     toml_set "$cfg" peers "$(tq "$PEERS_CFG")"
@@ -1756,7 +1796,7 @@ conf_tun_server() { # 配置向导：tsubasa-tun 服务端
 
 # ── 配置向导：tsubasa-tun 客户端 ──────────────────────────────────────────
 conf_tun_client() { # 配置向导：tsubasa-tun 客户端
-  local server tunaddr routes tunname tunmtu fec obfs look lookname transport paths via viapw pw
+  local server tunaddr routes tunname tunmtu fec obfs look lookname transport paths via viapw pw knock
   local oldmode cfg
   oldmode=$(tun_mode)
   cfg=$TUN_CFG
@@ -1791,6 +1831,7 @@ conf_tun_client() { # 配置向导：tsubasa-tun 客户端
   [ "$(cbool "$cfg" obfs true)" = 1 ] && obfs=y || obfs=n
   yn "混淆（-obfs）？" "$obfs" && obfs=1 || obfs=0
   ask_look_block "$cfg" look obfs lookname
+  ask_knock knock "$cfg" "服务端代发连接（-knock，需 look 与 renew-flows）？"
   ask_transport transport "传输方式（-transport）" "$(cget "$cfg" transport udp)"
   if [ "$look" = tls ] && [ "$transport" != faketcp ]; then
     transport=faketcp
@@ -1809,6 +1850,7 @@ conf_tun_client() { # 配置向导：tsubasa-tun 客户端
   set_bool "$cfg" obfs "$obfs"
   set_str "$cfg" look "$look"
   set_str "$cfg" look-name "$lookname"
+  set_bool "$cfg" knock "$knock"
   toml_set "$cfg" transport "$(tq "$transport")"
   toml_set "$cfg" paths "$paths"
   set_str "$cfg" via "$via"
@@ -1822,7 +1864,7 @@ conf_tun_client() { # 配置向导：tsubasa-tun 客户端
 
 # ── 配置向导：tsubasa-server（单应用 UDP 转发服务端） ─────────────────────
 conf_server() { # 配置向导：tsubasa-server
-  local listen upstream fec transport workers idle looksite firewall pw
+  local listen upstream fec transport workers idle looksite firewall pw knock
   screen "UDP 转发服务端"
   ask_listen listen "监听地址:端口（:15300 或端口范围）" "$(cget "$SRV_CFG" listen ':15300')"
   ask_hostport upstream "上游 UDP 地址（如 127.0.0.1:51820）" "$(cget "$SRV_CFG" upstream '127.0.0.1:51820')"
@@ -1832,6 +1874,7 @@ conf_server() { # 配置向导：tsubasa-server
   ask_int workers "工作线程数（-workers）" "$(cget "$SRV_CFG" workers 1)" 1 64
   ask_valid idle "空闲超时（-idle，如 2m，0=不限）" "$(cget "$SRV_CFG" idle '2m')" valid_duration "格式无效，例如 2m、90s、0"
   ask_opt looksite "伪装站点 host:port（-look-site）" "$(cget "$SRV_CFG" look-site '')" valid_hostport_one "格式无效，例如 www.example.org:443" "留空=自动，输入 - 清除"
+  ask_knock knock "$SRV_CFG" "服务端代发连接（-knock，look 时有效，需两端新）？"
   ask_firewall firewall "$SRV_CFG"
   if [ "$firewall" = 1 ] && ! command -v nft >/dev/null 2>&1; then
     warn "未找到 nft（nftables），-firewall 规则将无法生效"
@@ -1845,6 +1888,7 @@ conf_server() { # 配置向导：tsubasa-server
   toml_set "$SRV_CFG" workers "$workers"
   toml_set "$SRV_CFG" idle "$(tq "$idle")"
   set_str "$SRV_CFG" look-site "$looksite"
+  set_bool "$SRV_CFG" knock "$knock"
   set_bool "$SRV_CFG" firewall "$firewall"
   toml_set "$SRV_CFG" password "$(tq "$pw")"
   chmod 600 "$SRV_CFG"
@@ -1855,7 +1899,7 @@ conf_server() { # 配置向导：tsubasa-server
 
 # ── 配置向导：tsubasa-client（单应用 UDP 转发客户端） ─────────────────────
 conf_client() { # 配置向导：tsubasa-client
-  local listen server fec obfs paths transport look lookname pw
+  local listen server fec obfs paths transport look lookname pw knock
   screen "UDP 转发客户端"
   ask_listen listen "本地监听地址（应用发到这里）" "$(cget "$CLIENT_CFG" listen '127.0.0.1:15301')"
   ask_hostport server "服务端地址（host:port，多个逗号分隔）" "$(cget "$CLIENT_CFG" server '')" 1
@@ -1866,12 +1910,14 @@ conf_client() { # 配置向导：tsubasa-client
   ask_transport transport "传输方式（-transport）" "$(cget "$CLIENT_CFG" transport udp)"
   ask_int paths "路径数（-paths）" "$(cget "$CLIENT_CFG" paths 1)" 1 16
   ask_look_block "$CLIENT_CFG" look obfs lookname
+  ask_knock knock "$CLIENT_CFG" "服务端代发连接（-knock，需 look 与 renew-flows）？"
   ask_pw pw "共享密码（同服务端）" "$(cget "$CLIENT_CFG" password '')"
   cfg_backup "$CLIENT_CFG"
   toml_set "$CLIENT_CFG" listen "$(tq "$listen")"
   toml_set "$CLIENT_CFG" server "$(tq "$server")"
   set_bool "$CLIENT_CFG" fec "$fec"
   set_bool "$CLIENT_CFG" obfs "$obfs"
+  set_bool "$CLIENT_CFG" knock "$knock"
   toml_set "$CLIENT_CFG" transport "$(tq "$transport")"
   toml_set "$CLIENT_CFG" paths "$paths"
   set_str "$CLIENT_CFG" look "$look"
@@ -1885,7 +1931,7 @@ conf_client() { # 配置向导：tsubasa-client
 
 # ── 配置向导：tsubasa-middle（中继节点） ──────────────────────────────────
 conf_middle() { # 配置向导：tsubasa-middle
-  local listen next password uppw fec obfs transport paths workers looksite firewall
+  local listen next password uppw fec obfs transport paths workers looksite firewall knock
   screen "中继节点"
   ask_listen listen "下游监听地址（面向客户端）" "$(cget "$MID_CFG" listen ':15300')"
   ask_hostport next "下一跳（-next，host:port，多个逗号分隔）" "$(cget "$MID_CFG" next '')" 1
@@ -1899,6 +1945,7 @@ conf_middle() { # 配置向导：tsubasa-middle
   ask_int paths "下一跳路径数（-paths）" "$(cget "$MID_CFG" paths 1)" 1 16
   ask_int workers "下游线程数（-workers）" "$(cget "$MID_CFG" workers 1)" 1 64
   ask_opt looksite "伪装站点 host:port（-look-site）" "$(cget "$MID_CFG" look-site '')" valid_hostport_one "格式无效，例如 www.example.org:443" "留空=自动，输入 - 清除"
+  ask_knock knock "$MID_CFG" "服务端代发连接（-knock，look 时有效，需两端新）？"
   ask_firewall firewall "$MID_CFG"
   if [ "$firewall" = 1 ] && ! command -v nft >/dev/null 2>&1; then
     warn "未找到 nft（nftables），-firewall 规则将无法生效"
@@ -1914,6 +1961,7 @@ conf_middle() { # 配置向导：tsubasa-middle
   toml_set "$MID_CFG" paths "$paths"
   toml_set "$MID_CFG" workers "$workers"
   set_str "$MID_CFG" look-site "$looksite"
+  set_bool "$MID_CFG" knock "$knock"
   set_bool "$MID_CFG" firewall "$firewall"
   chmod 600 "$MID_CFG"
   apply_cfg middle 1 || return 1
@@ -2312,7 +2360,7 @@ gen_client_env() { # 由 client.toml 生成 client.env
   local f=$CLIENT_CFG flags='' pw v key
   pw=$(cget "$f" password '')
   for key in listen server transport look look-name paths mtu window policy obfs-prefix \
-    fec fec-gen fec-min fec-target harq cc obfs autotune report hop keepalive \
+    fec fec-gen fec-min fec-target harq cc obfs knock autotune report hop keepalive \
     renew-flows reorder reorder-hold reorder-depth calibrate pmtu metrics v; do
     v=$(toml_get "$f" "$key" 2>/dev/null) || continue
     [ -n "$v" ] || continue
@@ -2320,7 +2368,7 @@ gen_client_env() { # 由 client.toml 生成 client.env
       fec | obfs | cc | v)
         [ "$v" = true ] && flags+=" -$key"
         ;;
-      harq | calibrate | pmtu | reorder | renew-flows)
+      harq | calibrate | pmtu | reorder | renew-flows | knock)
         if [ "$v" = true ]; then flags+=" -$key"; else flags+=" -$key=false"; fi
         ;;
       *)
@@ -2717,6 +2765,7 @@ menu_peers() { # 客户端名单菜单
     item 3 "删除客户端"
     item 4 "yamabiko 链接"
     item 5 "热重载"
+    item 6 "经自组网节点的链接（-via-password）"
     sel c
     case $c in
       1)
@@ -2793,15 +2842,297 @@ menu_peers() { # 客户端名单菜单
         pause
         ;;
       5) peers_reload || pause ;;
+      6)
+        show_tun_links_via
+        pause
+        ;;
       0) return ;;
       *) err "无效选择" ;;
     esac
   done
 }
 
+# ── 自组网（mesh） ────────────────────────────────────────────────────────
+valid_mesh_name() { [[ $1 =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]]; } # 校验节点名
+
+valid_mesh_rights() { # 校验 mesh 权限：own / server 或逗号分隔的 relay,exit,...
+  case $1 in own | server) return 0 ;; esac
+  [[ $1 =~ ^(relay|exit|open|leave|manage|admit)(,(relay|exit|open|leave|manage|admit))*$ ]]
+}
+
+mesh_host_name() { # 默认节点名：主机名小写，非字母数字转 -
+  local h
+  h=$(hostname 2>/dev/null | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9]/-/g; s/^-*//; s/-*$//')
+  h=${h:0:63}
+  [ -n "$h" ] || h=server
+  printf '%s' "$h"
+}
+
+mesh_dir() { # 当前自组网目录（tun.toml 的 mesh，默认 /etc/tsubasa/mesh）
+  local d
+  d=$(cget "$TUN_CFG" mesh '')
+  printf '%s' "${d:-$DIR/mesh}"
+}
+
+mesh_run() { # 运行 tsubasa-tun mesh 子命令（参数：子命令 目录 [参数...]）
+  local sub=$1 dir=$2 out rc
+  shift 2
+  if [ ! -x "$BIN_DIR/tsubasa-tun" ]; then
+    err "未安装 tsubasa-tun（请先安装/更新内核）"
+    return 1
+  fi
+  if out=$("$BIN_DIR/tsubasa-tun" mesh "$sub" "$dir" "$@" 2>&1); then
+    [ -n "$out" ] && printf '%s\n' "$out" | pipe_say
+    return 0
+  fi
+  rc=$?
+  if [ -n "$out" ]; then printf '%s\n' "$out" | pipe_say; else err "tsubasa-tun mesh $sub 失败（退出码 $rc）"; fi
+  return "$rc"
+}
+
+mesh_cfg_apply() { # 启用/停用 tun.toml 的自组网配置（参数：目录，空=停用）
+  local dir=$1
+  cfg_backup "$TUN_CFG"
+  if [ -n "$dir" ]; then
+    toml_set "$TUN_CFG" mesh "$(tq "$dir")"
+  else
+    toml_del "$TUN_CFG" mesh
+    toml_del "$TUN_CFG" out
+  fi
+  chmod 600 "$TUN_CFG"
+  apply_cfg tun-server 0 ""
+}
+
+menu_mesh() { # tun-server：自组网（mesh）管理
+  local cfg dir c name can at key line machine newname newcan newat newkey newonly newbehind stay outval things args
+  if [ ! -f "$TUN_CFG" ] || [ "$(tun_mode)" != server ]; then
+    err "请先配置出口服务端"
+    return 1
+  fi
+  cfg=$TUN_CFG
+  while :; do
+    dir=$(mesh_dir)
+    screen "自组网（mesh）"
+    kv "目录" "$dir"
+    if [ -f "$dir/network" ]; then
+      kv "网络状态" "已有网络"
+    elif [ -d "$dir" ]; then
+      kv "网络状态" "目录存在（尚未创建/加入）"
+    else
+      kv "网络状态" "未创建"
+    fi
+    kv "配置 mesh" "$(cget "$cfg" mesh '—')"
+    kv "出口节点" "$(cget "$cfg" out '本机')"
+    item 1 "查看网络（show）"
+    item 2 "创建网络（new）"
+    item 3 "生成邀请（invite）"
+    item 4 "加入网络（join）"
+    item 5 "共享资源（share）"
+    item 6 "修改节点（change）"
+    item 7 "移除节点（out）"
+    item 8 "启用 / 停用配置"
+    item 9 "设置出口节点（out）"
+    sel c
+    case $c in
+      1)
+        screen "自组网 · 查看网络"
+        if [ -d "$dir" ]; then
+          mesh_run show "$dir" || true
+        else
+          warn "目录不存在：$dir（先创建或加入网络）"
+        fi
+        pause
+        ;;
+      2)
+        screen "自组网 · 创建网络"
+        if [ -f "$dir/network" ]; then
+          warn "该目录已有网络：$dir"
+          inf "可用「生成邀请」添加机器，或换一个 mesh 目录"
+          pause
+          continue
+        fi
+        ask_valid name "本机节点名（小写字母/数字/-）" "$(mesh_host_name)" valid_mesh_name "格式无效：小写字母、数字和 -，1-63 位，首尾不能为 -"
+        ask_valid can "本机权限（own / server / 逗号分隔的 relay,exit,...）" "server" valid_mesh_rights "权限无效：own、server 或 relay,exit,open,leave,manage,admit 组合"
+        ask_opt at "本机可达地址（-at，host:port，多个逗号分隔）" "" valid_hostport_list "格式无效：host:port，多个逗号分隔" "留空=稍后在「修改节点」设置"
+        if mesh_run new "$dir" "$name" -can "$can"; then
+          if [ -n "$at" ] && mesh_run change "$dir" "$name" -at "$at"; then
+            inf "已设置本机可达地址：$at"
+          fi
+          say ""
+          warn "上面的网络密钥只显示这一次，请立即保存；谁持有它，谁就拥有这个网络"
+          if [ -z "$(cget "$cfg" mesh '')" ] && yn "在 tun.toml 中启用自组网（mesh = \"$dir\"）并应用？" y; then
+            mesh_cfg_apply "$dir" || true
+          fi
+        fi
+        pause
+        ;;
+      3)
+        screen "自组网 · 生成邀请"
+        if [ ! -d "$dir" ]; then
+          warn "目录不存在：$dir（先创建或加入网络）"
+          pause
+          continue
+        fi
+        ask_valid can "邀请权限（server / own / 逗号分隔的 relay,exit,...）" "server" valid_mesh_rights "权限无效：own、server 或 relay,exit,open,leave,manage,admit 组合"
+        ask_opt at "新机器可达地址（-at，host:port；本机主动呼叫时填）" "" valid_hostport_list "格式无效：host:port，多个逗号分隔" "留空不填（与 -key 互斥）"
+        ask_opt key "网络密钥（-key，完整 tsubasa-owner: 行）" "" valid_nospace "不能包含空白" "留空不用（与 -at 互斥）"
+        if [ -n "$key" ] && [ -n "$at" ]; then
+          err "-key 与 -at 不能同时使用：网络密钥签发的邀请由新机器主动呼叫"
+          pause
+          continue
+        fi
+        args=(invite "$dir" -can "$can")
+        [ -n "$at" ] && args+=(-at "$at")
+        [ -n "$key" ] && args+=(-key "$key")
+        if mesh_run "${args[@]}"; then
+          say ""
+          inf "把上面的 tsubasa-join: 行粘贴到 yamabiko 的 Machines → Join，或在本菜单「加入网络」中使用"
+        fi
+        pause
+        ;;
+      4)
+        screen "自组网 · 加入网络"
+        if [ -f "$dir/network" ]; then
+          warn "目录已有网络：$dir"
+          yn "仍要覆盖加入？" n || {
+            pause
+            continue
+          }
+        fi
+        while :; do
+          ask line "邀请行（tsubasa-join:…）" ""
+          if [ -n "$line" ] && valid_nospace "$line"; then break; fi
+          bad "邀请行不能为空且不能包含空白"
+        done
+        ask_opt name "本机节点名（-name）" "" valid_mesh_name "格式无效：小写字母、数字和 -，1-63 位" "留空=主机名 $(mesh_host_name)"
+        args=(join "$dir" "$line")
+        [ -n "$name" ] && args+=(-name "$name")
+        if mesh_run "${args[@]}"; then
+          ok "已加入自组网"
+          if [ -z "$(cget "$cfg" mesh '')" ] && yn "在 tun.toml 中启用自组网（mesh = \"$dir\"）并应用？" y; then
+            mesh_cfg_apply "$dir" || true
+          fi
+        fi
+        pause
+        ;;
+      5)
+        screen "自组网 · 共享资源"
+        if [ ! -d "$dir" ]; then
+          warn "目录不存在：$dir"
+          pause
+          continue
+        fi
+        ask_valid things "共享内容（MACHINE:PORT / MACHINE:udp:PORT / MACHINE:ADDRESS:PORT / MACHINE:*）" "" valid_nospace "不能包含空白"
+        ask_opt key "网络密钥（-key，留空不用）" "" valid_nospace "不能包含空白" "留空不用"
+        args=(share "$dir" "$things")
+        [ -n "$key" ] && args+=(-key "$key")
+        if mesh_run "${args[@]}"; then
+          inf "把上面的行发给对方，在 yamabiko 的 Receive 中粘贴"
+        fi
+        pause
+        ;;
+      6)
+        screen "自组网 · 修改节点"
+        if [ ! -d "$dir" ]; then
+          warn "目录不存在：$dir"
+          pause
+          continue
+        fi
+        ask_valid machine "节点名或 ID" "" valid_nospace "不能包含空白"
+        ask_opt newname "新名称（-name）" "" valid_mesh_name "格式无效：小写字母、数字和 -，1-63 位" "留空不变"
+        ask_opt newcan "权限（-can）" "" valid_mesh_rights "权限无效：own、server 或 relay,exit,open,leave,manage,admit 组合" "留空不变"
+        ask_opt newonly "可共享内容（-only，MACHINE:PORT,…）" "" valid_nospace "不能包含空白" "留空不变"
+        ask_opt newbehind "身后网段（-behind，CIDR,…）" "" valid_routes "格式无效：CIDR，逗号分隔" "留空不变"
+        ask_opt newat "可达地址（-at，host:port，多个逗号分隔）" "" valid_hostport_list "格式无效：host:port，多个逗号分隔" "留空不变"
+        ask_opt newkey "网络密钥（-key，留空不用）" "" valid_nospace "不能包含空白" "留空不用"
+        args=(change "$dir" "$machine")
+        [ -n "$newname" ] && args+=(-name "$newname")
+        [ -n "$newcan" ] && args+=(-can "$newcan")
+        [ -n "$newonly" ] && args+=(-only "$newonly")
+        [ -n "$newbehind" ] && args+=(-behind "$newbehind")
+        [ -n "$newat" ] && args+=(-at "$newat")
+        [ -n "$newkey" ] && args+=(-key "$newkey")
+        if [ ${#args[@]} -le 3 ]; then
+          inf "未填写要修改的字段"
+        else
+          mesh_run "${args[@]}" || true
+        fi
+        pause
+        ;;
+      7)
+        screen "自组网 · 移除节点"
+        if [ ! -d "$dir" ]; then
+          warn "目录不存在：$dir"
+          pause
+          continue
+        fi
+        ask_valid machine "要移除的节点名或 ID" "" valid_nospace "不能包含空白"
+        ask_opt stay "保留的随行节点（-stay，节点名/ID，逗号分隔）" "" valid_nospace "不能包含空白" "留空不保留"
+        ask_opt key "网络密钥（-key，留空不用）" "" valid_nospace "不能包含空白" "留空不用"
+        yn "确定移除节点 $machine？" n || {
+          pause
+          continue
+        }
+        args=(out "$dir" "$machine")
+        [ -n "$stay" ] && args+=(-stay "$stay")
+        [ -n "$key" ] && args+=(-key "$key")
+        mesh_run "${args[@]}" || true
+        pause
+        ;;
+      8)
+        screen "自组网 · 启用 / 停用配置"
+        if [ -n "$(cget "$cfg" mesh '')" ]; then
+          kv "当前 mesh" "$(cget "$cfg" mesh '')"
+          if yn "停用 tun.toml 中的 mesh（保留 $dir 数据）？" n; then
+            mesh_cfg_apply "" || true
+          fi
+        else
+          if [ ! -d "$dir" ]; then
+            warn "目录不存在：$dir（先创建或加入网络）"
+          elif yn "启用 mesh = \"$dir\" 并应用？" y; then
+            mesh_cfg_apply "$dir" || true
+          fi
+        fi
+        pause
+        ;;
+      9)
+        screen "自组网 · 设置出口节点"
+        if [ -z "$(cget "$cfg" mesh '')" ]; then
+          warn "尚未在 tun.toml 中启用 mesh"
+          pause
+          continue
+        fi
+        ask_opt outval "出口节点（-out，NAME 或 BY>NAME）" "$(cget "$cfg" out '')" valid_nospace "不能包含空白" "留空=本机，输入 - 清除"
+        if [ "$outval" = "$(cget "$cfg" out '')" ]; then
+          inf "未修改"
+        else
+          cfg_backup "$cfg"
+          if [ -n "$outval" ]; then toml_set "$cfg" out "$(tq "$outval")"; else toml_del "$cfg" out; fi
+          chmod 600 "$cfg"
+          apply_cfg tun-server 0 "" || true
+        fi
+        pause
+        ;;
+      0) return 0 ;;
+      *) err "无效选择" ;;
+    esac
+  done
+}
+
 # ── yamabiko 链接 ─────────────────────────────────────────────────────────
+ensure_host_port() { # host port：补上端口（已有端口保留，IPv6 自动加括号）
+  local h=$1 p=$2
+  case $h in
+    \[*\]:[0-9]*) printf '%s' "$h" ;;
+    \[*\]) printf '%s:%s' "$h" "$p" ;;
+    *:*:*) printf '[%s]:%s' "$h" "$p" ;;
+    *:[0-9]*) printf '%s' "$h" ;;
+    *) printf '%s:%s' "$h" "$p" ;;
+  esac
+}
+
 show_tun_links() { # 显示 yamabiko 链接（参数：1=用 -peers 逐客户端生成）
-  local host out out6 srv extra=()
+  local host out out6 srv extra=() listen ports firstport ip4host=0 pf=''
   [ -f "$TUN_CFG" ] || {
     err "尚未配置 tun.toml"
     return 1
@@ -2810,12 +3141,24 @@ show_tun_links() { # 显示 yamabiko 链接（参数：1=用 -peers 逐客户端
     err "当前 tun.toml 不是服务端模式"
     return 1
   fi
+  listen=$(cget "$TUN_CFG" listen ':15300')
+  ports=${listen##*:}
+  firstport=${ports%%,*}
+  firstport=${firstport%%-*}
   get_ip
-  srv=${IP4:-${IP6:-example.com}}
-  ask host "服务端地址（域名或 IP）" "$srv"
+  if [ -n "$IP4" ]; then srv=$IP4; elif [ -n "$IP6" ]; then srv="[$IP6]"; else srv=example.com; fi
+  if [[ $ports == *,* ]]; then
+    srv="${srv}:${firstport}"
+    ask host "服务端地址（域名或 IP:端口）" "$srv"
+  else
+    ask host "服务端地址（域名或 IP）" "$srv"
+  fi
   [ -n "$host" ] || return 1
+  if [ -n "$IP4" ]; then
+    if [ "$host" = "$IP4" ] || { [[ $ports == *,* ]] && [ "$host" = "$IP4:$firstport" ]; }; then ip4host=1; fi
+  fi
+  if [[ $ports == *,* ]]; then host=$(ensure_host_port "$host" "$firstport"); fi
   if [ "${1:-0}" = 1 ]; then
-    local pf
     pf=$(cget "$TUN_CFG" peers "$PEERS_CFG")
     [ -f "$pf" ] && extra=(-peers "$pf")
   fi
@@ -2826,19 +3169,61 @@ show_tun_links() { # 显示 yamabiko 链接（参数：1=用 -peers 逐客户端
   fi
   rule
   printf '%s\n' "$out" | pipe_say
-  if [ "${1:-0}" = 0 ] && [ -n "$IP4" ] && [ -n "$IP6" ] && [ "$host" = "$IP4" ]; then
-    if out6=$("$BIN_DIR/tsubasa-tun" -config "$TUN_CFG" -link "$IP6" 2>&1); then
+  if [ "${1:-0}" = 0 ] && [ $ip4host = 1 ] && [ -n "$IP6" ]; then
+    local h6=$IP6
+    [[ $ports == *,* ]] && h6=$(ensure_host_port "$IP6" "$firstport")
+    if out6=$("$BIN_DIR/tsubasa-tun" -config "$TUN_CFG" -link "$h6" 2>&1); then
       say "${D}IPv6 备用链接：${N}"
       printf '%s\n' "$out6" | pipe_say
     fi
   fi
   rule
-  [ "${1:-0}" = 0 ] || return 0
+  if [ "${1:-0}" = 1 ]; then
+    if [ -n "$pf" ] && [ -f "$pf" ] && grep -q '^[[:space:]]*to[[:space:]]*=' "$pf"; then
+      say "${D}名单中有 to = 节点 的客户端：请在该节点用「客户端名单 → 经自组网节点的链接」生成${N}"
+    fi
+    return 0
+  fi
   if [ -n "$(cget "$TUN_CFG" peers '')" ]; then
     say "${D}已启用 peers 名单：每个客户端用自己的密码（上面逐条对应），无共享密码${N}"
     return 0
   fi
   tun_show_yamabiko "$host"
+}
+
+show_tun_links_via() { # 在出口节点（far）生成经另一台节点（near）的客户端链接
+  local host pw out pf
+  [ -f "$TUN_CFG" ] || {
+    err "尚未配置 tun.toml"
+    return 1
+  }
+  if [ "$(tun_mode)" != server ]; then
+    err "当前 tun.toml 不是服务端模式"
+    return 1
+  fi
+  pf=$(cget "$TUN_CFG" peers "$PEERS_CFG")
+  [ -f "$pf" ] || {
+    err "尚无客户端名单（$pf）"
+    return 1
+  }
+  get_ip
+  say "${D}用于：客户端先连另一台节点 near，再由 near 中继到本机；请在 far 上运行${N}"
+  ask host "客户端可达的 near 地址（host:port）" "${IP4:-${IP6:-example.com}}"
+  [ -n "$host" ] || return 1
+  while :; do
+    ask pw "near 上该客户端的密码（-via-password）" ""
+    [ -n "$pw" ] && break
+    bad "密码不能为空"
+  done
+  if ! out=$("$BIN_DIR/tsubasa-tun" -config "$TUN_CFG" -peers "$pf" -link "$host" -via-password "$pw" 2>&1); then
+    err "生成链接失败"
+    printf '%s\n' "$out" | pipe_say
+    return 1
+  fi
+  rule
+  printf '%s\n' "$out" | pipe_say
+  rule
+  say "${D}把链接发给对应客户端；客户端会先连 near，再由 near 中继到本机${N}"
 }
 
 client_addr_of() { # 由服务端 tun-addr 推导客户端地址（IPv4 末位 +1，IPv6 末组 +1）
@@ -2868,11 +3253,14 @@ client_addr_of() { # 由服务端 tun-addr 推导客户端地址（IPv4 末位 +
 }
 
 tun_show_yamabiko() { # host：输出 yamabiko.toml 参考配置
-  local host=$1 pw transport paths look lookname obfs fec v6=0 listen portpart ctun
+  local host=$1 pw transport paths look lookname obfs fec v6=0 listen ports firstport ctun exits portlist nports
   pw=$(cget "$TUN_CFG" password '')
   [ -n "$pw" ] || return 0
   listen=$(cget "$TUN_CFG" listen ':15300')
-  portpart=${listen##*:}
+  ports=${listen##*:}
+  firstport=${ports%%,*}
+  firstport=${firstport%%-*}
+  exits=$(ensure_host_port "$host" "$firstport")
   transport=$(cget "$TUN_CFG" transport udp)
   [ "$transport" = auto ] && transport=faketcp-auto
   paths=4 # 服务端 tun.toml 无该键，这里给 yamabiko 客户端的建议值
@@ -2886,7 +3274,12 @@ tun_show_yamabiko() { # host：输出 yamabiko.toml 参考配置
   say ""
   say "${D}── yamabiko.toml 参考（手动配置 yamabiko 客户端时用）──${N}"
   printf 'password = "%s"\n' "$pw" | pipe_say
-  printf 'exits = ["vps=%s:%s"]\n' "$host" "$portpart" | pipe_say
+  printf 'exits = ["vps=%s"]\n' "$exits" | pipe_say
+  nports=$(listen_ports "$listen" | wc -l | tr -d ' ')
+  if [ "${nports:-0}" -gt 1 ]; then
+    portlist=$(listen_ports "$listen" | awk 'NR>1{printf ", "} {printf "%s", $0}')
+    [ -n "$portlist" ] && printf 'server-ports = [%s]\n' "$portlist" | pipe_say
+  fi
   printf 'tun-addr = "%s"\n' "$ctun" | pipe_say
   printf 'transport = "%s"\n' "$transport" | pipe_say
   printf 'paths = %s\n' "$paths" | pipe_say
@@ -3078,14 +3471,17 @@ EOF
 
 sp_transport() { echo 'transport|传输方式（-transport）|transport|udp'; } # 参数块：传输方式
 
-sp_obfs() { # 客户端：obfs / look / look-name / obfs-prefix
+sp_obfs() { # 客户端：obfs / look / look-name / obfs-prefix / knock
   cat <<'EOF'
 obfs|混淆（-obfs）|bool|false
 look|线路外观（-look）|look|
 look-name|外观域名（-look-name，逗号分隔可多个）|domain_opt|
 obfs-prefix|混淆前缀（-obfs-prefix）|obfs-prefix|
+knock|服务端代发连接（-knock，look 时有效）|bool|true
 EOF
 }
+
+sp_knock() { echo 'knock|服务端代发连接（-knock，look 时有效）|bool|true'; } # 参数块：服务端代发连接
 
 sp_v() { echo 'v|详细日志（-v）|bool|false'; } # 参数块：详细日志
 
@@ -3093,7 +3489,7 @@ role_specs() { # 参数表：角色 分类 → key|label|kind|default
   case "$1/$2" in
     "tun-server/基础设置")
       cat <<'EOF'
-listen|监听地址:端口|listen|:15300
+listen|监听地址:端口（可范围或逗号列表）|listen|:15300
 tun-addr|隧道网段|tunaddr|10.9.0.1/24
 gateway|网关模式（-gateway）|bool|false
 streams|流模式（-streams）|bool|false
@@ -3109,6 +3505,7 @@ look-site|伪装站点 host:port（-look-site）|opt_hostport|
 obfs-prefix|混淆前缀（-obfs-prefix）|obfs-prefix|
 firewall|自动管理本机防火墙（-firewall）|bool|true
 EOF
+      sp_knock
       ;;
     "tun-server/纠错与性能")
       sp_fec
@@ -3128,8 +3525,8 @@ tail-repair|流尾修复（-tail-repair）|bool|true
 control|控制接口（-control，unix:路径 / 127.0.0.1:端口）|opt|
 carry-listen|中继链接收监听（-carry-listen）|opt_listen|
 carry-password|中继链密码（-carry-password，不能与共享密码相同）|opt_pw|
-mesh|自组网目录（-mesh，需已有自组网配置）|opt|
-out|自组网出口节点（-out，需配合 -mesh）|opt|
+mesh|自组网目录（-mesh，可在「自组网」菜单管理）|opt|
+out|自组网出口节点（-out，NAME 或 BY>NAME，需配合 -mesh）|opt|
 EOF
       ;;
     "tun-server/传输调优")
@@ -3187,6 +3584,7 @@ obfs|混淆（-obfs）|bool|false
 obfs-prefix|混淆前缀（-obfs-prefix）|obfs-prefix|
 firewall|自动管理本机防火墙（-firewall）|bool|true
 EOF
+      sp_knock
       ;;
     "server/纠错与性能")
       sp_fec
@@ -3250,6 +3648,7 @@ look-site|伪装站点 host:port（-look-site）|opt_hostport|
 obfs-prefix|混淆前缀（-obfs-prefix）|obfs-prefix|
 firewall|自动管理本机防火墙（-firewall）|bool|true
 EOF
+      sp_knock
       ;;
     "middle/纠错与性能")
       sp_fec
@@ -3281,9 +3680,11 @@ role_summary() { # role：一行配置摘要
   cfg=$(role_cfg "$role")
   case $role in
     tun-server)
-      local mode="共享密码"
+      local mode="共享密码" mesh=''
       [ -n "$(cget "$cfg" peers '')" ] && mode="peers 名单"
-      say "${D}监听${N} $(cget "$cfg" listen ':15300') ${D}· 网段${N} $(cget "$cfg" tun-addr '10.9.0.1/24') ${D}· 传输${N} $(cget "$cfg" transport udp) ${D}·${N} $(feat_text "$cfg" streams streams) ${D}·${N} $mode"
+      [ -n "$(cget "$cfg" mesh '')" ] && mesh=" ${D}· mesh${N} $(cget "$cfg" mesh '')"
+      [ -n "$(cget "$cfg" out '')" ] && mesh+=" ${D}· out${N} $(cget "$cfg" out '')"
+      say "${D}监听${N} $(cget "$cfg" listen ':15300') ${D}· 网段${N} $(cget "$cfg" tun-addr '10.9.0.1/24') ${D}· 传输${N} $(cget "$cfg" transport udp) ${D}·${N} $(feat_text "$cfg" streams streams) ${D}·${N} $mode$mesh"
       ;;
     tun-client)
       to="server $(cget "$cfg" server '')"
@@ -3309,6 +3710,10 @@ role_normalize() { # role：修正互斥字段
       if [ -n "$(cget "$cfg" peers '')" ] && [ -z "$(peers_names)" ]; then
         warn "peers 名单为空，已停用 peers"
         toml_del "$cfg" peers
+      fi
+      if [ -z "$(cget "$cfg" mesh '')" ] && [ -n "$(cget "$cfg" out '')" ]; then
+        warn "未配置 mesh，已清除 out"
+        toml_del "$cfg" out
       fi
       ;;
     tun-client)
@@ -3392,7 +3797,7 @@ field_edit() { # 修改单个参数（参数：角色 键 名称 类型 默认�
         set_str "$cfg" "$key" "$new"
         ;;
       opt_listen)
-        ask_opt new "$label" "$cur" valid_listen "格式无效，例如 :15300 或 :15300-15307" "留空=不启用，输入 - 清除"
+        ask_opt new "$label" "$cur" valid_listen "格式无效，例如 :15300、:15300-15307 或 :443,8443" "留空=不启用，输入 - 清除"
         set_str "$cfg" "$key" "$new"
         ;;
       hostport)
@@ -3565,8 +3970,25 @@ online_users() { # 通过 -control 的 /v1/users 取在线客户端数（失败�
     printf '%s' "$out" | grep -o '"name"' | wc -l | tr -d ' '
   fi
 }
-menu_online() { # tun-server：通过 -control 查看在线客户端
-  local ctl out
+ctl_request() { # 调用 -control 接口（参数：方法 路径 [JSON]）
+  local method=$1 path=$2 data=${3:-} ctl out
+  ctl=$(cget "$TUN_CFG" control '')
+  if [ -n "$data" ]; then
+    case $ctl in
+      unix:*) out=$(curl -sS -m 5 -X "$method" -H 'Content-Type: application/json' --data "$data" --unix-socket "${ctl#unix:}" "http://localhost$path" 2>&1) ;;
+      *) out=$(curl -sS -m 5 -X "$method" -H 'Content-Type: application/json' --data "$data" "http://$ctl$path" 2>&1) ;;
+    esac
+  else
+    case $ctl in
+      unix:*) out=$(curl -sS -m 5 -X "$method" --unix-socket "${ctl#unix:}" "http://localhost$path" 2>&1) ;;
+      *) out=$(curl -sS -m 5 -X "$method" "http://$ctl$path" 2>&1) ;;
+    esac
+  fi
+  printf '%s' "$out"
+}
+
+menu_online() { # tun-server：通过 -control 查看在线客户端与控制接口
+  local c ctl out label i labels acts
   if [ ! -f "$TUN_CFG" ] || [ "$(tun_mode)" != server ]; then
     err "当前不是服务端模式"
     return 1
@@ -3577,21 +3999,59 @@ menu_online() { # tun-server：通过 -control 查看在线客户端
     inf "可在「逐项修改 → 服务端选项 → 控制接口」中设置，如 unix:/run/tsubasa-control.sock"
     return 1
   fi
+  if ! command -v curl >/dev/null 2>&1; then
+    err "未找到 curl"
+    return 1
+  fi
   if ! is_up tsubasa-tun; then
     err "服务未运行"
     return 1
   fi
-  screen "在线客户端"
-  case $ctl in
-    unix:*) out=$(curl -s -m 3 --unix-socket "${ctl#unix:}" http://localhost/v1/users 2>&1) ;;
-    *) out=$(curl -s -m 3 "http://$ctl/v1/users" 2>&1) ;;
-  esac
-  if [ -z "$out" ]; then
-    err "查询失败（接口无响应，检查服务日志）"
-  else
-    printf '%s\n' "$out" | pipe_say
-  fi
-  say "${D}接口 $ctl：GET /v1/users、/v1/flows；POST /v1/reload 让服务重新读取 peers${N}"
+  while :; do
+    screen "在线与控制"
+    kv "接口" "$ctl"
+    labels=("在线客户端（GET /v1/users）" "连接详情（GET /v1/flows）" "服务器信息（GET /v1/about）" "重新读取 peers（POST /v1/reload）" "检查更新（GET /v1/update）")
+    acts=(users flows about reload update)
+    if [ -n "$(cget "$TUN_CFG" mesh '')" ]; then
+      labels+=("自组网状态（GET /v1/map）")
+      acts+=(map)
+    fi
+    for i in "${!labels[@]}"; do item $((i + 1)) "${labels[$i]}"; done
+    sel c
+    [[ $c =~ ^[0-9]+$ ]] || {
+      err "无效选择"
+      continue
+    }
+    [ "$c" = 0 ] && return 0
+    [ "$c" -le ${#acts[@]} ] || {
+      err "无效选择"
+      continue
+    }
+    case ${acts[$((c - 1))]:-} in
+      users) out=$(ctl_request GET /v1/users) ;;
+      flows) out=$(ctl_request GET /v1/flows) ;;
+      about) out=$(ctl_request GET /v1/about) ;;
+      reload) out=$(ctl_request POST /v1/reload) ;;
+      update) out=$(ctl_request GET /v1/update) ;;
+      map) out=$(ctl_request GET /v1/map) ;;
+      *)
+        err "无效选择"
+        continue
+        ;;
+    esac
+    label=${labels[$((c - 1))]}
+    screen "在线与控制 · $label"
+    if [ -n "$out" ]; then
+      if command -v jq >/dev/null 2>&1 && printf '%s' "$out" | jq -e . >/dev/null 2>&1; then
+        printf '%s\n' "$out" | jq . | pipe_say
+      else
+        printf '%s\n' "$out" | pipe_say
+      fi
+    else
+      err "查询失败（接口无响应，检查服务日志）"
+    fi
+    pause
+  done
 }
 
 ipmode_parse() { # 解析 tun-server 的 listen / tun-addr → IMP_LISTEN IMP_ADDR IMP_PORT IMP_V4 IMP_V6
@@ -3667,8 +4127,8 @@ role_menu() { # 角色菜单
   labels=("一键最佳配置" "配置向导" "逐项修改" "查看配置" "手动编辑")
   acts=(best wizard edit_cfg view edit_file)
   if [ "$role" = tun-server ]; then
-    labels+=("yamabiko 链接" "客户端名单" "在线客户端" "IP 协议模式" "服务管理")
-    acts+=(links peers online ipmode svc)
+    labels+=("yamabiko 链接" "客户端名单" "自组网（mesh）" "在线与控制" "IP 协议模式" "服务管理")
+    acts+=(links peers mesh online ipmode svc)
   else
     labels+=("服务管理")
     acts+=(svc)
@@ -3713,10 +4173,8 @@ role_menu() { # 角色菜单
         pause
         ;;
       peers) menu_peers ;;
-      online)
-        menu_online
-        pause
-        ;;
+      mesh) menu_mesh ;;
+      online) menu_online ;;
       ipmode) menu_ipmode ;;
       svc) svc_menu "$svc" ;;
       *) err "无效选择" ;;
@@ -4382,14 +4840,14 @@ port_busy_by_other() { # 端口是否被其他进程占用（参数：端口 协
 
 port_conflict_warn() { # 启动前提示端口占用，仅提示（参数：监听地址 传输方式）
   local l=$1 tr=${2:-udp} p
-  p=${l##*:}
-  case $p in '' | *[!0-9]*) return 0 ;; esac
-  if port_busy_by_other "$p" udp; then
-    warn "UDP 端口 $p 已被其他进程监听，启动后可能冲突"
-  fi
-  if [ "$tr" != udp ] && port_busy_by_other "$p" tcp; then
-    warn "TCP 端口 $p 已被其他进程监听（transport=$tr 会用到 TCP），启动后可能冲突"
-  fi
+  while IFS= read -r p; do
+    if port_busy_by_other "$p" udp; then
+      warn "UDP 端口 $p 已被其他进程监听，启动后可能冲突"
+    fi
+    if [ "$tr" != udp ] && port_busy_by_other "$p" tcp; then
+      warn "TCP 端口 $p 已被其他进程监听（transport=$tr 会用到 TCP），启动后可能冲突"
+    fi
+  done < <(listen_ports "$l")
   return 0
 }
 
@@ -4398,17 +4856,17 @@ verify_listen() { # 启动后确认监听端口已在监听，仅提示（参数
   command -v ss >/dev/null 2>&1 || return 0
   cfg=$(role_cfg "$role")
   l=$(cget "$cfg" listen '')
-  p=${l##*:}
-  case $p in '' | *[!0-9]*) return 0 ;; esac
   proto=udp
   if [ "$role" = tun-server ]; then
     [ "$(cget "$cfg" transport udp)" = udp ] || proto="udp|tcp"
   fi
-  if ! ss -H -lunp 2>/dev/null | grep -E "(:|\])${p}[[:space:]]" | grep -q tsubasa; then
-    if [ "$proto" = udp ] || ! ss -H -ltnp 2>/dev/null | grep -E "(:|\])${p}[[:space:]]" | grep -q tsubasa; then
-      warn "未检测到端口 $p 在监听（可能仍在启动）"
+  while IFS= read -r p; do
+    if ! ss -H -lunp 2>/dev/null | grep -E "(:|\])${p}[[:space:]]" | grep -q tsubasa; then
+      if [ "$proto" = udp ] || ! ss -H -ltnp 2>/dev/null | grep -E "(:|\])${p}[[:space:]]" | grep -q tsubasa; then
+        warn "未检测到端口 $p 在监听（可能仍在启动）"
+      fi
     fi
-  fi
+  done < <(listen_ports "$l")
   return 0
 }
 
