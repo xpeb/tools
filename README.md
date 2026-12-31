@@ -10,16 +10,16 @@ Debian / Ubuntu（systemd）与 Alpine（OpenRC）的 VPS 服务端管理脚本�
 
 ```bash
 # 代理内核
-bash <(curl -fsSL https://raw.githubusercontent.com/xpeb/tools/main/sing-box.sh)     # sing-box
-bash <(curl -fsSL https://raw.githubusercontent.com/xpeb/tools/main/xray-core.sh)   # Xray-core
-bash <(curl -fsSL https://raw.githubusercontent.com/xpeb/tools/main/mihomo.sh)      # mihomo
+bash <(curl -fsSL https://raw.githubusercontent.com/xpeb/tools/main/sing-box.sh)      # sing-box
+bash <(curl -fsSL https://raw.githubusercontent.com/xpeb/tools/main/xray-core.sh)    # Xray-core
+bash <(curl -fsSL https://raw.githubusercontent.com/xpeb/tools/main/mihomo.sh)       # mihomo
 
 # 隧道
 bash <(curl -fsSL https://raw.githubusercontent.com/xpeb/tools/main/tsubasa.sh)      # tsubasa
 
 # 运维工具
-bash <(curl -fsSL https://raw.githubusercontent.com/xpeb/tools/main/cliproxyapi.sh) # CLIProxyAPI
-bash <(curl -fsSL https://raw.githubusercontent.com/xpeb/tools/main/vps.sh)         # VPS 综合管理
+bash <(curl -fsSL https://raw.githubusercontent.com/xpeb/tools/main/cliproxyapi.sh)  # CLIProxyAPI
+bash <(curl -fsSL https://raw.githubusercontent.com/xpeb/tools/main/vps.sh)          # VPS 综合管理
 ```
 
 ## 代理内核
@@ -34,18 +34,11 @@ bash <(curl -fsSL https://raw.githubusercontent.com/xpeb/tools/main/vps.sh)     
 
 > SOCKS、WireGuard、MASQUE 均使用内核原生服务端配置。Xray WireGuard 为单客户端，sing-box 支持多客户端；MASQUE 导出 Xray 客户端出站 JSON，需使用新版 Xray 内核。
 
-离线测试（需要 Bash、jq、OpenSSL；不安装、不改系统服务）：
-
-```bash
-bash tests/test-inbounds.sh
-bash tests/test-tunnels.sh
-```
-
 ## 隧道
 
 | 脚本 | 功能 |
 | :--- | :--- |
-| **tsubasa.sh** | 抗丢包 UDP 隧道：服务端（yamabiko / VPN）、客户端（tsubasa-tun）、单应用转发、中继、一键最佳配置、QUIC/TLS 伪装与端口跳跃、在线客户端、系统调优、防火墙放行、签名校验与更新回滚 |
+| **tsubasa.sh** | 抗丢包 UDP 隧道：出口服务端（yamabiko / VPN）· VPN 客户端 · 单应用 UDP 转发 · 中继节点 · 一键最佳配置 · QUIC/TLS 伪装 · 端口跳跃 · 多端口监听 · 客户端名单 · 自组网（mesh）· 在线与控制接口 · 系统调优 · 防火墙放行 · 签名校验与更新回滚 |
 
 > `tsubasa-server` / `tsubasa-client` 仅用于单应用 UDP，不做 TCP 加速；需要 TCP 时使用 `tsubasa-tun`（服务端 `-streams`）+ yamabiko 客户端。
 >
