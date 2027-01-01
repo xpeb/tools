@@ -428,6 +428,27 @@ core_version() { "$BIN_DIR/tsubasa-tun" -version 2>/dev/null | awk '{print $2}';
 
 refresh_ver() { XVER=$(core_version 2>/dev/null); } # 刷新 XVER
 
+ver_ge() { # 版本比较：ver_ge 当前 最低（数字点分，可带 v 前缀；非法版本不满足）
+  local a=${1#v} b=${2#v} i x y
+  local -a A B
+  [[ $a =~ ^[0-9]+(\.[0-9]+){0,2}$ && $b =~ ^[0-9]+(\.[0-9]+){0,2}$ ]] || return 1
+  IFS=. read -r -a A <<<"$a"
+  IFS=. read -r -a B <<<"$b"
+  for i in 0 1 2; do
+    x=${A[i]:-0}
+    y=${B[i]:-0}
+    if ((10#$x > 10#$y)); then return 0; fi
+    if ((10#$x < 10#$y)); then return 1; fi
+  done
+  return 0
+}
+
+core_ver_ge() { # 已安装内核版本 ≥ 参数（未知版本按旧版处理）
+  local v=${XVER:-}
+  [ -n "$v" ] || v=$(core_version 2>/dev/null)
+  ver_ge "$v" "$1"
+}
+
 # ── 随机密码 ──────────────────────────────────────────────────────────────
 gen_secret() { # 生成随机密码
   local s
@@ -1246,7 +1267,7 @@ cfg_drop_bak() { rm -f "$1.bak"; } # 删除备份
 port_hint() { # 端口放行提示（参数：监听地址 传输方式）
   local r=${1##*:} proto=UDP
   [ "${2:-udp}" = udp ] || proto="UDP + TCP"
-  inf "请在云安全组 / 本机防火墙放行 $proto 端口 $r"
+  inf "请在云安全组 / 服务商防火墙放行 $proto 端口 $r（firewall=true 且规则添加成功时，本机防火墙由内核自动管理；firewall=false 时需自行放行，请检查内核日志）"
 }
 
 listen_port_specs() { # 监听地址 → 端口项（每行一个：443、8443、15300-15307）
@@ -2025,17 +2046,17 @@ link_parse() { # 解析 tsubasa:// 链接 → LK_SERVER LK_PW LK_TRANSPORT LK_OB
   return 0
 }
 
-best_tun_server() { # 一键最佳配置：tsubasa-tun 出口服务端（QUIC 伪装 / 多端口跳跃 / 标准）
+best_tun_server() { # 一键最佳配置：tsubasa-tun 出口服务端（QUIC 伪装 / 多端口 / 标准）
   local cfg=$TUN_CFG listen tunaddr pw look='' looksite control transport=auto host out
   local oldmode preset port443=0
   screen "一键最佳配置 · 出口服务端"
   best_need_core || return 1
   tun_prepare server 服务端 oldmode 1 || return 1
   port_busy_by_other 443 udp && port443=1
-  [ "$port443" = 1 ] && warn "443 端口已被占用，推荐「多端口跳跃」"
+  [ "$port443" = 1 ] && warn "443 端口已被占用，推荐「多端口」"
   choose preset "部署预设（均开启 流模式 + FEC + 多客户端 + 防火墙）" \
-    "QUIC 伪装（推荐：:443，look=quic，陌生探测回落真实站点）" \
-    "多端口跳跃（:15300-15307 端口段，抗单端口限速）" \
+    "QUIC 伪装（推荐：:443，look=quic，可配 look-site 承接陌生探测）" \
+    "多端口（:15300-15307 端口段，给每台设备更多可选路径）" \
     "标准（:15300，UDP + Fake-TCP 自动）" \
     "Fake-TCP（:443 走 TCP 头，UDP 被封锁的网络用）" || {
     cleanup_tmp
@@ -3068,24 +3089,28 @@ tun_server_ready() { # 生成链接前确认 tun.toml 已配置且为服务端�
 }
 
 show_tun_links() { # 显示 yamabiko 链接（参数：1=用 -peers 逐客户端生成）
-  local host out out6 srv extra=() listen ports firstport ip4host=0 pf=''
+  local host out out6 srv extra=() listen ports firstport ip4host=0 pf='' legacy=0
   tun_server_ready || return 1
   listen=$(cget "$TUN_CFG" listen ':15300')
   ports=${listen##*:}
   firstport=$(listen_first_port "$listen")
+  # 314.72 起 -link 对 :443,8443 这类逗号列表自行取首个端口；旧内核需显式补端口
+  if [[ $ports == *,* ]] && ! core_ver_ge 314.72; then legacy=1; fi
   get_ip
   if [ -n "$IP4" ]; then srv=$IP4; elif [ -n "$IP6" ]; then srv="[$IP6]"; else srv=example.com; fi
-  if [[ $ports == *,* ]]; then
+  if [ $legacy = 1 ]; then
     srv="${srv}:${firstport}"
     ask host "服务端地址（域名或 IP:端口）" "$srv"
+  elif [[ $ports == *,* ]]; then
+    ask host "服务端地址（域名或 IP，可带 :端口）" "$srv"
   else
     ask host "服务端地址（域名或 IP）" "$srv"
   fi
   [ -n "$host" ] || return 1
   if [ -n "$IP4" ]; then
-    if [ "$host" = "$IP4" ] || { [[ $ports == *,* ]] && [ "$host" = "$IP4:$firstport" ]; }; then ip4host=1; fi
+    if [ "$host" = "$IP4" ] || [ "$host" = "$IP4:$firstport" ]; then ip4host=1; fi
   fi
-  if [[ $ports == *,* ]]; then host=$(ensure_host_port "$host" "$firstport"); fi
+  if [ $legacy = 1 ]; then host=$(ensure_host_port "$host" "$firstport"); fi
   if [ "${1:-0}" = 1 ]; then
     pf=$(cget "$TUN_CFG" peers "$PEERS_CFG")
     [ -f "$pf" ] && extra=(-peers "$pf")
@@ -3099,7 +3124,7 @@ show_tun_links() { # 显示 yamabiko 链接（参数：1=用 -peers 逐客户端
   printf '%s\n' "$out" | pipe_say
   if [ "${1:-0}" = 0 ] && [ $ip4host = 1 ] && [ -n "$IP6" ]; then
     local h6=$IP6
-    [[ $ports == *,* ]] && h6=$(ensure_host_port "$IP6" "$firstport")
+    [ $legacy = 1 ] && h6=$(ensure_host_port "$IP6" "$firstport")
     if out6=$("$BIN_DIR/tsubasa-tun" -config "$TUN_CFG" -link "$h6" 2>&1); then
       say "${D}IPv6 备用链接：${N}"
       printf '%s\n' "$out6" | pipe_say
@@ -3120,17 +3145,24 @@ show_tun_links() { # 显示 yamabiko 链接（参数：1=用 -peers 逐客户端
 }
 
 show_tun_links_via() { # 在出口节点（far）生成经另一台节点（near）的客户端链接
-  local host pw out pf
+  local host pw out pf listen ports firstport legacy=0
   tun_server_ready || return 1
   pf=$(cget "$TUN_CFG" peers "$PEERS_CFG")
   [ -f "$pf" ] || {
     err "尚无客户端名单（$pf）"
     return 1
   }
+  listen=$(cget "$TUN_CFG" listen ':15300')
+  ports=${listen##*:}
+  firstport=$(listen_first_port "$listen")
+  if [[ $ports == *,* ]] && ! core_ver_ge 314.72; then legacy=1; fi
   get_ip
   say "${D}用于：客户端先连另一台节点 near，再由 near 中继到本机；请在 far 上运行${N}"
-  ask host "客户端可达的 near 地址（host:port）" "${IP4:-${IP6:-example.com}}"
+  host=${IP4:-${IP6:-example.com}}
+  [ $legacy = 1 ] && host=$(ensure_host_port "$host" "$firstport")
+  ask host "客户端可达的 near 地址（host:port）" "$host"
   [ -n "$host" ] || return 1
+  if [ $legacy = 1 ]; then host=$(ensure_host_port "$host" "$firstport"); fi
   while :; do
     ask pw "near 上该客户端的密码（-via-password）" ""
     [ -n "$pw" ] && break
@@ -4194,7 +4226,10 @@ menu_update() { # 更新 / 回滚内核菜单
         return
       fi
       yn "更新到 v$latest？" y || return
-      if core_install "$latest"; then apply_after_update; fi
+      if core_install "$latest"; then
+        apply_after_update
+        inf "提示：部分改进只需更新服务端，部分需客户端也为新版才生效（无需改配置）"
+      fi
       pause
       ;;
     2)
